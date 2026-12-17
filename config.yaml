@@ -1,0 +1,128 @@
+# ---------------------------------------------------------------------------
+# 云端 LLM（OpenAI 兼容接口）
+# ---------------------------------------------------------------------------
+llm:
+  base_url: "https://api.openai.com/v1"
+  model: "gpt-4o-mini"
+  api_key_env: "OPENAI_API_KEY"
+  temperature: 0.2
+  timeout: 120
+  # 生产环境建议 false：缺少 API key 时直接报错，避免把 MockLLM 的演示结果
+  # 误当成真实分析。
+  allow_mock_fallback: false
+
+# ---------------------------------------------------------------------------
+# 脱敏策略
+#
+# columns：所有工作表共用的默认列策略。
+# sheets ：按工作表覆盖；同名键以 sheet 级配置为准。
+# ---------------------------------------------------------------------------
+masking:
+  # 发给 LLM 的样例行数（可按 sheet 覆盖）
+  sample_rows: 25
+
+  # 分析前先预扫描所有 sheet 的 Token 列，保证问题里提到的敏感值
+  # 在任何 sheet 的 prompt 中都会被替换。代价是每个 sheet 会多读一次。
+  preload_tokens: true
+
+  # 预览统计模式：
+  #   shape —— 只发偏度、IQR/std、异常值有无等形态统计（推荐，避免模型引用假绝对值）
+  #   full  —— 发送脱敏域 min/p50/mean/max/std（信息多，但模型可能误当真实值引用）
+  stats_mode: "shape"
+
+  # Token 跨 sheet 一致性：
+  #   true  —— 同名实体跨 sheet 得到同一个 Token（便于对齐，但可能被跨表关联）
+  #   false —— 每个 sheet 独立 Token 命名空间（更隔离，不能跨表对齐）
+  cross_sheet_tokens: true
+
+  # 问题脱敏只替换直接标识符（姓名/手机/证件/地址等）。类别值默认不替换，
+  # 避免普通词被塞进 Token 降低模型理解；如确需按类别值筛选，可加入 category。
+  question_token_types:
+    [person, phone, email, id, address, company, vehicle_plate, passport, wxid]
+
+  # 结果共享策略：
+  #   scaled —— 数值类指标乘一个统一随机系数，只让 LLM 看相对关系（推荐）
+  #   real   —— 直接给 LLM 看真实聚合值（需自行确认合规）
+  result_sharing: "scaled"
+  result_scale_range: [0.6, 1.8]
+  # 这些结果列显式保持真实值（例如业务上公开的计数类派生指标）。
+  # 默认所有数值列都缩放，不再按数值大小猜测，避免“客单价/销售额”等小数值泄漏。
+  result_real_columns: []
+
+  # 小于该数量的分组不返回给 LLM
+  k_anonymity: 5
+  max_result_rows: 50
+  max_result_cols: 20
+
+  # 数值预览的仿射范围：x' = a*x + b, a ∈ [1.5, 6.0]
+  affine_a_range: [1.5, 6.0]
+  # 比率类列的比例缩放范围：x' = a*x
+  scale_a_range: [0.5, 3.0]
+  # 日期整体平移范围（天，自动取 7 的倍数以保留星期）。
+  # 实际平移量是“运行级全局值”，所有 sheet 共用；sheet 级覆盖不会改变它。
+  date_shift_days: [28, 400]
+
+  columns:
+    姓名: {kind: token, type: person}
+    手机号: {kind: token, type: phone}
+    证件号: {kind: token, type: id}
+    类别: {kind: token, type: category}
+    日期: {kind: date_shift}
+    数值A: {kind: affine}
+    数值B: {kind: affine}
+    数量: {kind: affine}
+    比率: {kind: scale}
+    备注: {kind: text_redact, type: text}
+
+  sheets:
+    # 示例：A 表需要保留“数值A”的占比关系，所以用纯比例缩放（b=0）。
+    明细A:
+      columns:
+        数值A: {kind: scale}
+
+    # 示例：B 表不需要证件号，整列移除；地址列单独做 Token 化。
+    明细B:
+      sample_rows: 30
+      columns:
+        证件号: {kind: drop}
+        地址: {kind: token, type: address}
+
+# ---------------------------------------------------------------------------
+# 业务参数：LLM 只能看到名称和含义，真实值只在本地执行时注入
+# ---------------------------------------------------------------------------
+params:
+  top_n: {value: 5, desc: "输出前 N 名"}
+  threshold: {value: 10000, desc: "示例阈值，按实际业务修改"}
+
+# ---------------------------------------------------------------------------
+# 本地业务规则模块
+# ---------------------------------------------------------------------------
+rules:
+  module: "rules.py"
+
+# ---------------------------------------------------------------------------
+# 代码执行
+# ---------------------------------------------------------------------------
+execution:
+  timeout: 30
+  # 代码执行沙箱：
+  #   auto  —— 优先 bubblewrap（无网络、隐藏项目目录/密钥、只读根文件系统），
+  #            不可用时回退到带资源限制的子进程；
+  #   bwrap —— 强制要求 bubblewrap，启动失败即报错（生产推荐）；
+  #   none  —— 直接在子进程中执行，仅用于本机调试。
+  sandbox: "auto"
+  # 子进程地址空间上限（MB）与结果规模上限。
+  max_memory_mb: 4096
+  max_result_rows: 200000
+  max_result_cols: 200
+  # 严格禁止代码中的业务数值字面量（阈值/费率/年份等），强制走 params。
+  # 模型连续两次不遵守时，程序会拒绝在真实数据上执行，避免错误阈值导致结论失真。
+  strict_literals: true
+
+# ---------------------------------------------------------------------------
+# 报告
+# ---------------------------------------------------------------------------
+report:
+  # true  —— 报告“结果数据/分析结论”还原 Token 为原值（本地精确结果）；
+  # false —— 报告保留 Token（适合需要外发/留档的场景，也可用 --masked-report）。
+  restore_tokens: true

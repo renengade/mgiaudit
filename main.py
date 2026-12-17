@@ -1,0 +1,160 @@
+"""CLI entry point.
+
+Usage:
+    uv run python main.py data/demo.xlsx --mock
+    uv run python main.py data/demo.xlsx --sheets "明细A" --mock
+    OPENAI_API_KEY=... uv run python main.py data/demo.xlsx \
+        --question "分析当前工作表的关键规律和异常"
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import sys
+from pathlib import Path
+
+import yaml
+
+from agent import analyze
+from llm_client import LLMError, build_llm
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="datamask：Excel 本地脱敏 + 云端 LLM 规划 + 本地真实数据计算"
+    )
+    parser.add_argument("excel", help="输入 Excel 文件路径")
+    parser.add_argument("--config", default="config.yaml", help="配置文件")
+    parser.add_argument(
+        "--sheets",
+        default="all",
+        help='要分析的工作表：all、名称或索引，逗号分隔（如 "明细A,明细B" 或 "0,1"）',
+    )
+    parser.add_argument(
+        "--question",
+        default="请分析当前工作表的数据：找出关键规律、异常和风险点，并给出可执行建议。",
+    )
+    parser.add_argument("--out", default=None, help="输出报告路径")
+    parser.add_argument("--vault", default=None, help="加密 vault 路径")
+    parser.add_argument("--key-file", default=None, help="AES 主密钥路径")
+    parser.add_argument(
+        "--mock", action="store_true", help="使用离线 MockLLM（不调用云 API）"
+    )
+    parser.add_argument(
+        "--write-back",
+        action="store_true",
+        help="复制原 Excel 并把结果作为新工作表追加进去",
+    )
+    parser.add_argument(
+        "--show-prompt",
+        action="store_true",
+        help="打印每个工作表实际发送给云端的 plan/interpret 两段 prompt，便于审计",
+    )
+    parser.add_argument(
+        "--no-strict",
+        action="store_true",
+        help="关闭硬编码数值检查（不推荐；仅在确实需要时使用）",
+    )
+    parser.add_argument(
+        "--sandbox",
+        choices=["auto", "bwrap", "none"],
+        default=None,
+        help="代码执行沙箱：auto（默认，优先 bubblewrap）/ bwrap（强制）/ none（仅调试）",
+    )
+    parser.add_argument(
+        "--masked-report",
+        action="store_true",
+        help="报告中保留 Token，不还原姓名/手机号等原值（推荐在报告需外发时使用）",
+    )
+    args = parser.parse_args(argv)
+
+    cfg_path = Path(args.config)
+    if not cfg_path.exists():
+        parser.error(f"配置文件不存在：{cfg_path}")
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if args.no_strict:
+        cfg.setdefault("execution", {})["strict_literals"] = False
+    if args.sandbox:
+        cfg.setdefault("execution", {})["sandbox"] = args.sandbox
+    if args.masked_report:
+        cfg.setdefault("report", {})["restore_tokens"] = False
+    base_dir = cfg_path.resolve().parent
+
+    rules_cfg = cfg.get("rules") or {}
+    module = rules_cfg.get("module")
+    if module and not Path(module).is_absolute():
+        rules_cfg["module"] = str(base_dir / module)
+        cfg["rules"] = rules_cfg
+
+    excel_path = Path(args.excel)
+    if not excel_path.exists():
+        parser.error(f"Excel 不存在：{excel_path}")
+
+    out_path = (
+        Path(args.out)
+        if args.out
+        else (
+            base_dir
+            / "output"
+            / (
+                f"{excel_path.stem}_分析版.xlsx"
+                if args.write_back
+                else f"{excel_path.stem}_分析报告.xlsx"
+            )
+        )
+    )
+    vault_path = (
+        Path(args.vault)
+        if args.vault
+        else (base_dir / "output" / f"vault_{_dt.datetime.now():%Y%m%d_%H%M%S}.enc")
+    )
+    key_path = (
+        Path(args.key_file) if args.key_file else base_dir / ".keys" / "master.key"
+    )
+
+    try:
+        llm = build_llm(cfg, mock=args.mock)
+        result = analyze(
+            excel_path=excel_path,
+            question=args.question,
+            cfg=cfg,
+            llm=llm,
+            sheets=args.sheets,
+            out_path=out_path,
+            vault_path=vault_path,
+            key_path=key_path,
+            write_back=args.write_back,
+        )
+    except (RuntimeError, ValueError, LLMError) as exc:
+        print(f"\n[error] {exc}", file=sys.stderr)
+        return 1
+
+    print(f"\n[ok] 报告：{result['report']}")
+    print(f"[ok] 加密 vault：{result['vault']}")
+    print(f"[ok] 已完成工作表：{', '.join(result['sheets'].keys())}")
+    for error in result.get("errors", []):
+        print(f"[warn] {error['工作表']} 分析失败：{error['错误']}")
+
+    if args.show_prompt:
+        for sheet_name, info in result["sheets"].items():
+            print(f"\n===== 发送给云端的 plan prompt：{sheet_name} =====")
+            print(info["prompt"])
+            print(f"\n===== 发送给云端的 interpret prompt：{sheet_name} =====")
+            print(info.get("interp_prompt", ""))
+
+    print("\n[结果预览]")
+    if result["result"].empty:
+        print("（无结果）")
+    else:
+        print(result["result"].head(10).to_string(index=False))
+
+    print("\n[分析结论]")
+    for sheet_name, narrative in result["narratives"].items():
+        print(f"\n--- {sheet_name} ---")
+        print(narrative)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
