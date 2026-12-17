@@ -1,8 +1,11 @@
-"""CLI entry point.
+"""CLI entry point (single entry for inspect / mask / interactive / analyze).
 
 Usage:
     uv run python main.py data/demo.xlsx --mock
     uv run python main.py data/demo.xlsx --sheets "明细A" --mock
+    uv run python main.py data/demo.xlsx --mode inspect
+    uv run python main.py data/demo.xlsx --mode mask --policy policy.yaml
+    uv run python main.py data/demo.xlsx --mode interactive
     OPENAI_API_KEY=... uv run python main.py data/demo.xlsx \
         --question "分析当前工作表的关键规律和异常"
 """
@@ -19,7 +22,6 @@ import yaml
 from agent import analyze
 from llm_client import LLMError, build_llm
 from mask_flow import (
-    cfg_with_policies,
     confirm_execution,
     inspect_headers,
     load_policy_yaml,
@@ -31,12 +33,37 @@ from mask_flow import (
 )
 
 
-def _print_masked_result(result: dict) -> None:
+def _mask_output_path(excel_path: Path, out: str | None) -> Path:
+    return (
+        Path(out)
+        if out
+        else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
+    )
+
+
+def _run_mask(
+    excel_path: Path,
+    cfg: dict,
+    states: dict | None,
+    args: argparse.Namespace,
+) -> int:
+    mask_out = _mask_output_path(excel_path, args.out)
+    try:
+        result = mask_workbook(
+            excel_path, cfg, states, mask_out, sheets=args.sheets
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[error] 脱敏执行失败：{type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return 1
     print(f"\n[ok] 已生成脱敏副本：{result['out']}")
     for sheet_name, (rows, cols) in result["sheets"].items():
         print(f"  - {sheet_name}：{rows} 行 × {cols} 列")
     print("     另含两个工作表：脱敏策略、脱敏后结构")
     print("说明：原文件未被修改；Token/日期平移为本次随机生成，未保存 vault。")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,7 +81,9 @@ def main(argv: list[str] | None = None) -> int:
         "--question",
         default="请分析当前工作表的数据：找出关键规律、异常和风险点，并给出可执行建议。",
     )
-    parser.add_argument("--out", default=None, help="输出报告路径")
+    parser.add_argument(
+        "--out", default=None, help="报告/脱敏副本路径（见 --mode）"
+    )
     parser.add_argument("--vault", default=None, help="加密 vault 路径")
     parser.add_argument("--key-file", default=None, help="AES 主密钥路径")
     parser.add_argument(
@@ -87,33 +116,18 @@ def main(argv: list[str] | None = None) -> int:
         help="报告中保留 Token，不还原姓名/手机号等原值（推荐在报告需外发时使用）",
     )
     parser.add_argument(
-        "--inspect",
-        action="store_true",
-        help="只读取并返回表头/列信息，不进入策略选择也不执行脱敏",
-    )
-    parser.add_argument(
-        "--interactive",
-        action="store_true",
-        help="先读取表头并交互选择每列脱敏策略，确认后再执行脱敏/分析",
-    )
-    parser.add_argument(
-        "--mask-only",
-        action="store_true",
-        help="仅脱敏并另存副本，不调用 LLM；不加 --interactive 时直接按配置/--policy 参数执行",
+        "--mode",
+        choices=["analyze", "inspect", "mask", "interactive"],
+        default="analyze",
+        help="inspect=只读表头；mask=按配置/策略参数脱敏另存副本；"
+        "interactive=交互选策略、确认后脱敏并保存策略；analyze=完整分析（默认）",
     )
     parser.add_argument(
         "--policy",
         default=None,
-        help="加载脱敏策略覆盖 YAML（结构同 masking 配置）；仅通过修改参数即可非交互执行",
-    )
-    parser.add_argument(
-        "--save-policy",
-        default=None,
-        help="交互选择并确认后，把所选策略另存为 YAML，供 --policy 复用",
+        help="脱敏策略覆盖 YAML（改参数即可非交互执行；interactive 会自动生成）",
     )
     args = parser.parse_args(argv)
-    if args.save_policy and not args.interactive:
-        parser.error("--save-policy 需要配合 --interactive 使用")
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
@@ -123,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
         policy_path = Path(args.policy)
         if not policy_path.exists():
             parser.error(f"策略文件不存在：{policy_path}")
+        if args.mode == "interactive":
+            parser.error("--policy 用于非交互的 mask/analyze/inspect，不能与 interactive 同用")
         try:
             cfg = merge_config(cfg, load_policy_yaml(policy_path))
         except Exception as exc:  # noqa: BLE001
@@ -145,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     if not excel_path.exists():
         parser.error(f"Excel 不存在：{excel_path}")
 
-    if args.inspect:
+    if args.mode == "inspect":
         try:
             sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
         except Exception as exc:  # noqa: BLE001
@@ -158,7 +174,10 @@ def main(argv: list[str] | None = None) -> int:
         print_header_tables(sheet_infos)
         return 0
 
-    if args.interactive:
+    if args.mode == "mask":
+        return _run_mask(excel_path, cfg, None, args)
+
+    if args.mode == "interactive":
         try:
             sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
         except Exception as exc:  # noqa: BLE001
@@ -172,46 +191,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not confirm_execution(sheet_infos, states):
             return 0
-        if args.save_policy:
-            saved = save_policy_yaml(args.save_policy, states)
-            print(f"[ok] 已保存策略：{saved}")
-        if args.mask_only:
-            mask_out = (
-                Path(args.out)
-                if args.out
-                else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
-            )
-            try:
-                result = mask_workbook(
-                    excel_path, cfg, states, mask_out, sheets=args.sheets
-                )
-            except Exception as exc:  # noqa: BLE001
-                print(
-                    f"[error] 脱敏执行失败：{type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
-                return 1
-            _print_masked_result(result)
-            return 0
-        cfg = cfg_with_policies(cfg, states)
-    elif args.mask_only:
-        mask_out = (
-            Path(args.out)
-            if args.out
-            else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
-        )
-        try:
-            result = mask_workbook(
-                excel_path, cfg, None, mask_out, sheets=args.sheets
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(
-                f"[error] 脱敏执行失败：{type(exc).__name__}: {exc}",
-                file=sys.stderr,
-            )
-            return 1
-        _print_masked_result(result)
-        return 0
+        mask_out = _mask_output_path(excel_path, args.out)
+        policy_path = mask_out.with_name(f"{mask_out.stem}_策略.yaml")
+        saved = save_policy_yaml(policy_path, states)
+        print(f"[ok] 已保存策略：{saved}（可编辑后用 --policy 复用）")
+        return _run_mask(excel_path, cfg, states, args)
 
     out_path = (
         Path(args.out)

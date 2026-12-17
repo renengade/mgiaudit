@@ -5,18 +5,14 @@ Steps:
 2. Let the user choose, per column, whether to mask it and which strategy to use.
 3. Ask for confirmation, then write the masked workbook.
 
-Usage:
-    uv run python mask_flow.py data/demo.xlsx
-    uv run python mask_flow.py data/demo.xlsx --sheets "明细A" --out output/masked.xlsx
+CLI entry point: ``main.py --mode inspect|mask|interactive|analyze``.
 """
 
 from __future__ import annotations
 
-import argparse
 import copy
 import os
 import secrets
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -652,122 +648,3 @@ def mask_workbook(
         "sheets": {name: (len(m["preview"]), m["cols"]) for name, m in meta.items()},
         "policies": policies_rows,
     }
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
-
-
-def _load_cfg(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        raise FileNotFoundError(f"配置文件不存在：{path}")
-    with path.open(encoding="utf-8") as f:
-        return yaml.safe_load(f) or {}
-
-
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="读取表头 → 自定义脱敏策略 → 确认后执行脱敏"
-    )
-    parser.add_argument("excel", help="输入 Excel 文件路径")
-    parser.add_argument("--config", default="config.yaml", help="配置文件")
-    parser.add_argument(
-        "--sheets",
-        default="all",
-        help='要读取的工作表：all、名称或索引，逗号分隔（如 "明细A,明细B" 或 "0,1"）',
-    )
-    parser.add_argument(
-        "--out",
-        default=None,
-        help="脱敏结果输出路径（默认：原文件同目录的 <文件名>_脱敏后.xlsx）",
-    )
-    parser.add_argument(
-        "--inspect",
-        action="store_true",
-        help="只读取并返回表头/列信息，不进入策略选择也不执行脱敏",
-    )
-    parser.add_argument(
-        "--policy",
-        default=None,
-        help="加载脱敏策略覆盖 YAML（结构同 masking 配置）；可用于非交互复跑",
-    )
-    parser.add_argument(
-        "--save-policy",
-        default=None,
-        help="交互选择并确认后，把所选策略另存为 YAML，供 --policy 复用",
-    )
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-
-    excel_path = Path(args.excel).expanduser()
-    if not excel_path.exists():
-        parser.error(f"Excel 不存在：{excel_path}")
-    cfg_path = Path(args.config).expanduser()
-    try:
-        cfg = _load_cfg(cfg_path)
-    except FileNotFoundError as exc:
-        parser.error(str(exc))
-    if args.policy:
-        try:
-            cfg = merge_config(cfg, load_policy_yaml(args.policy))
-        except Exception as exc:  # noqa: BLE001
-            parser.error(f"策略文件读取失败：{type(exc).__name__}: {exc}")
-
-    try:
-        sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
-    except Exception as exc:  # noqa: BLE001
-        print(f"[error] 读取表头失败：{type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
-    if not sheet_infos:
-        print("[error] 没有读取到任何工作表", file=sys.stderr)
-        return 1
-
-    print("已读取表头：")
-    for info in sheet_infos:
-        print(f"  - {info['sheet']}：{info['rows']} 行 × {info['cols']} 列")
-
-    if args.inspect:
-        print()
-        print_header_tables(sheet_infos)
-        return 0
-
-    states = select_policies_interactive(sheet_infos)
-    if states is None:
-        return 0
-    if not confirm_execution(sheet_infos, states):
-        return 0
-    if args.save_policy:
-        saved = save_policy_yaml(args.save_policy, states)
-        print(f"[ok] 已保存策略：{saved}")
-
-    out_path = (
-        Path(args.out).expanduser()
-        if args.out
-        else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
-    )
-    if out_path.resolve() == excel_path.resolve():
-        print("[error] 输出路径不能与输入文件相同（不会修改原文件）", file=sys.stderr)
-        return 1
-    try:
-        result = mask_workbook(
-            excel_path, cfg, states, out_path, sheets=args.sheets
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"[error] 脱敏执行失败：{type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
-
-    print(f"\n[ok] 已生成脱敏文件：{result['out']}")
-    for sheet_name, (rows, cols) in result["sheets"].items():
-        print(f"  - {sheet_name}：{rows} 行 × {cols} 列")
-    print("     另含两个工作表：脱敏策略、脱敏后结构")
-    print("说明：本次仅本地脱敏预览，Token/日期平移为本次随机生成，未保存 vault。")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

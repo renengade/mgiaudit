@@ -147,11 +147,8 @@ uv run python main.py data/demo.xlsx --mock --show-prompt
 | `--write-back` | 复制原工作簿并追加报告 sheet |
 | `--show-prompt` | 打印每个 sheet 实际发给云端的 plan/interpret 两段 prompt |
 | `--no-strict` | 关闭硬编码数值检查（不推荐） |
-| `--inspect` | 只读取并返回表头/列信息（含自动建议策略），不执行脱敏 |
-| `--interactive` | 先读表头、交互选择每列脱敏策略，确认后再继续脱敏/分析 |
-| `--mask-only` | 仅脱敏并另存副本，不调用 LLM；不加 `--interactive` 时直接按配置/`--policy` 参数执行 |
-| `--policy` | 加载脱敏策略覆盖 YAML；改参数即可非交互复跑 |
-| `--save-policy` | 交互确认后把所选策略另存为 YAML，供 `--policy` 复用 |
+| `--mode` | `analyze`（默认，完整分析）/ `inspect`（只读表头）/ `mask`（按策略参数脱敏另存副本）/ `interactive`（交互选策略→确认→脱敏并保存策略） |
+| `--policy` | 脱敏策略覆盖 YAML；改 YAML 参数后 `--mode mask/analyze` 即按参数执行 |
 
 ### 4.2 Python API
 
@@ -236,28 +233,24 @@ uv run python main.py data/demo.xlsx --mock --write-back
 
 ### 4.4 交互式读取表头、自定义脱敏策略并确认执行
 
-如果不想直接套用自动识别结果，可以先用交互式流程：
+统一入口是 `main.py`，用 `--mode` 一个参数切换阶段（只有 `--mode` 和 `--policy` 两个新参数）：
 
 ```bash
-# 只读取表头并返回列信息（不脱敏）
-uv run python mask_flow.py data/demo.xlsx --inspect
+# 1) 只读取表头并返回列信息（不脱敏）
+uv run python main.py data/demo.xlsx --mode inspect
 
-# 读表头 → 逐列选择是否脱敏及策略 → 确认后写出脱敏文件
-uv run python mask_flow.py data/demo.xlsx --sheets "明细A"
-# 输出默认写到原文件同目录的 <文件名>_脱敏后.xlsx，可用 --out 指定
+# 2) 交互读表头 → 逐列选择是否脱敏及策略 → 确认后写出脱敏副本
+#    同时自动保存策略 YAML：<输出文件名>_策略.yaml
+uv run python main.py data/demo.xlsx --mode interactive --sheets "明细A"
 
-# 同样的流程也可以从 main.py 进入：
-uv run python main.py data/demo.xlsx --inspect          # 只看表头
-uv run python main.py data/demo.xlsx --mask-only --interactive  # 交互读表头 + 选择 + 确认 + 脱敏
-uv run python main.py data/demo.xlsx --mock --interactive       # 选择策略后再继续 LLM 分析
+# 3) 仅通过修改参数执行（非交互）：编辑策略 YAML 后用 --policy 复跑
+uv run python main.py data/demo.xlsx --mode mask --policy data/demo_脱敏后_策略.yaml --out /tmp/masked.xlsx
 
-# 仅通过修改参数确定执行（非交互）：把策略 YAML 传给 --policy
-uv run python main.py data/demo.xlsx --mask-only --policy my_policy.yaml --out /tmp/masked.xlsx
-# 交互选择时顺便把策略保存下来，之后改 YAML 即可复跑
-uv run python main.py data/demo.xlsx --mask-only --interactive --save-policy my_policy.yaml
+# 4) 完整分析（默认 analyze），也可叠加策略参数
+uv run python main.py data/demo.xlsx --mock --policy data/demo_脱敏后_策略.yaml
 ```
 
-**原文件保护**：脱敏流程从不写入输入文件，始终另存副本（默认 `<文件名>_脱敏后.xlsx`，
+**原文件保护**：脱敏流程从不写入输入文件，始终另存副本（默认原文件同目录 `<文件名>_脱敏后.xlsx`，
 可用 `--out` 指定）；若 `--out` 指向输入文件本身会直接拒绝。`--policy` 是覆盖合并：
 只改 YAML 里的 `masking.sheets.<工作表>.columns.<列名>`（`kind` / `type`）即可确定每列是否脱敏、
 用什么策略，无需交互输入。
@@ -284,11 +277,11 @@ quit                  取消退出，不写文件
 - `脱敏策略`：本次每列的最终策略；
 - `脱敏后结构`：模型实际看到的列结构说明。
 
-如果确认后走 `--interactive` 的完整分析流程，所选策略会注入本次运行的 `masking.columns`，
-后续仍会生成报告与加密 vault；仅 `--mask-only` / `mask_flow.py` 时是纯本地脱敏预览，
-不保存 vault，Token 与日期平移每次运行随机生成。
+`--mode interactive` 是纯本地脱敏预览，不保存 vault，Token 与日期平移每次运行随机生成；
+确认后会把所选策略保存为 `<脱敏副本名>_策略.yaml`，编辑后用 `--mode mask/analyze --policy`
+即可按参数执行（`analyze` 仍会生成报告与加密 vault）。
 
-`--policy` / `--save-policy` 的 YAML 结构（可直接修改参数）：
+策略 YAML 结构（可直接修改参数）：
 
 ```yaml
 masking:
@@ -490,8 +483,8 @@ masking:
 
 ```text
 datamask/
-├── main.py            # 统一 CLI（--inspect/--interactive/--mask-only/--policy/--save-policy）
-├── mask_flow.py       # 读表头 → 选策略 → 确认 → 脱敏（交互/参数化）
+├── main.py            # 统一 CLI（--mode inspect/mask/interactive/analyze + --policy）
+├── mask_flow.py       # 读表头 → 选策略 → 确认 → 脱敏 的函数库
 ├── agent.py           # 编排：逐 sheet 脱敏 → LLM → 本地执行 → 报告
 ├── masker.py          # 列分类、Token、仿射/比例/日期、AES-GCM vault
 ├── executor.py        # AST 校验 + 子进程/bwrap 沙箱执行
