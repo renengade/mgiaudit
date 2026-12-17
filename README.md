@@ -149,7 +149,9 @@ uv run python main.py data/demo.xlsx --mock --show-prompt
 | `--no-strict` | 关闭硬编码数值检查（不推荐） |
 | `--inspect` | 只读取并返回表头/列信息（含自动建议策略），不执行脱敏 |
 | `--interactive` | 先读表头、交互选择每列脱敏策略，确认后再继续脱敏/分析 |
-| `--mask-only` | 仅执行“读表头→选策略→确认→脱敏”，不调用 LLM |
+| `--mask-only` | 仅脱敏并另存副本，不调用 LLM；不加 `--interactive` 时直接按配置/`--policy` 参数执行 |
+| `--policy` | 加载脱敏策略覆盖 YAML；改参数即可非交互复跑 |
+| `--save-policy` | 交互确认后把所选策略另存为 YAML，供 `--policy` 复用 |
 
 ### 4.2 Python API
 
@@ -246,9 +248,19 @@ uv run python mask_flow.py data/demo.xlsx --sheets "明细A"
 
 # 同样的流程也可以从 main.py 进入：
 uv run python main.py data/demo.xlsx --inspect          # 只看表头
-uv run python main.py data/demo.xlsx --mask-only        # 只看表头 + 选择 + 确认 + 脱敏
-uv run python main.py data/demo.xlsx --mock --interactive  # 选择策略后再继续 LLM 分析
+uv run python main.py data/demo.xlsx --mask-only --interactive  # 交互读表头 + 选择 + 确认 + 脱敏
+uv run python main.py data/demo.xlsx --mock --interactive       # 选择策略后再继续 LLM 分析
+
+# 仅通过修改参数确定执行（非交互）：把策略 YAML 传给 --policy
+uv run python main.py data/demo.xlsx --mask-only --policy my_policy.yaml --out /tmp/masked.xlsx
+# 交互选择时顺便把策略保存下来，之后改 YAML 即可复跑
+uv run python main.py data/demo.xlsx --mask-only --interactive --save-policy my_policy.yaml
 ```
+
+**原文件保护**：脱敏流程从不写入输入文件，始终另存副本（默认 `<文件名>_脱敏后.xlsx`，
+可用 `--out` 指定）；若 `--out` 指向输入文件本身会直接拒绝。`--policy` 是覆盖合并：
+只改 YAML 里的 `masking.sheets.<工作表>.columns.<列名>`（`kind` / `type`）即可确定每列是否脱敏、
+用什么策略，无需交互输入。
 
 交互界面会先打印当前 sheet 的列名、类型、非空/唯一值数量和自动建议策略，然后进入命令输入：
 
@@ -276,11 +288,24 @@ quit                  取消退出，不写文件
 后续仍会生成报告与加密 vault；仅 `--mask-only` / `mask_flow.py` 时是纯本地脱敏预览，
 不保存 vault，Token 与日期平移每次运行随机生成。
 
+`--policy` / `--save-policy` 的 YAML 结构（可直接修改参数）：
+
+```yaml
+masking:
+  sheets:
+    明细A:
+      columns:
+        姓名: {kind: token, type: person}
+        数值A: {kind: affine}
+        备注: {kind: keep}
+```
+
 Python 侧也可以复用这几个步骤（`mask_flow.py`）：
 
 ```python
 from mask_flow import (
     inspect_headers, select_policies_interactive, confirm_execution, mask_workbook,
+    save_policy_yaml, load_policy_yaml, merge_config,
 )
 
 infos = inspect_headers("data/demo.xlsx", cfg, sheets="all")   # 1. 读表头
@@ -465,8 +490,8 @@ masking:
 
 ```text
 datamask/
-├── main.py            # CLI（多 sheet、按 sheet 选择、--inspect/--interactive/--mask-only）
-├── mask_flow.py       # 交互式：读表头 → 选策略 → 确认 → 脱敏
+├── main.py            # 统一 CLI（--inspect/--interactive/--mask-only/--policy/--save-policy）
+├── mask_flow.py       # 读表头 → 选策略 → 确认 → 脱敏（交互/参数化）
 ├── agent.py           # 编排：逐 sheet 脱敏 → LLM → 本地执行 → 报告
 ├── masker.py          # 列分类、Token、仿射/比例/日期、AES-GCM vault
 ├── executor.py        # AST 校验 + 子进程/bwrap 沙箱执行

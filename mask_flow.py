@@ -458,6 +458,77 @@ def confirm_execution(
 # ---------------------------------------------------------------------------
 
 
+def _policy_columns(
+    states: dict[str, dict[str, dict]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    nested: dict[str, dict[str, dict[str, Any]]] = {}
+    for sheet_name, per_col in states.items():
+        columns: dict[str, dict[str, Any]] = {}
+        for col_name, policy in per_col.items():
+            kind = policy.get("kind", "keep")
+            entry: dict[str, Any] = {"kind": kind}
+            if kind in {"token", "text_redact", "auto"}:
+                entry["type"] = policy.get("type", "generic")
+            columns[col_name] = entry
+        nested[sheet_name] = columns
+    return nested
+
+
+def policy_overlay(
+    states: dict[str, dict[str, dict]],
+) -> dict[str, Any]:
+    """Build a YAML-serialisable masking overlay for the chosen policies."""
+    return {
+        "masking": {
+            "sheets": {
+                sheet_name: {"columns": columns}
+                for sheet_name, columns in _policy_columns(states).items()
+            }
+        }
+    }
+
+
+def merge_config(
+    cfg: dict[str, Any], overlay: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Deep-merge an overlay (e.g. loaded from --policy) into cfg."""
+    result = copy.deepcopy(cfg or {})
+
+    def _merge(dst: dict[str, Any], src: dict[str, Any]) -> None:
+        for key, value in src.items():
+            if isinstance(value, dict) and isinstance(dst.get(key), dict):
+                _merge(dst[key], value)
+            else:
+                dst[key] = copy.deepcopy(value)
+
+    _merge(result, overlay or {})
+    return result
+
+
+def save_policy_yaml(
+    path: str | Path,
+    states: dict[str, dict[str, dict]],
+) -> Path:
+    """Persist chosen policies so they can be reused with --policy."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    text = yaml.safe_dump(
+        policy_overlay(states), allow_unicode=True, sort_keys=False
+    )
+    out.write_text(text, encoding="utf-8")
+    return out
+
+
+def load_policy_yaml(path: str | Path) -> dict[str, Any]:
+    with Path(path).open(encoding="utf-8") as f:
+        data = yaml.safe_load(f)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise TypeError("策略文件顶层必须是 YAML 映射（mapping）")
+    return data
+
+
 def cfg_with_policies(
     cfg: dict[str, Any],
     states: dict[str, dict[str, dict]],
@@ -468,27 +539,32 @@ def cfg_with_policies(
     sheets_cfg = masking.setdefault("sheets", {})
     for sheet_name, per_col in states.items():
         sheet_cfg = sheets_cfg.setdefault(sheet_name, {})
-        columns: dict[str, dict[str, Any]] = {}
-        for col_name, policy in per_col.items():
-            kind = policy.get("kind", "keep")
-            entry: dict[str, Any] = {"kind": kind}
-            if kind in {"token", "text_redact", "auto"}:
-                entry["type"] = policy.get("type", "generic")
-            columns[col_name] = entry
-        sheet_cfg["columns"] = columns
+        sheet_cfg["columns"] = _policy_columns({sheet_name: per_col})[sheet_name]
     return new_cfg
 
 
 def mask_workbook(
     excel_path: str | Path,
     cfg: dict[str, Any],
-    states: dict[str, dict[str, dict]],
+    states: dict[str, dict[str, dict]] | None,
     out_path: str | Path,
     sheets: Any = None,
 ) -> dict[str, Any]:
-    """Apply the chosen policies and write the masked workbook."""
-    sheet_names = resolve_sheets(excel_path, sheets)
-    effective_cfg = cfg_with_policies(cfg, states)
+    """Apply the chosen policies and write the masked workbook.
+
+    The source workbook is never opened for writing; the result always goes to
+    ``out_path`` and ``out_path == excel_path`` is rejected.
+    """
+    src = Path(excel_path)
+    out = Path(out_path)
+    if out.resolve() == src.resolve():
+        raise ValueError("输出路径不能与输入文件相同（不会修改原文件）")
+    sheet_names = resolve_sheets(src, sheets)
+    effective_cfg = (
+        cfg_with_policies(cfg, states)
+        if states is not None
+        else copy.deepcopy(cfg or {})
+    )
     masking_cfg = effective_cfg.get("masking", {}) or {}
     cross_sheet = bool(masking_cfg.get("cross_sheet_tokens", True))
 
@@ -502,7 +578,7 @@ def mask_workbook(
     meta: dict[str, Any] = {}
 
     for sheet_name in sheet_names:
-        df = read_excel_smart(excel_path, sheet_name)
+        df = read_excel_smart(src, sheet_name)
         if cross_sheet:
             sheet_salt = salt
             registry = shared_registry
@@ -548,7 +624,6 @@ def mask_workbook(
             "preview": preview,
         }
 
-    out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     reserved = {"脱敏策略", "脱敏后结构"}
     used: set[str] = set()
@@ -612,6 +687,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="只读取并返回表头/列信息，不进入策略选择也不执行脱敏",
     )
+    parser.add_argument(
+        "--policy",
+        default=None,
+        help="加载脱敏策略覆盖 YAML（结构同 masking 配置）；可用于非交互复跑",
+    )
+    parser.add_argument(
+        "--save-policy",
+        default=None,
+        help="交互选择并确认后，把所选策略另存为 YAML，供 --policy 复用",
+    )
     return parser
 
 
@@ -627,6 +712,11 @@ def main(argv: list[str] | None = None) -> int:
         cfg = _load_cfg(cfg_path)
     except FileNotFoundError as exc:
         parser.error(str(exc))
+    if args.policy:
+        try:
+            cfg = merge_config(cfg, load_policy_yaml(args.policy))
+        except Exception as exc:  # noqa: BLE001
+            parser.error(f"策略文件读取失败：{type(exc).__name__}: {exc}")
 
     try:
         sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
@@ -651,6 +741,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not confirm_execution(sheet_infos, states):
         return 0
+    if args.save_policy:
+        saved = save_policy_yaml(args.save_policy, states)
+        print(f"[ok] 已保存策略：{saved}")
 
     out_path = (
         Path(args.out).expanduser()
@@ -658,7 +751,7 @@ def main(argv: list[str] | None = None) -> int:
         else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
     )
     if out_path.resolve() == excel_path.resolve():
-        print("[error] 输出路径不能与输入文件相同", file=sys.stderr)
+        print("[error] 输出路径不能与输入文件相同（不会修改原文件）", file=sys.stderr)
         return 1
     try:
         result = mask_workbook(
