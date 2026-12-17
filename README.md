@@ -147,6 +147,9 @@ uv run python main.py data/demo.xlsx --mock --show-prompt
 | `--write-back` | 复制原工作簿并追加报告 sheet |
 | `--show-prompt` | 打印每个 sheet 实际发给云端的 plan/interpret 两段 prompt |
 | `--no-strict` | 关闭硬编码数值检查（不推荐） |
+| `--inspect` | 只读取并返回表头/列信息（含自动建议策略），不执行脱敏 |
+| `--interactive` | 先读表头、交互选择每列脱敏策略，确认后再继续脱敏/分析 |
+| `--mask-only` | 仅执行“读表头→选策略→确认→脱敏”，不调用 LLM |
 
 ### 4.2 Python API
 
@@ -226,6 +229,65 @@ uv run python main.py data/demo.xlsx --mock --write-back
 ```
 
 默认输出 `output/demo_分析版.xlsx`：复制一份原文件，并在副本中追加上述 5 个工作表；原有工作表保持不变。若原工作簿已经存在同名的报告 sheet，会被替换。`.xlsm` 写回可能丢失宏，建议先备份或使用 `.xlsx`。
+
+---
+
+### 4.4 交互式读取表头、自定义脱敏策略并确认执行
+
+如果不想直接套用自动识别结果，可以先用交互式流程：
+
+```bash
+# 只读取表头并返回列信息（不脱敏）
+uv run python mask_flow.py data/demo.xlsx --inspect
+
+# 读表头 → 逐列选择是否脱敏及策略 → 确认后写出脱敏文件
+uv run python mask_flow.py data/demo.xlsx --sheets "明细A"
+# 输出默认写到原文件同目录的 <文件名>_脱敏后.xlsx，可用 --out 指定
+
+# 同样的流程也可以从 main.py 进入：
+uv run python main.py data/demo.xlsx --inspect          # 只看表头
+uv run python main.py data/demo.xlsx --mask-only        # 只看表头 + 选择 + 确认 + 脱敏
+uv run python main.py data/demo.xlsx --mock --interactive  # 选择策略后再继续 LLM 分析
+```
+
+交互界面会先打印当前 sheet 的列名、类型、非空/唯一值数量和自动建议策略，然后进入命令输入：
+
+```text
+keep <列>             不脱敏（keep）
+token <列> [类型]     一致性 Token；类型如 person/phone/id/address/company/category
+affine/scale <列>     数值仿射/比例（仅预览脱敏，本地执行用真值）
+date <列>             日期平移（仅预览脱敏，本地执行用真值）
+bucket <列>           分桶泛化
+text <列>             文本内嵌 PII 替换
+drop <列>             整列移除
+auto <列>             恢复自动识别
+reset [all]           恢复初始建议
+sheet <名称或序号>    切换工作表
+done / 回车           进入确认；输入 y 后才真正执行脱敏
+quit                  取消退出，不写文件
+```
+
+`<列>` 支持序号、区间（如 `1,3-5`）、列名或 `all`。确认后生成的输出包含：
+- 每个原始 sheet 的脱敏预览数据；
+- `脱敏策略`：本次每列的最终策略；
+- `脱敏后结构`：模型实际看到的列结构说明。
+
+如果确认后走 `--interactive` 的完整分析流程，所选策略会注入本次运行的 `masking.columns`，
+后续仍会生成报告与加密 vault；仅 `--mask-only` / `mask_flow.py` 时是纯本地脱敏预览，
+不保存 vault，Token 与日期平移每次运行随机生成。
+
+Python 侧也可以复用这几个步骤（`mask_flow.py`）：
+
+```python
+from mask_flow import (
+    inspect_headers, select_policies_interactive, confirm_execution, mask_workbook,
+)
+
+infos = inspect_headers("data/demo.xlsx", cfg, sheets="all")   # 1. 读表头
+states = select_policies_interactive(infos)                     # 2. 交互选择（可传入自定义 input_fn）
+if states and confirm_execution(infos, states):                # 3. 确认
+    mask_workbook("data/demo.xlsx", cfg, states, "output/masked.xlsx", sheets="all")
+```
 
 ---
 
@@ -403,7 +465,8 @@ masking:
 
 ```text
 datamask/
-├── main.py            # CLI（多 sheet、按 sheet 选择）
+├── main.py            # CLI（多 sheet、按 sheet 选择、--inspect/--interactive/--mask-only）
+├── mask_flow.py       # 交互式：读表头 → 选策略 → 确认 → 脱敏
 ├── agent.py           # 编排：逐 sheet 脱敏 → LLM → 本地执行 → 报告
 ├── masker.py          # 列分类、Token、仿射/比例/日期、AES-GCM vault
 ├── executor.py        # AST 校验 + 子进程/bwrap 沙箱执行

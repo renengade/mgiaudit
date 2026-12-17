@@ -18,6 +18,14 @@ import yaml
 
 from agent import analyze
 from llm_client import LLMError, build_llm
+from mask_flow import (
+    cfg_with_policies,
+    confirm_execution,
+    inspect_headers,
+    mask_workbook,
+    print_header_tables,
+    select_policies_interactive,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -67,7 +75,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="报告中保留 Token，不还原姓名/手机号等原值（推荐在报告需外发时使用）",
     )
+    parser.add_argument(
+        "--inspect",
+        action="store_true",
+        help="只读取并返回表头/列信息，不进入策略选择也不执行脱敏",
+    )
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="先读取表头并交互选择每列脱敏策略，确认后再执行脱敏/分析",
+    )
+    parser.add_argument(
+        "--mask-only",
+        action="store_true",
+        help="仅执行“读取表头→选择策略→确认→脱敏”并输出脱敏文件，不调用 LLM（隐含 --interactive）",
+    )
     args = parser.parse_args(argv)
+    if args.mask_only:
+        args.interactive = True
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
@@ -90,6 +115,60 @@ def main(argv: list[str] | None = None) -> int:
     excel_path = Path(args.excel)
     if not excel_path.exists():
         parser.error(f"Excel 不存在：{excel_path}")
+
+    if args.inspect:
+        try:
+            sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[error] 读取表头失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print("已读取表头：")
+        for info in sheet_infos:
+            print(f"  - {info['sheet']}：{info['rows']} 行 × {info['cols']} 列")
+        print()
+        print_header_tables(sheet_infos)
+        return 0
+
+    if args.interactive:
+        try:
+            sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[error] 读取表头失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
+        print("已读取表头：")
+        for info in sheet_infos:
+            print(f"  - {info['sheet']}：{info['rows']} 行 × {info['cols']} 列")
+        states = select_policies_interactive(sheet_infos)
+        if states is None:
+            return 0
+        if not confirm_execution(sheet_infos, states):
+            return 0
+        if args.mask_only:
+            mask_out = (
+                Path(args.out)
+                if args.out
+                else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
+            )
+            if mask_out.resolve() == excel_path.resolve():
+                print("[error] 输出路径不能与输入文件相同", file=sys.stderr)
+                return 1
+            try:
+                result = mask_workbook(
+                    excel_path, cfg, states, mask_out, sheets=args.sheets
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(
+                    f"[error] 脱敏执行失败：{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"\n[ok] 已生成脱敏文件：{result['out']}")
+            for sheet_name, (rows, cols) in result["sheets"].items():
+                print(f"  - {sheet_name}：{rows} 行 × {cols} 列")
+            print("     另含两个工作表：脱敏策略、脱敏后结构")
+            print("说明：本次仅本地脱敏预览，Token/日期平移为本次随机生成，未保存 vault。")
+            return 0
+        cfg = cfg_with_policies(cfg, states)
 
     out_path = (
         Path(args.out)
