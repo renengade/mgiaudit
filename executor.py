@@ -17,6 +17,11 @@ If ``bubblewrap`` is unavailable the executor falls back to a plain subprocess
 with resource limits (``sandbox="auto"``); use ``sandbox="bwrap"`` to fail
 closed in production.
 
+Performance note: every run pickles the full dataframe over a pipe (protocol 5).
+For very large frames, pickle's out-of-band buffers (``buffer_callback`` +
+``pickle.loads(buf, buffers=...)``) can avoid intermediate copies; the pipe
+transport is kept simple here because the sandbox has no shared filesystem.
+
 This is still not a formally secure sandbox.  For regulated data, also use a
 container/VM with seccomp, read-only mounts and no network.
 """
@@ -383,7 +388,6 @@ def _looks_like_business_string(value: str) -> bool:
 class _LiteralLinter(ast.NodeVisitor):
     def __init__(self) -> None:
         self.warnings: list[str] = []
-        self._allow_numeric = 0
 
     @staticmethod
     def _call_name(node: ast.Call) -> str:
@@ -396,17 +400,23 @@ class _LiteralLinter(ast.NodeVisitor):
     def visit_Call(self, node: ast.Call) -> None:
         name = self._call_name(node)
         structural = name in STRUCTURAL_CALLS
-        if structural:
-            self._allow_numeric += 1
         if name in {"eval", "query"}:
             # pandas eval/query put thresholds and dates in string arguments;
             # lint those too, otherwise strict_literals can be bypassed.
             for arg in node.args:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
                     self._lint_expression(arg.value, getattr(arg, "lineno", "?"))
-        self.generic_visit(node)
-        if structural:
-            self._allow_numeric -= 1
+        if not structural:
+            self.generic_visit(node)
+            return
+        # Structural calls may take literal arguments (head(20), qcut(..., 12),
+        # Timedelta(days=7)) — but only the *direct* constant arguments are
+        # exempt; business literals nested inside expressions must still be
+        # reported (quantile(0.9 * x) is not a structural constant).
+        for arg in (*node.args, *(kw.value for kw in node.keywords)):
+            if isinstance(arg, ast.Constant):
+                continue
+            self.visit(arg)
 
     def _lint_expression(self, expression: str, lineno: object) -> None:
         if EXPR_DATE_RE.search(expression):
@@ -437,7 +447,7 @@ class _LiteralLinter(ast.NodeVisitor):
             return
         lineno = getattr(node, "lineno", "?")
         if isinstance(value, (int, float)):
-            if self._allow_numeric == 0 and value not in ALLOWED_LITERALS:
+            if value not in ALLOWED_LITERALS:
                 self.warnings.append(
                     f"第 {lineno} 行硬编码数值 {value!r}；"
                     "业务阈值/费率请改用 params[...]"

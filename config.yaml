@@ -1,4 +1,16 @@
 # ---------------------------------------------------------------------------
+# 策略版本与审计
+# ---------------------------------------------------------------------------
+policy:
+  # 写入 vault / 报告 / 审计日志，便于追溯策略版本
+  version: 1
+
+audit:
+  enabled: true
+  # 追加写 JSONL；记录文件 hash、策略版本、token 数量、输出 hash 等（不含明文）
+  log_file: "output/audit.jsonl"
+
+# ---------------------------------------------------------------------------
 # 云端 LLM（OpenAI 兼容接口）
 # ---------------------------------------------------------------------------
 llm:
@@ -49,7 +61,10 @@ masking:
   # 默认所有数值列都缩放，不再按数值大小猜测，避免“客单价/销售额”等小数值泄漏。
   result_real_columns: []
 
-  # 小于该数量的分组不返回给 LLM
+  # 小于该数量的分组不返回给 LLM。
+  # 抑制依据是结果中的“记录数”计数列；SYSTEM_PROMPT 已强制要求聚合结果
+  # 携带该列。若模型未遵守，本地会按疑似计数的整型列做启发式抑制，
+  # 完全识别不到计数字段时会在结果说明中给出 [警告]。
   k_anonymity: 5
   max_result_rows: 50
   max_result_cols: 20
@@ -62,6 +77,21 @@ masking:
   # 实际平移量是“运行级全局值”，所有 sheet 共用；sheet 级覆盖不会改变它。
   date_shift_days: [28, 400]
 
+  # 可选：自由文本 NER（需安装可选依赖 presidio-analyzer）
+  # 未安装时自动回退到正则 + 已知值替换。
+  # columns —— 只对指定列启用 NER（大文本列可显著降低耗时）；缺省 = 全部
+  #            text_redact 列。注意：启用 NER 的列会逐格处理。
+  ner:
+    enabled: false
+    language: "en"
+    entities: [PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IBAN_CODE, LOCATION]
+    # columns: ["备注"]
+
+  # 额外可用策略：
+  #   redact              —— 整列打码，保留列结构（不可逆）
+  #   hash_nonreversible  —— 一致性 HMAC Token，不写 vault（不可逆）
+  #   format_token        —— 保留前后缀的格式 Token（不可逆，高风险）
+  #   bucket              —— 支持 bins / step / quantiles 三种配置
   columns:
     姓名: {kind: token, type: person}
     手机号: {kind: token, type: phone}
@@ -126,3 +156,5 @@ report:
   # true  —— 报告“结果数据/分析结论”还原 Token 为原值（本地精确结果）；
   # false —— 报告保留 Token（适合需要外发/留档的场景，也可用 --masked-report）。
   restore_tokens: true
+  # write-back 时是否清理副本中的批注/超链接/外部链接/隐藏表
+  sanitize: false

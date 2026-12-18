@@ -7,8 +7,10 @@ Pipeline (per worksheet):
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import inspect
+import json
 import os
 import re
 import secrets
@@ -22,6 +24,7 @@ import pandas as pd
 
 from executor import CodeRejected, normalize_result, run_code
 from llm_client import BaseLLM
+from risk import assess_sheet, overall_risk, profile_sheet
 from masker import (
     COUNT_HINTS,
     ID_HINTS,
@@ -42,13 +45,13 @@ SYSTEM_PLAN = """\
 你的任务是：理解用户问题，写出可执行的 pandas 代码，由本地程序在原始数据上运行。
 
 必须遵守：
-1. 分类/文本列的值是稳定 Token（形如 ⟦T:...⟧）。可以原样用于筛选、分组、去重、计数、连接；不要臆造 Token，也不要把它们当成人名/地名解释。
+1. 分类/文本列的值是稳定 Token（形如 ⟦T:...⟧，可逆；⟦H:...⟧ 为不可逆一致性 Token）。可以原样用于筛选、分组、去重、计数、连接；不要臆造 Token，也不要把它们当成人名/地名解释。`format_token`/`redact` 列按脱敏后的形态使用，不要反推原值。
 2. 数值列在样例中经过缩放脱敏，仅用于了解分布形态。真实计算时不要依赖样例中的数值量级，禁止硬编码任何业务阈值、费率、日期边界。
 3. 所有业务参数从 params[键名] 读取；所有业务规则通过 rules[函数名] 调用。真实值和实现都在本地，不会发给你。
 4. 只输出一个 ```python 代码块。执行环境已预置 df、pd、np、params、rules、math、json、re、datetime、timedelta、statistics。
 5. 代码必须把最终结果赋值给变量 result，类型可以是 DataFrame / Series / dict / 标量。
 6. 禁止读写文件、访问网络、使用 os/sys/subprocess/pickle 等；禁止调用 to_csv/to_excel 等写出方法。
-7. 若按类别聚合，请包含一列“记录数”（计数），本地会据此做小样本抑制。
+7. 聚合结果必须包含一个名为“记录数”的计数字段（本地依赖该列做小样本抑制；缺失时会触发警告，疑似计数的整型列会被启发式抑制）。
 8. 代码要能处理缺失值；不要修改原始表结构之外的全局状态。
 9. 优先使用列内相对比较（中位数、分位数、排名、nlargest/nsmallest）表达筛选；绝对阈值一律走 params。
 10. 日期列在样例中做过整体平移，禁止从样例推断具体年月；需要时间维度时直接对日期列做 dt 运算，本地会用真实日期。
@@ -118,53 +121,61 @@ SYSTEM_INTERPRET = """\
 # ---------------------------------------------------------------------------
 
 
-def list_sheets(path: str | Path) -> list[str]:
-    with pd.ExcelFile(path, engine="openpyxl") as workbook:
-        return list(workbook.sheet_names)
+SINGLE_SHEET = "Sheet1"
 
 
-def resolve_sheets(path: str | Path, spec: Any = None) -> list[str]:
+def _is_excel(path: str | Path) -> bool:
+    return Path(path).suffix.lower() in {".xlsx", ".xlsm", ".xls"}
+
+
+def _sheet_meta(path: str | Path) -> list[tuple[str, bool]]:
+    """Return (sheet_name, is_visible) pairs for Excel; one logical sheet otherwise."""
+    path = Path(path)
+    if not _is_excel(path):
+        return [(SINGLE_SHEET, True)]
+    from openpyxl import load_workbook
+
+    wb = load_workbook(path, read_only=True)
+    try:
+        return [(ws.title, ws.sheet_state == "visible") for ws in wb.worksheets]
+    finally:
+        wb.close()
+
+
+def list_sheets(path: str | Path, include_hidden: bool = True) -> list[str]:
+    return [name for name, visible in _sheet_meta(path) if include_hidden or visible]
+
+
+def resolve_sheets(
+    path: str | Path, spec: Any = None, include_hidden: bool = False
+) -> list[str]:
     """Resolve "all", "Sheet1,Sheet2" or "0,2" into actual sheet names."""
-    names = list_sheets(path)
+    meta = _sheet_meta(path)
+    all_names = [name for name, _ in meta]
+    visible_names = [name for name, visible in meta if visible]
     if spec is None or str(spec).strip().lower() in {"", "all", "*"}:
-        return names
+        return all_names if include_hidden else visible_names
 
     selected: list[str] = []
     for part in str(spec).split(","):
         token = part.strip()
         if not token:
             continue
-        if token in names:
+        if token in all_names:
             selected.append(token)
         elif token.isdigit():
             index = int(token)
-            if index < 0 or index >= len(names):
-                raise ValueError(f"工作表索引越界：{index}（共 {len(names)} 个）")
-            selected.append(names[index])
+            if index < 0 or index >= len(all_names):
+                raise ValueError(f"工作表索引越界：{index}（共 {len(all_names)} 个）")
+            selected.append(all_names[index])
         else:
-            raise ValueError(f"找不到工作表：{token}（可选：{', '.join(names)}）")
+            raise ValueError(f"找不到工作表：{token}（可选：{', '.join(all_names)}）")
 
     # De-duplicate while preserving order.
     return list(dict.fromkeys(selected))
 
 
-def read_excel_smart(path: str | Path, sheet: int | str = 0) -> pd.DataFrame:
-    """Read a worksheet while forcing identifier-like columns to strings."""
-    head = pd.read_excel(path, sheet_name=sheet, nrows=0, engine="openpyxl")
-    dtype: dict[Any, type[str]] = {}
-    for col in head.columns:
-        name = str(col)
-        low = name.lower()
-        if any(h in name for h in PHONE_HINTS + ID_HINTS) or low in {
-            "id",
-            "uid",
-            "uuid",
-        }:
-            dtype[col] = str
-
-    df = pd.read_excel(path, sheet_name=sheet, dtype=dtype, engine="openpyxl")
-    df = df.dropna(how="all")
-
+def _dedupe_columns(df: pd.DataFrame) -> pd.DataFrame:
     new_cols: list[str] = []
     seen: dict[str, int] = {}
     for col in df.columns:
@@ -177,6 +188,79 @@ def read_excel_smart(path: str | Path, sheet: int | str = 0) -> pd.DataFrame:
             new_cols.append(name)
     df.columns = new_cols
     return df
+
+
+def _force_identifier_strings(df: pd.DataFrame, columns: list[Any]) -> pd.DataFrame:
+    for col in columns:
+        if col not in df.columns:
+            continue
+        df[col] = df[col].map(lambda v: str(v) if pd.notna(v) else v)
+    return df
+
+
+def _identifier_columns(columns: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    for col in columns:
+        name = str(col)
+        low = name.lower()
+        if any(h in name for h in PHONE_HINTS + ID_HINTS) or low in {
+            "id",
+            "uid",
+            "uuid",
+        }:
+            out.append(col)
+    return out
+
+
+def read_excel_smart(path: str | Path, sheet: int | str = 0) -> pd.DataFrame:
+    """Read Excel/CSV/Parquet while forcing identifier-like columns to strings."""
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix in {".csv", ".txt"}:
+        head = pd.read_csv(path, nrows=0)
+        id_cols = _identifier_columns(list(head.columns))
+        dtype = {c: str for c in id_cols}
+        df = pd.read_csv(path, dtype=dtype)
+    elif suffix in {".parquet", ".pq"}:
+        try:
+            df = pd.read_parquet(path)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(
+                "读取 Parquet 失败；请安装 pyarrow（uv sync --extra parquet）"
+            ) from exc
+        df = _force_identifier_strings(df, _identifier_columns(list(df.columns)))
+    else:
+        head = pd.read_excel(path, sheet_name=sheet, nrows=0, engine="openpyxl")
+        dtype = {c: str for c in _identifier_columns(list(head.columns))}
+        df = pd.read_excel(path, sheet_name=sheet, dtype=dtype, engine="openpyxl")
+
+    df = df.dropna(how="all")
+    return _dedupe_columns(df)
+
+
+def sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def append_audit_log(log_path: str | Path | None, event: dict[str, Any]) -> None:
+    if not log_path:
+        return
+    path = Path(log_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(event, ensure_ascii=False, default=str) + "\n"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(line)
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -216,13 +300,17 @@ def load_rules(module_path: str | Path) -> tuple[dict[str, Any], str]:
     if cached and cached[0] == mtime:
         return cached[1], cached[2]
 
-    spec = importlib.util.spec_from_file_location("biz_rules", str(path))
+    # Derive the module name from the path: a fixed name would make two
+    # different rules files overwrite each other in sys.modules (and pickling
+    # a function would then reference whichever module was loaded last).
+    modname = "biz_rules_" + hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:8]
+    spec = importlib.util.spec_from_file_location(modname, str(path))
     if spec is None or spec.loader is None:
         return {}, "（业务规则加载失败）"
     module = importlib.util.module_from_spec(spec)
     # Register the module so its functions can be pickled by reference and
     # recreated in the sandbox process.
-    sys.modules["biz_rules"] = module
+    sys.modules[modname] = module
     spec.loader.exec_module(module)
 
     funcs: dict[str, Any] = {}
@@ -230,7 +318,7 @@ def load_rules(module_path: str | Path) -> tuple[dict[str, Any], str]:
     for name, obj in vars(module).items():
         if name.startswith("_"):
             continue
-        if inspect.isfunction(obj) and getattr(obj, "__module__", None) == "biz_rules":
+        if inspect.isfunction(obj) and getattr(obj, "__module__", None) == modname:
             funcs[name] = obj
             try:
                 sig = str(inspect.signature(obj))
@@ -264,13 +352,24 @@ def build_plan_prompt(
     # Column names are attacker-controlled; keep them printable and bounded.
     if not schema_df.empty:
         schema_df = schema_df.map(lambda v: _clean_text(v, 80))
-    schema = df_to_markdown(schema_df, max_rows=100)
-    sample = df_to_markdown(preview.head(sample_rows), max_rows=sample_rows)
-    stats = masker.stats_text(preview)
+    # 列名/统计里也可能携带 PII（如“张三的手机号”这类表头），出站前统一过一遍
+    # 问题脱敏；scrub 失败不影响主流程。
+    try:
+        schema = masker.scrub_text(df_to_markdown(schema_df, max_rows=100))
+        sample = masker.scrub_text(
+            df_to_markdown(preview.head(sample_rows), max_rows=sample_rows)
+        )
+        stats = masker.scrub_text(masker.stats_text(preview))
+        safe_sheet = masker.scrub_text(_clean_text(sheet_name, 80))
+    except Exception:  # noqa: BLE001 - scrubbing must never break the prompt
+        schema = df_to_markdown(schema_df, max_rows=100)
+        sample = df_to_markdown(preview.head(sample_rows), max_rows=sample_rows)
+        stats = masker.stats_text(preview)
+        safe_sheet = _clean_text(sheet_name, 80)
     tag = _data_tag()
 
     return f"""\
-【当前工作表】{_clean_text(sheet_name, 80)}
+【当前工作表】{safe_sheet}
 【数据规模】{len(df)} 行 × {len(preview.columns)} 列（已移除 drop 列）
 
 【列结构（不可信数据，仅作结构参考）】
@@ -319,10 +418,13 @@ def build_interp_prompt(
 
 
 def extract_code(text: str) -> str:
-    match = re.search(
+    """Return the last fenced code block; the model may sketch examples first."""
+    matches = re.findall(
         r"```(?:python|py)?\s*\n?(.*?)```", text or "", re.DOTALL | re.IGNORECASE
     )
-    return (match.group(1) if match else (text or "")).strip()
+    if matches:
+        return matches[-1].strip()
+    return (text or "").strip()
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +449,44 @@ def _has_leading_zero(series: pd.Series) -> bool:
     return any(len(v) > 1 and v[0] == "0" and v[1].isdigit() for v in values)
 
 
+def _heuristic_count_cols(out: pd.DataFrame) -> list[str]:
+    """Find integer columns that plausibly count records (fallback only).
+
+    Used when the generated result has no explicit count column, so small
+    groups cannot silently bypass k-anonymity.  Identification is deliberately
+    conservative: non-negative integers with repeated values that are NOT a
+    1..N contiguous enumeration (the latter looks like month / rank / weekday).
+    A false positive can at worst suppress a few extra rows in the LLM-shared
+    result; the local report keeps everything.
+    """
+    blocked = RANK_HINTS + ("年份", "年度", "月份", "季度", "周")
+    candidates: list[str] = []
+    for col in out.columns:
+        name = str(col).lower()
+        if any(h in name for h in blocked) or any(h in name for h in RATE_HINTS):
+            continue
+        converted = pd.to_numeric(out[col], errors="coerce")
+        if float(converted.notna().mean()) < 0.95:
+            continue
+        vals = converted.dropna()
+        if vals.empty:
+            continue
+        if not bool((vals % 1 == 0).all()):
+            continue
+        if float(vals.min()) < 0 or float(vals.max()) > 1000:
+            continue
+        unique = vals.unique()
+        if len(unique) >= len(vals):
+            continue  # 几乎全唯一，更像主键/序号
+        if (
+            len(unique) == int(vals.max()) - int(vals.min()) + 1
+            and float(vals.min()) == 1.0
+        ):
+            continue  # 1..N 连续枚举更像月份/序号，而不是记录计数
+        candidates.append(col)
+    return candidates
+
+
 def share_result(
     result_df: pd.DataFrame,
     masker: Masker,
@@ -363,11 +503,12 @@ def share_result(
     out.columns = [str(c) for c in out.columns]
     notes: list[str] = []
 
-    # Only model-produced aggregate counts are used for k-anonymity.  A source
-    # measure such as "销售数量" is a value column, not a count of records.
-    count_cols = [
-        c for c in out.columns if any(h in c.lower() for h in COUNT_AGG_HINTS)
-    ]
+    # k-匿名判定使用“记录计数”的并集词表：LLM 可能用“人数/次数/条数”等
+    # 同义词命名计数列，漏识别会静默放行小样本分组。
+    # 注意：缩放豁免仍使用较窄的 COUNT_AGG_HINTS，避免把“销售数量”这类
+    # 源度量列误保留为真实值。
+    count_hints = tuple(dict.fromkeys(COUNT_AGG_HINTS + COUNT_HINTS))
+    count_cols = [c for c in out.columns if any(h in c.lower() for h in count_hints)]
     if count_cols:
         before = len(out)
         keep = pd.Series(True, index=out.index)
@@ -377,8 +518,27 @@ def share_result(
         out = out[keep]
         if len(out) < before:
             notes.append(f"已抑制 {before - len(out)} 个小样本分组（计数 < {k}）")
+    elif len(out) <= 1:
+        notes.append(f"结果为单行/空汇总，无需小样本抑制（建议 k={k}）")
     else:
-        notes.append(f"结果中未发现计数字段，未做小样本抑制（建议 k={k}）")
+        heuristic_cols = _heuristic_count_cols(out)
+        if heuristic_cols:
+            before = len(out)
+            keep = pd.Series(True, index=out.index)
+            for col in heuristic_cols:
+                converted = pd.to_numeric(out[col], errors="coerce")
+                keep &= converted.isna() | (converted >= k)
+            out = out[keep]
+            notes.append(
+                "结果中没有显式计数字段，已按疑似计数列（"
+                + ", ".join(str(c) for c in heuristic_cols[:6])
+                + f"）做启发式小样本抑制（计数 < {k}，抑制 {before - len(out)} 行）"
+            )
+        else:
+            notes.append(
+                f"[警告] 结果中没有可识别的计数字段，未做小样本抑制（k={k}）；"
+                "行级或小样本分组可能被外部关联。建议让分析代码为聚合结果补一列“记录数”。"
+            )
 
     scale: float | None = None
     scaled_cols: list[str] = []
@@ -395,7 +555,8 @@ def share_result(
             if any(h in col.lower() for h in COUNT_AGG_HINTS + RANK_HINTS):
                 kept_cols.append(col)
                 continue
-            if any(h in col for h in ("年份", "年度", "月份", "季度", "周")):
+            if any(h in col for h in ("年份", "年度")):
+                # 年份本身低敏感、跨度小，保留真实值便于按年对比。
                 kept_cols.append(col)
                 continue
             if pd.api.types.is_datetime64_any_dtype(
@@ -409,11 +570,20 @@ def share_result(
                 kept_cols.append(col)
                 continue
             converted = pd.to_numeric(out[col], errors="coerce")
-            if float(converted.notna().mean()) < 0.8:
+            parseable = float(converted.notna().mean())
+            if parseable == 0.0:
                 kept_cols.append(col)
                 continue
-            out[col] = (converted * scale).round(4)
-            scaled_cols.append(col)
+            is_numeric_col = pd.api.types.is_numeric_dtype(out[col])
+            # 数值列一律缩放；文本列只有几乎全是数字（≥95%）才缩放，
+            # 否则整列改型会破坏 ID/编号的语义（混合文本列保留原样）。
+            # 月份/季度/周是准标识符，与其他保留列组合会放大重识别风险，
+            # 因此不再无条件保留，统一按系数缩放。
+            if is_numeric_col or parseable >= 0.95:
+                out[col] = (converted * scale).round(4)
+                scaled_cols.append(col)
+            else:
+                kept_cols.append(col)
 
         if scaled_cols:
             shown = ", ".join(scaled_cols[:8])
@@ -479,13 +649,33 @@ def _format_numbers(ws) -> None:
                     cell.number_format = fmt
 
 
-def _style_report(path: Path, sheets: set[str]) -> None:
+def _postprocess_report(path: Path, sheets: set[str], sanitize: bool) -> None:
+    """Style the report and (optionally) sanitize it in a single load/save pass.
+
+    Previously styling and sanitizing each loaded and saved the workbook,
+    which tripled openpyxl's cost on large reports.
+    """
     from openpyxl import load_workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
     wb = load_workbook(path)
-    for ws in wb.worksheets:
+    for ws in list(wb.worksheets):
+        if ws.sheet_state != "visible":
+            if sanitize:
+                wb.remove(ws)
+            continue
+        if sanitize:
+            for row in ws.iter_rows():
+                for cell in row:
+                    if cell.comment is not None:
+                        cell.comment = None
+                    if cell.hyperlink is not None:
+                        cell.hyperlink = None
+            try:
+                ws._hyperlinks = []  # type: ignore[attr-defined]
+            except Exception:
+                pass
         if ws.title not in sheets:
             continue
         for cell in ws[1]:
@@ -533,6 +723,11 @@ def _style_report(path: Path, sheets: set[str]) -> None:
         for col, width in widths.items():
             ws.column_dimensions[col].width = width
 
+    if sanitize:
+        try:
+            wb._external_links.clear()  # type: ignore[attr-defined]
+        except Exception:
+            pass
     wb.save(path)
 
 
@@ -544,6 +739,9 @@ def write_report(
     policies: pd.DataFrame,
     logs: pd.DataFrame,
     template: str | Path | None = None,
+    risk_df: pd.DataFrame | None = None,
+    profile_df: pd.DataFrame | None = None,
+    sanitize: bool = False,
 ) -> Path:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -560,15 +758,62 @@ def write_report(
     if mode == "a":
         writer_kwargs["if_sheet_exists"] = "replace"
 
+    risk_df = (
+        risk_df
+        if risk_df is not None
+        else pd.DataFrame(columns=["工作表", "检查项", "结果", "风险级别", "建议"])
+    )
+    profile_df = (
+        profile_df
+        if profile_df is not None
+        else pd.DataFrame(columns=["工作表", "列名", "原始类型"])
+    )
+
     with pd.ExcelWriter(out_path, **writer_kwargs) as writer:
         summary.to_excel(writer, sheet_name="分析结论", index=False)
         result_df.to_excel(writer, sheet_name="结果数据", index=False)
         shared.to_excel(writer, sheet_name="LLM所见结果", index=False)
         policies.to_excel(writer, sheet_name="脱敏策略", index=False)
+        risk_df.to_excel(writer, sheet_name="风险提示", index=False)
+        profile_df.to_excel(writer, sheet_name="数据画像", index=False)
         logs.to_excel(writer, sheet_name="运行日志", index=False)
 
-    _style_report(
-        out_path, {"分析结论", "结果数据", "LLM所见结果", "脱敏策略", "运行日志"}
+    _postprocess_report(
+        out_path,
+        {
+            "分析结论",
+            "结果数据",
+            "LLM所见结果",
+            "脱敏策略",
+            "风险提示",
+            "数据画像",
+            "运行日志",
+        },
+        sanitize,
+    )
+    try:
+        out_path.chmod(0o600)
+    except OSError:
+        pass
+    return out_path
+
+
+def write_dry_run_report(
+    out_path: str | Path,
+    summary: pd.DataFrame,
+    policies: pd.DataFrame,
+    risk_df: pd.DataFrame,
+    profile_df: pd.DataFrame,
+) -> Path:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with pd.ExcelWriter(out_path, engine="openpyxl", mode="w") as writer:
+        summary.to_excel(writer, sheet_name="分析结论", index=False)
+        policies.to_excel(writer, sheet_name="脱敏策略", index=False)
+        risk_df.to_excel(writer, sheet_name="风险提示", index=False)
+        profile_df.to_excel(writer, sheet_name="数据画像", index=False)
+    _postprocess_report(
+        out_path, {"分析结论", "脱敏策略", "风险提示", "数据画像"}, False
     )
     try:
         out_path.chmod(0o600)
@@ -580,7 +825,11 @@ def write_report(
 def _with_sheet(df: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
     out = df.copy()
     if "工作表" in out.columns:
-        out = out.rename(columns={"工作表": "工作表_结果"})
+        # 结果里可能本身就有“工作表/工作表_结果”列，重命名前先找到空位。
+        rename_to = "工作表_结果"
+        while rename_to in out.columns:
+            rename_to += "_2"
+        out = out.rename(columns={"工作表": rename_to})
     if out.empty and out.shape[1] == 0:
         return pd.DataFrame({"工作表": [sheet_name]})
     out.insert(0, "工作表", sheet_name)
@@ -628,8 +877,12 @@ def _analyze_sheet(
     max_result_cols: int,
     restore_tokens: bool,
     hide_paths: list[Path],
+    df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    df = read_excel_smart(excel_path, sheet_name)
+    # The orchestrator may pass a cached frame so each sheet is read from disk
+    # only once (the preload pass already read it).
+    if df is None:
+        df = read_excel_smart(excel_path, sheet_name)
     if df.empty:
         raise ValueError("工作表为空")
 
@@ -642,6 +895,9 @@ def _analyze_sheet(
         rng_salt=rng_salt,
     )
     preview, exec_df, original = masker.build(df)
+    k_anon = int(masker.settings.get("k_anonymity", 5))
+    risk_df = assess_sheet(original, masker, preview, k=k_anon)
+    profile_df = profile_sheet(original, masker)
 
     # Scrub the question before it leaves the machine; this can create new
     # tokens, so the combined vault is written after all sheets are processed.
@@ -761,6 +1017,9 @@ def _analyze_sheet(
         "interp_prompt": interp_prompt,
         "safe_question": safe_question,
         "restore_tokens": restore_tokens,
+        "risk": risk_df,
+        "profile": profile_df,
+        "risk_level": overall_risk(risk_df),
     }
 
 
@@ -773,23 +1032,57 @@ def analyze(
     excel_path: str | Path,
     question: str,
     cfg: dict,
-    llm: BaseLLM,
+    llm: BaseLLM | None = None,
     sheets: Any = None,
     out_path: str | Path = "output/report.xlsx",
     vault_path: str | Path = "output/vault.enc",
     key_path: str | Path = ".keys/master.key",
     write_back: bool = False,
     restore_tokens: bool | None = None,
+    dry_run: bool = False,
+    include_hidden: bool = False,
+    sanitize: bool | None = None,
+    audit_log: str | Path | None = None,
+    reuse_salt: str | None = None,
 ) -> dict[str, Any]:
-    sheet_names = resolve_sheets(excel_path, sheets)
+    excel_path = Path(excel_path)
+    if not excel_path.exists():
+        raise ValueError(f"输入文件不存在：{excel_path}")
+    if write_back and not _is_excel(excel_path):
+        raise ValueError("--write-back 仅支持 Excel 文件")
+    if not dry_run and llm is None:
+        raise ValueError("非 dry-run 模式需要传入 llm")
+
+    source_sha256 = sha256_file(excel_path)
+    all_meta = _sheet_meta(excel_path)
+    sheet_names = resolve_sheets(excel_path, sheets, include_hidden=include_hidden)
     if not sheet_names:
         raise ValueError("没有可分析的工作表")
+    skipped_hidden = [
+        name for name, visible in all_meta if not visible and name not in sheet_names
+    ]
 
     masking_cfg = cfg.get("masking", {}) or {}
     execution_cfg = cfg.get("execution", {}) or {}
     report_cfg = cfg.get("report", {}) or {}
+    audit_cfg = cfg.get("audit", {}) or {}
+    policy_version = int((cfg.get("policy", {}) or {}).get("version", 1))
+    dataset_id = str(
+        cfg.get("dataset_id")
+        or f"ds_{datetime.now():%Y%m%d_%H%M%S}_{source_sha256[:8]}"
+    )
+    audit_path: str | Path | None
+    if audit_log is not None:
+        audit_path = audit_log
+    elif audit_cfg.get("enabled", True):
+        audit_path = audit_cfg.get("log_file")
+    else:
+        audit_path = None
 
-    session_salt = os.environ.get("MASK_SALT") or secrets.token_hex(32)
+    # The salt decides token & date-shift reproducibility: a random salt makes
+    # each run unlinkable; MASK_SALT / reuse_salt make repeated runs share the
+    # same token namespace (needed to join reports across runs).
+    session_salt = reuse_salt or os.environ.get("MASK_SALT") or secrets.token_hex(32)
     session_date_delta = make_date_delta(cfg, session_salt)
     share_tokens = bool(masking_cfg.get("cross_sheet_tokens", True))
     token_registry: dict[str, dict] = {}
@@ -799,11 +1092,13 @@ def analyze(
     max_result_cols = int(execution_cfg.get("max_result_cols", 200))
     if restore_tokens is None:
         restore_tokens = bool(report_cfg.get("restore_tokens", True))
+    if sanitize is None:
+        sanitize = bool(report_cfg.get("sanitize", False))
 
     project_root = Path(__file__).resolve().parent
     hide_paths = [
         project_root,
-        Path(excel_path),
+        excel_path,
         Path(vault_path),
         Path(out_path),
         Path(key_path),
@@ -827,14 +1122,154 @@ def analyze(
                 f"{session_salt}|rng|sheet:{sheet_name}",
             )
 
+    if dry_run:
+        summary_rows: list[dict[str, Any]] = []
+        policy_frames: list[pd.DataFrame] = []
+        risk_frames: list[pd.DataFrame] = []
+        profile_frames: list[pd.DataFrame] = []
+        errors: list[dict[str, str]] = []
+        sheet_info: dict[str, dict[str, Any]] = {}
+        for sheet_name in sheet_names:
+            try:
+                df = read_excel_smart(excel_path, sheet_name)
+                if df.empty:
+                    raise ValueError("工作表为空")
+                sheet_salt, sheet_registry, sheet_rng_salt = sheet_scopes[sheet_name]
+                masker = Masker(
+                    cfg,
+                    salt=sheet_salt,
+                    sheet_name=sheet_name,
+                    token_registry=sheet_registry,
+                    date_delta=session_date_delta,
+                    rng_salt=sheet_rng_salt,
+                )
+                preview, _exec_df, original = masker.build(df)
+                k_anon = int(masker.settings.get("k_anonymity", 5))
+                risk = assess_sheet(original, masker, preview, k=k_anon)
+                profile = profile_sheet(original, masker)
+                policy = masker.policy_summary()
+                policy_frames.append(_with_sheet(policy, sheet_name))
+                risk_frames.append(_with_sheet(risk, sheet_name))
+                profile_frames.append(_with_sheet(profile, sheet_name))
+                summary_rows.append(
+                    {
+                        "工作表": sheet_name,
+                        "用户问题": question,
+                        "分析结论": "dry-run：未调用 LLM，未写 vault；请检查脱敏策略与风险提示。",
+                        "数据规模": f"{len(df)} 行 × {len(preview.columns)} 列",
+                        "共享策略": "dry-run",
+                        "结论性质": "仅策略/风险预检，无模型分析",
+                        "隐私说明": "dry-run 不向云端发送任何数据",
+                        "策略版本": policy_version,
+                        "风险等级": overall_risk(risk),
+                        "状态": "dry-run",
+                        "错误": "",
+                    }
+                )
+                sheet_info[sheet_name] = {
+                    "policy": policy,
+                    "risk": risk,
+                    "profile": profile,
+                    "risk_level": overall_risk(risk),
+                }
+            except Exception as exc:  # noqa: BLE001 - isolate per sheet
+                errors.append(
+                    {"工作表": sheet_name, "错误": f"{type(exc).__name__}: {exc}"}
+                )
+                summary_rows.append(
+                    {
+                        "工作表": sheet_name,
+                        "用户问题": question,
+                        "分析结论": "",
+                        "数据规模": "",
+                        "共享策略": "",
+                        "结论性质": "",
+                        "隐私说明": "",
+                        "策略版本": policy_version,
+                        "风险等级": "",
+                        "状态": "失败",
+                        "错误": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+
+        if not sheet_info:
+            detail = "\n".join(f"- {e['工作表']}: {e['错误']}" for e in errors)
+            raise RuntimeError("所有工作表 dry-run 失败：\n" + detail)
+
+        summary_df = pd.DataFrame(summary_rows)
+        policy_df = (
+            pd.concat(policy_frames, ignore_index=True, sort=False)
+            if policy_frames
+            else pd.DataFrame()
+        )
+        risk_df = (
+            pd.concat(risk_frames, ignore_index=True, sort=False)
+            if risk_frames
+            else pd.DataFrame()
+        )
+        profile_df = (
+            pd.concat(profile_frames, ignore_index=True, sort=False)
+            if profile_frames
+            else pd.DataFrame()
+        )
+        report_path = write_dry_run_report(
+            out_path=out_path,
+            summary=summary_df,
+            policies=policy_df,
+            risk_df=risk_df,
+            profile_df=profile_df,
+        )
+        event = {
+            "event": "dry_run",
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "user": os.environ.get("USER") or os.environ.get("USERNAME", ""),
+            "dataset_id": dataset_id,
+            "policy_version": policy_version,
+            "source_file": str(excel_path),
+            "source_sha256": source_sha256,
+            "report": str(report_path),
+            "report_sha256": sha256_file(report_path),
+            "vault": None,
+            "sheets": sheet_names,
+            "skipped_hidden": skipped_hidden,
+            "sandbox": sandbox,
+            "risk_level": overall_risk(risk_df),
+            "errors": errors,
+        }
+        append_audit_log(audit_path, event)
+        return {
+            "report": str(report_path),
+            "vault": None,
+            "sheets": sheet_info,
+            "result": pd.DataFrame(),
+            "shared": pd.DataFrame(),
+            "narratives": {},
+            "errors": errors,
+            "restore_tokens": bool(restore_tokens),
+            "sandbox": sandbox,
+            "dry_run": True,
+            "include_hidden": include_hidden,
+            "skipped_hidden": skipped_hidden,
+            "source_sha256": source_sha256,
+            "dataset_id": dataset_id,
+            "policy_version": policy_version,
+            "risk": risk_df,
+            "risk_level": overall_risk(risk_df),
+            "profile": profile_df,
+            "audit_log": str(audit_path) if audit_path else None,
+        }
+
     # Pre-scan token columns across all selected sheets. This makes question
     # scrubbing global: a value that appears only in sheet B is replaced before
-    # sheet A's prompt is sent to the cloud.
+    # sheet A's prompt is sent to the cloud.  The frames read here are cached
+    # so every sheet is parsed from disk only once per run.
+    sheet_frames: dict[str, pd.DataFrame] = {}
     if bool(masking_cfg.get("preload_tokens", True)):
         for sheet_name in sheet_names:
             sheet_salt, sheet_registry, sheet_rng_salt = sheet_scopes[sheet_name]
             try:
                 df = read_excel_smart(excel_path, sheet_name)
+                sheet_frames[sheet_name] = df
                 Masker(
                     cfg,
                     salt=sheet_salt,
@@ -845,6 +1280,7 @@ def analyze(
                 ).preload_tokens(df)
             except Exception:
                 # The main loop below reports the actual per-sheet error.
+                sheet_frames.pop(sheet_name, None)
                 continue
 
     params_real, params_desc = load_params(cfg)
@@ -883,6 +1319,7 @@ def analyze(
                     max_result_cols=max_result_cols,
                     restore_tokens=bool(restore_tokens),
                     hide_paths=hide_paths,
+                    df=sheet_frames.pop(sheet_name, None),
                 )
             )
         except Exception as exc:  # noqa: BLE001 - isolate failures per sheet
@@ -905,6 +1342,10 @@ def analyze(
         combined_vault: dict[str, Any] = {
             "version": 2,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "dataset_id": dataset_id,
+            "policy_version": policy_version,
+            "source_sha256": source_sha256,
+            "tool": "datamask",
             "cross_sheet_tokens": True,
             "salt": session_salt,
             "tokens": token_registry,
@@ -917,6 +1358,10 @@ def analyze(
         combined_vault = {
             "version": 2,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "dataset_id": dataset_id,
+            "policy_version": policy_version,
+            "source_sha256": source_sha256,
+            "tool": "datamask",
             "cross_sheet_tokens": False,
             "sheets": {
                 item["sheet"]: {
@@ -934,12 +1379,16 @@ def analyze(
     result_frames: list[pd.DataFrame] = []
     shared_frames: list[pd.DataFrame] = []
     policy_frames: list[pd.DataFrame] = []
+    risk_frames: list[pd.DataFrame] = []
+    profile_frames: list[pd.DataFrame] = []
 
     for item in successes:
         sheet = item["sheet"]
         result_frames.append(_with_sheet(item["result"], sheet))
         shared_frames.append(_with_sheet(item["shared"], sheet))
         policy_frames.append(_with_sheet(item["policy"], sheet))
+        risk_frames.append(_with_sheet(item["risk"], sheet))
+        profile_frames.append(_with_sheet(item["profile"], sheet))
         summary_rows.append(
             {
                 "工作表": sheet,
@@ -954,6 +1403,8 @@ def analyze(
                     item["share_meta"].get("sharing", "scaled"),
                     item["share_meta"],
                 ),
+                "策略版本": policy_version,
+                "风险等级": item.get("risk_level", ""),
                 "状态": "成功",
                 "错误": "",
             }
@@ -978,6 +1429,8 @@ def analyze(
                 "共享策略": "",
                 "结论性质": "",
                 "隐私说明": "",
+                "策略版本": policy_version,
+                "风险等级": "",
                 "状态": "失败",
                 "错误": error["错误"],
             }
@@ -1007,8 +1460,25 @@ def analyze(
         if policy_frames
         else pd.DataFrame()
     )
+    risk_df = (
+        pd.concat(risk_frames, ignore_index=True, sort=False)
+        if risk_frames
+        else pd.DataFrame()
+    )
+    profile_df = (
+        pd.concat(profile_frames, ignore_index=True, sort=False)
+        if profile_frames
+        else pd.DataFrame()
+    )
     summary_df = pd.DataFrame(summary_rows)
     log_df = pd.DataFrame(log_rows)
+
+    write_back_warning = ""
+    if write_back and not sanitize:
+        write_back_warning = (
+            "write-back 副本可能保留原模板中的批注/超链接/外部链接/隐藏表/宏；"
+            "需要清理请加 --sanitize"
+        )
 
     report_path = write_report(
         out_path=out_path,
@@ -1018,7 +1488,47 @@ def analyze(
         policies=policy_df,
         logs=log_df,
         template=excel_path if write_back else None,
+        risk_df=risk_df,
+        profile_df=profile_df,
+        sanitize=sanitize,
     )
+
+    column_policies: dict[str, dict[str, str]] = {}
+    for item in successes:
+        pol_df = item["policy"]
+        if {"列名", "脱敏方式"}.issubset(pol_df.columns):
+            column_policies[item["sheet"]] = {
+                str(row["列名"]): str(row["脱敏方式"]) for _, row in pol_df.iterrows()
+            }
+
+    token_count = (
+        len(token_registry)
+        if share_tokens
+        else sum(len(sheet_scopes[item["sheet"]][1]) for item in successes)
+    )
+    event = {
+        "event": "mask",
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "user": os.environ.get("USER") or os.environ.get("USERNAME", ""),
+        "dataset_id": dataset_id,
+        "policy_version": policy_version,
+        "source_file": str(excel_path),
+        "source_sha256": source_sha256,
+        "report": str(report_path),
+        "report_sha256": sha256_file(report_path),
+        "vault": str(vault_path),
+        "vault_sha256": sha256_file(vault_path),
+        "sheets": [item["sheet"] for item in successes],
+        "skipped_hidden": skipped_hidden,
+        "restore_tokens": bool(restore_tokens),
+        "sandbox": sandbox,
+        "risk_level": overall_risk(risk_df),
+        "token_count": token_count,
+        "columns": column_policies,
+        "errors": errors,
+        "write_back_warning": write_back_warning,
+    }
+    append_audit_log(audit_path, event)
 
     return {
         "report": str(report_path),
@@ -1033,6 +1543,9 @@ def analyze(
                 "prompt": item["prompt"],
                 "interp_prompt": item["interp_prompt"],
                 "share_meta": item["share_meta"],
+                "risk": item["risk"],
+                "profile": item["profile"],
+                "risk_level": item["risk_level"],
             }
             for item in successes
         },
@@ -1042,4 +1555,15 @@ def analyze(
         "errors": errors,
         "restore_tokens": bool(restore_tokens),
         "sandbox": sandbox,
+        "dry_run": False,
+        "include_hidden": include_hidden,
+        "skipped_hidden": skipped_hidden,
+        "source_sha256": source_sha256,
+        "dataset_id": dataset_id,
+        "policy_version": policy_version,
+        "risk": risk_df,
+        "risk_level": overall_risk(risk_df),
+        "profile": profile_df,
+        "audit_log": str(audit_path) if audit_path else None,
+        "write_back_warning": write_back_warning,
     }

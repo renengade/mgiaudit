@@ -34,11 +34,7 @@ from mask_flow import (
 
 
 def _mask_output_path(excel_path: Path, out: str | None) -> Path:
-    return (
-        Path(out)
-        if out
-        else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
-    )
+    return Path(out) if out else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
 
 
 def _run_mask(
@@ -49,9 +45,7 @@ def _run_mask(
 ) -> int:
     mask_out = _mask_output_path(excel_path, args.out)
     try:
-        result = mask_workbook(
-            excel_path, cfg, states, mask_out, sheets=args.sheets
-        )
+        result = mask_workbook(excel_path, cfg, states, mask_out, sheets=args.sheets)
     except Exception as exc:  # noqa: BLE001
         print(
             f"[error] 脱敏执行失败：{type(exc).__name__}: {exc}",
@@ -68,7 +62,8 @@ def _run_mask(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="datamask：Excel 本地脱敏 + 云端 LLM 规划 + 本地真实数据计算"
+        prog="datamask",
+        description="datamask：Excel 本地脱敏 + 云端 LLM 规划 + 本地真实数据计算",
     )
     parser.add_argument("excel", help="输入 Excel 文件路径")
     parser.add_argument("--config", default="config.yaml", help="配置文件")
@@ -81,9 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         "--question",
         default="请分析当前工作表的数据：找出关键规律、异常和风险点，并给出可执行建议。",
     )
-    parser.add_argument(
-        "--out", default=None, help="报告/脱敏副本路径（见 --mode）"
-    )
+    parser.add_argument("--out", default=None, help="报告/脱敏副本路径（见 --mode）")
     parser.add_argument("--vault", default=None, help="加密 vault 路径")
     parser.add_argument("--key-file", default=None, help="AES 主密钥路径")
     parser.add_argument(
@@ -119,13 +112,38 @@ def main(argv: list[str] | None = None) -> int:
         "--mode",
         choices=["analyze", "inspect", "mask", "interactive"],
         default="analyze",
-        help="inspect=只读表头；mask=按配置/策略参数脱敏另存副本；"
-        "interactive=交互选策略、确认后脱敏并保存策略；analyze=完整分析（默认）",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--policy",
         default=None,
         help="脱敏策略覆盖 YAML（改参数即可非交互执行；interactive 会自动生成）",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只做脱敏策略/风险/画像预检，不调用 LLM、不写 vault",
+    )
+    parser.add_argument(
+        "--include-hidden",
+        action="store_true",
+        help="包含隐藏工作表（默认跳过隐藏 sheet）",
+    )
+    parser.add_argument(
+        "--sanitize",
+        action="store_true",
+        help="write-back 时清理副本中的批注/超链接/外部链接/隐藏表",
+    )
+    parser.add_argument(
+        "--audit-log",
+        default=None,
+        help="追加审计 JSONL 路径（默认使用 config.yaml 的 audit.log_file）",
+    )
+    parser.add_argument(
+        "--salt",
+        default=None,
+        help="复用指定 salt：同 salt 的多次运行 Token/日期平移一致，便于跨报告 join"
+        "（默认每次运行随机；也可用环境变量 MASK_SALT）",
     )
     args = parser.parse_args(argv)
 
@@ -138,7 +156,9 @@ def main(argv: list[str] | None = None) -> int:
         if not policy_path.exists():
             parser.error(f"策略文件不存在：{policy_path}")
         if args.mode == "interactive":
-            parser.error("--policy 用于非交互的 mask/analyze/inspect，不能与 interactive 同用")
+            parser.error(
+                "--policy 用于非交互的 mask/analyze/inspect，不能与 interactive 同用"
+            )
         try:
             cfg = merge_config(cfg, load_policy_yaml(policy_path))
         except Exception as exc:  # noqa: BLE001
@@ -151,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
         cfg.setdefault("report", {})["restore_tokens"] = False
     base_dir = cfg_path.resolve().parent
 
+    audit_cfg = cfg.setdefault("audit", {})
+    if args.audit_log:
+        audit_cfg["log_file"] = str(Path(args.audit_log).resolve())
+    elif audit_cfg.get("log_file") and not Path(audit_cfg["log_file"]).is_absolute():
+        audit_cfg["log_file"] = str(base_dir / audit_cfg["log_file"])
+
     rules_cfg = cfg.get("rules") or {}
     module = rules_cfg.get("module")
     if module and not Path(module).is_absolute():
@@ -159,11 +185,16 @@ def main(argv: list[str] | None = None) -> int:
 
     excel_path = Path(args.excel)
     if not excel_path.exists():
-        parser.error(f"Excel 不存在：{excel_path}")
+        parser.error(f"输入文件不存在：{excel_path}")
+
+    if args.mode != "analyze" and args.dry_run:
+        parser.error("--dry-run 仅用于 --mode analyze")
 
     if args.mode == "inspect":
         try:
-            sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
+            sheet_infos = inspect_headers(
+                excel_path, cfg, args.sheets, include_hidden=args.include_hidden
+            )
         except Exception as exc:  # noqa: BLE001
             print(f"[error] 读取表头失败：{type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
@@ -179,7 +210,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode == "interactive":
         try:
-            sheet_infos = inspect_headers(excel_path, cfg, args.sheets)
+            sheet_infos = inspect_headers(
+                excel_path, cfg, args.sheets, include_hidden=args.include_hidden
+            )
         except Exception as exc:  # noqa: BLE001
             print(f"[error] 读取表头失败：{type(exc).__name__}: {exc}", file=sys.stderr)
             return 1
@@ -197,18 +230,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ok] 已保存策略：{saved}（可编辑后用 --policy 复用）")
         return _run_mask(excel_path, cfg, states, args)
 
+    default_suffix = (
+        "_dryrun.xlsx"
+        if args.dry_run
+        else ("_分析版.xlsx" if args.write_back else "_分析报告.xlsx")
+    )
     out_path = (
         Path(args.out)
         if args.out
-        else (
-            base_dir
-            / "output"
-            / (
-                f"{excel_path.stem}_分析版.xlsx"
-                if args.write_back
-                else f"{excel_path.stem}_分析报告.xlsx"
-            )
-        )
+        else (base_dir / "output" / f"{excel_path.stem}{default_suffix}")
     )
     vault_path = (
         Path(args.vault)
@@ -220,7 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        llm = build_llm(cfg, mock=args.mock)
+        llm = None if args.dry_run else build_llm(cfg, mock=args.mock)
         result = analyze(
             excel_path=excel_path,
             question=args.question,
@@ -231,18 +261,36 @@ def main(argv: list[str] | None = None) -> int:
             vault_path=vault_path,
             key_path=key_path,
             write_back=args.write_back,
+            dry_run=args.dry_run,
+            include_hidden=args.include_hidden,
+            sanitize=True if args.sanitize else None,
+            reuse_salt=args.salt,
         )
     except (RuntimeError, ValueError, LLMError) as exc:
         print(f"\n[error] {exc}", file=sys.stderr)
         return 1
 
     print(f"\n[ok] 报告：{result['report']}")
-    print(f"[ok] 加密 vault：{result['vault']}")
-    print(f"[ok] 已完成工作表：{', '.join(result['sheets'].keys())}")
+    if result.get("vault"):
+        print(f"[ok] 加密 vault：{result['vault']}")
+    else:
+        print("[ok] dry-run：未写 vault")
+    if result.get("dry_run"):
+        print(f"[ok] 风险等级：{result.get('risk_level', '')}")
+    else:
+        print(f"[ok] 已完成工作表：{', '.join(result['sheets'].keys())}")
+    if result.get("skipped_hidden"):
+        print(
+            "[warn] 已跳过隐藏工作表："
+            + ", ".join(result["skipped_hidden"])
+            + "（如需分析请加 --include-hidden）"
+        )
+    if result.get("write_back_warning"):
+        print(f"[warn] {result['write_back_warning']}")
     for error in result.get("errors", []):
         print(f"[warn] {error['工作表']} 分析失败：{error['错误']}")
 
-    if args.show_prompt:
+    if args.show_prompt and not result.get("dry_run"):
         for sheet_name, info in result["sheets"].items():
             print(f"\n===== 发送给云端的 plan prompt：{sheet_name} =====")
             print(info["prompt"])
@@ -255,10 +303,11 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(result["result"].head(10).to_string(index=False))
 
-    print("\n[分析结论]")
-    for sheet_name, narrative in result["narratives"].items():
-        print(f"\n--- {sheet_name} ---")
-        print(narrative)
+    if not result.get("dry_run"):
+        print("\n[分析结论]")
+        for sheet_name, narrative in result["narratives"].items():
+            print(f"\n--- {sheet_name} ---")
+            print(narrative)
     return 0
 
 

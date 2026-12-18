@@ -1,0 +1,19 @@
+# datamask local workbench settings.
+# Bind to loopback only: the app handles uploaded spreadsheets and must not be
+# reachable from other machines on the network.
+[server]
+address = "127.0.0.1"
+headless = false
+showEmailPrompt = false
+maxUploadSize = 100
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#2563EB"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F5F7FB"
+textColor = "#101828"
+font = "sans-serif"

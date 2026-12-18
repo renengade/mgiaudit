@@ -14,6 +14,7 @@ import copy
 import os
 import secrets
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,13 @@ import pandas as pd
 import yaml
 
 from agent import read_excel_smart, resolve_sheets
-from masker import KIND_DESC, Masker, make_date_delta
+from masker import (
+    KIND_DESC,
+    Masker,
+    load_or_create_key,
+    make_date_delta,
+    save_vault,
+)
 
 VALID_KINDS = (
     "keep",
@@ -93,6 +100,9 @@ HELP_TEXT = """\
   done（或直接回车）   进入确认并执行脱敏
   quit                  取消退出，不生成文件
 
+说明：redact / hash_nonreversible / format_token 三种策略只能在 --policy
+的 YAML 中配置（见 config.yaml 注释），交互命令不开放。
+
 <列> 支持：序号、区间（如 1,3-5）、列名，或 all。例如：
   keep 1,3-5
   token 16 person
@@ -109,10 +119,11 @@ def inspect_headers(
     excel_path: str | Path,
     cfg: dict[str, Any],
     sheets: Any = None,
+    include_hidden: bool = False,
 ) -> list[dict[str, Any]]:
     """Read selected sheets and return their headers plus suggested policies."""
     result: list[dict[str, Any]] = []
-    for sheet_name in resolve_sheets(excel_path, sheets):
+    for sheet_name in resolve_sheets(excel_path, sheets, include_hidden=include_hidden):
         df = read_excel_smart(excel_path, sheet_name)
         masker = Masker(cfg, sheet_name=sheet_name)
         policies = masker.classify(df)
@@ -298,7 +309,9 @@ def _apply_command(
     if command == "sheets":
         for i, item in enumerate(sheet_infos, start=1):
             mark = "*" if i - 1 == active else " "
-            print(f"  {mark}{i}. {item['sheet']}（{item['rows']} 行 × {item['cols']} 列）")
+            print(
+                f"  {mark}{i}. {item['sheet']}（{item['rows']} 行 × {item['cols']} 列）"
+            )
         return active, False, False
     if command == "sheet":
         if not args:
@@ -320,9 +333,7 @@ def _apply_command(
     if command == "reset":
         scope = states if (args and args[0].lower() == "all") else {sheet_name: state}
         for target_sheet, target_state in scope.items():
-            info_for_sheet = next(
-                s for s in sheet_infos if s["sheet"] == target_sheet
-            )
+            info_for_sheet = next(s for s in sheet_infos if s["sheet"] == target_sheet)
             for col in info_for_sheet["columns"]:
                 target_state[col["name"]] = {
                     "kind": col["kind"],
@@ -351,9 +362,7 @@ def _apply_command(
         previous = state[name]
         if kind == "token":
             ptype = token_type or (
-                previous.get("type")
-                if previous.get("kind") == "token"
-                else "generic"
+                previous.get("type") if previous.get("kind") == "token" else "generic"
             )
             state[name] = {"kind": "token", "type": ptype, "note": ""}
         elif kind == "auto":
@@ -382,7 +391,9 @@ def select_policies_interactive(
     output_fn("")
     output_fn(_display_sheets(sheet_infos, states, active))
     output_fn("")
-    output_fn("可输入命令修改策略；直接回车或输入 done 进入确认执行。输入 help 查看命令。")
+    output_fn(
+        "可输入命令修改策略；直接回车或输入 done 进入确认执行。输入 help 查看命令。"
+    )
 
     while True:
         prefix = f"[{sheet_infos[active]['sheet']}]> "
@@ -484,9 +495,7 @@ def policy_overlay(
     }
 
 
-def merge_config(
-    cfg: dict[str, Any], overlay: dict[str, Any] | None
-) -> dict[str, Any]:
+def merge_config(cfg: dict[str, Any], overlay: dict[str, Any] | None) -> dict[str, Any]:
     """Deep-merge an overlay (e.g. loaded from --policy) into cfg."""
     result = copy.deepcopy(cfg or {})
 
@@ -508,9 +517,7 @@ def save_policy_yaml(
     """Persist chosen policies so they can be reused with --policy."""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(
-        policy_overlay(states), allow_unicode=True, sort_keys=False
-    )
+    text = yaml.safe_dump(policy_overlay(states), allow_unicode=True, sort_keys=False)
     out.write_text(text, encoding="utf-8")
     return out
 
@@ -539,23 +546,58 @@ def cfg_with_policies(
     return new_cfg
 
 
+EXCEL_SHEET_NAME_LIMIT = 31
+
+
+def _unique_sheet_name(name: str, used: set[str], reserved: set[str]) -> str:
+    """Return a sheet name unique in ``used`` and outside ``reserved``.
+
+    Excel limits sheet names to 31 characters, so the base name is truncated
+    before appending a suffix; the suffix loop re-checks the limit each time.
+    """
+
+    def fit(base: str, suffix: str) -> str:
+        if len(base) + len(suffix) > EXCEL_SHEET_NAME_LIMIT:
+            base = base[: EXCEL_SHEET_NAME_LIMIT - len(suffix)]
+        return base + suffix
+
+    candidate = name
+    if candidate in reserved or candidate in used:
+        candidate = fit(name, "_脱敏")
+    n = 0
+    while candidate in reserved or candidate in used:
+        n += 1
+        candidate = fit(name, f"_{n}")
+    used.add(candidate)
+    return candidate
+
+
 def mask_workbook(
     excel_path: str | Path,
     cfg: dict[str, Any],
     states: dict[str, dict[str, dict]] | None,
     out_path: str | Path,
     sheets: Any = None,
+    include_hidden: bool = False,
+    vault_path: str | Path | None = None,
+    key_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Apply the chosen policies and write the masked workbook.
 
     The source workbook is never opened for writing; the result always goes to
     ``out_path`` and ``out_path == excel_path`` is rejected.
+
+    When ``vault_path`` and ``key_path`` are given, the run's token registry and
+    reversible transform parameters are also written to an AES-256-GCM vault so
+    the masked workbook can be restored later.  The returned mapping then
+    includes ``vault`` (path) and always includes ``sheet_map`` (written sheet
+    name -> source sheet name).
     """
     src = Path(excel_path)
     out = Path(out_path)
     if out.resolve() == src.resolve():
         raise ValueError("输出路径不能与输入文件相同（不会修改原文件）")
-    sheet_names = resolve_sheets(src, sheets)
+    sheet_names = resolve_sheets(src, sheets, include_hidden=include_hidden)
     effective_cfg = (
         cfg_with_policies(cfg, states)
         if states is not None
@@ -569,6 +611,9 @@ def mask_workbook(
     shared_registry: dict[str, dict] = {}
 
     previews: dict[str, pd.DataFrame] = {}
+    originals: dict[str, pd.DataFrame] = {}
+    sheet_vaults: dict[str, dict[str, Any]] = {}
+    sheet_salts: dict[str, str] = {}
     policies_rows: list[dict[str, Any]] = []
     schema_rows: list[dict[str, Any]] = []
     meta: dict[str, Any] = {}
@@ -592,6 +637,9 @@ def mask_workbook(
         )
         preview, _exec_df, original = masker.build(df)
         previews[sheet_name] = preview
+        originals[sheet_name] = original
+        sheet_vaults[sheet_name] = masker.vault
+        sheet_salts[sheet_name] = sheet_salt
 
         for _, row in masker.policy_summary().iterrows():
             policies_rows.append(
@@ -623,28 +671,63 @@ def mask_workbook(
     out.parent.mkdir(parents=True, exist_ok=True)
     reserved = {"脱敏策略", "脱敏后结构"}
     used: set[str] = set()
-
-    def unique_sheet_name(name: str) -> str:
-        candidate = name if name not in reserved and name not in used else f"{name}_脱敏"
-        while candidate in used or candidate in reserved:
-            candidate += "_1"
-        used.add(candidate)
-        return candidate
+    sheet_map: dict[str, str] = {}
 
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         for sheet_name in sheet_names:
+            written_name = _unique_sheet_name(sheet_name, used, reserved)
+            sheet_map[written_name] = sheet_name
             previews[sheet_name].to_excel(
-                writer, sheet_name=unique_sheet_name(sheet_name), index=False
+                writer,
+                sheet_name=written_name,
+                index=False,
             )
-        pd.DataFrame(policies_rows).to_excel(
-            writer, sheet_name="脱敏策略", index=False
-        )
-        pd.DataFrame(schema_rows).to_excel(
-            writer, sheet_name="脱敏后结构", index=False
-        )
+        pd.DataFrame(policies_rows).to_excel(writer, sheet_name="脱敏策略", index=False)
+        pd.DataFrame(schema_rows).to_excel(writer, sheet_name="脱敏后结构", index=False)
+
+    saved_vault: Path | None = None
+    if vault_path is not None:
+        if key_path is None:
+            raise ValueError("保存 vault 时必须同时提供 key_path")
+        saved_vault = Path(vault_path)
+        created_at = datetime.now().isoformat(timespec="seconds")
+        if cross_sheet:
+            combined_vault: dict[str, Any] = {
+                "version": 2,
+                "created_at": created_at,
+                "tool": "datamask",
+                "cross_sheet_tokens": True,
+                "salt": salt,
+                "tokens": shared_registry,
+                "sheets": {
+                    name: {"columns": sheet_vaults[name]["columns"]}
+                    for name in sheet_names
+                },
+            }
+        else:
+            combined_vault = {
+                "version": 2,
+                "created_at": created_at,
+                "tool": "datamask",
+                "cross_sheet_tokens": False,
+                "sheets": {
+                    name: {
+                        "salt": sheet_salts[name],
+                        "tokens": sheet_vaults[name]["tokens"],
+                        "columns": sheet_vaults[name]["columns"],
+                    }
+                    for name in sheet_names
+                },
+            }
+        key = load_or_create_key(key_path)
+        save_vault(combined_vault, saved_vault, key)
 
     return {
         "out": out,
         "sheets": {name: (len(m["preview"]), m["cols"]) for name, m in meta.items()},
         "policies": policies_rows,
+        "previews": previews,
+        "originals": originals,
+        "sheet_map": sheet_map,
+        "vault": str(saved_vault) if saved_vault is not None else None,
     }

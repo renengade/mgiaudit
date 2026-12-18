@@ -30,12 +30,29 @@ def main() -> None:
 
     cfg = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
     cfg["rules"]["module"] = str(root / "rules.py")
+    audit_path = root / "output" / "datamask_selftest_audit.jsonl"
+    if audit_path.exists():
+        audit_path.unlink()
+    cfg.setdefault("audit", {})["log_file"] = str(audit_path)
 
     sheets = list_sheets(sample)
     assert sheets == ["明细A", "明细B"], sheets
     assert resolve_sheets(sample, "all") == sheets
     assert resolve_sheets(sample, "1") == ["明细B"]
     assert resolve_sheets(sample, "明细A") == ["明细A"]
+
+    # Hidden sheets are skipped by default and included only when requested.
+    hidden_path = root / "output" / "datamask_selftest_hidden.xlsx"
+    with pd.ExcelWriter(hidden_path, engine="openpyxl") as writer:
+        pd.DataFrame({"a": [1]}).to_excel(writer, sheet_name="可见", index=False)
+        pd.DataFrame({"a": [2]}).to_excel(writer, sheet_name="隐藏", index=False)
+    from openpyxl import load_workbook as _load_wb
+
+    _wb = _load_wb(hidden_path)
+    _wb["隐藏"].sheet_state = "hidden"
+    _wb.save(hidden_path)
+    assert resolve_sheets(hidden_path, "all") == ["可见"]
+    assert resolve_sheets(hidden_path, "all", include_hidden=True) == ["可见", "隐藏"]
 
     df_a = read_excel_smart(sample, "明细A")
     df_b = read_excel_smart(sample, "明细B")
@@ -174,6 +191,43 @@ def main() -> None:
     bad_date_masker.build(bad_date)
     assert bad_date_masker.policies["日期"].kind == "token"
     assert "退化为 Token" in bad_date_masker.policies["日期"].note
+
+    # New strategies: redact / hash_nonreversible / format_token / configurable bucket.
+    extra_cfg = {
+        "masking": {
+            "columns": {
+                "手机号": {
+                    "kind": "format_token",
+                    "type": "phone",
+                    "params": {"keep_prefix": 3, "keep_suffix": 4},
+                },
+                "编号": {"kind": "hash_nonreversible", "type": "id"},
+                "备注2": {"kind": "redact", "params": {"mask": "***"}},
+                "金额": {"kind": "bucket", "params": {"step": 100}},
+                "分数": {"kind": "bucket", "params": {"quantiles": 4}},
+            }
+        }
+    }
+    extra_df = pd.DataFrame(
+        {
+            "手机号": ["13800138000", "13912345678"],
+            "编号": ["A1001", "A1002"],
+            "备注2": ["x", "y"],
+            "金额": [10, 250],
+            "分数": [1, 2],
+        }
+    )
+    extra_masker = Masker(extra_cfg, salt="extra-salt")
+    extra_preview, _, _ = extra_masker.build(extra_df)
+    assert extra_preview["手机号"].str[:3].tolist() == ["138", "139"]
+    assert extra_preview["手机号"].str[-4:].tolist() == ["8000", "5678"]
+    assert extra_preview["编号"].str.startswith("⟦H:").all()
+    assert set(extra_preview["备注2"]) == {"***"}
+    assert not any("⟦H:" in k for k in extra_masker.tokens)
+    assert extra_masker.policies["金额"].kind == "bucket"
+    assert (
+        extra_masker.policy_summary()["风险级别"].isin(["L1", "L2", "L3", "L4"]).all()
+    )
 
     # Result sharing must scale small aggregates too (no magnitude heuristic),
     # while counts/ranks stay exact and explicit exceptions stay real.
@@ -366,6 +420,67 @@ def main() -> None:
     assert not (
         restored_df.astype(str).apply(lambda c: c.str.contains("⟦T:").any()).any()
     ), "vault 还原后仍有 Token"
+
+    # Risk/profile sheets, audit log and traceability metadata.
+    report_book = pd.ExcelFile(out)
+    assert {"风险提示", "数据画像"}.issubset(set(report_book.sheet_names))
+    assert result["source_sha256"]
+    assert result["dataset_id"].startswith("ds_")
+    assert result["policy_version"] == 1
+    assert result["risk_level"] in {"低", "中", "高"}
+    assert not result["risk"].empty
+    assert audit_path.exists()
+    audit_text = audit_path.read_text(encoding="utf-8")
+    assert result["dataset_id"] in audit_text
+    assert phone not in audit_text
+
+    # Dry-run: no LLM, no vault, writes policy/risk/profile report.
+    dry_out = root / "output" / "datamask_selftest_dryrun.xlsx"
+    dry_result = analyze(
+        excel_path=sample,
+        question="q",
+        cfg=cfg,
+        llm=None,
+        sheets="all",
+        out_path=dry_out,
+        dry_run=True,
+    )
+    assert dry_result["dry_run"] is True
+    assert dry_result["vault"] is None
+    assert {"脱敏策略", "风险提示", "数据画像"}.issubset(
+        set(pd.ExcelFile(dry_out).sheet_names)
+    )
+
+    # CSV input support (single logical sheet).
+    csv_path = root / "output" / "datamask_selftest_input.csv"
+    pd.DataFrame(
+        {
+            "姓名": ["张三", "李四"],
+            "手机号": ["13800138000", "13900139000"],
+            "金额": [1, 2],
+        }
+    ).to_csv(csv_path, index=False)
+    csv_dry = analyze(
+        excel_path=csv_path,
+        question="q",
+        cfg=cfg,
+        llm=None,
+        out_path=root / "output" / "datamask_selftest_csv.xlsx",
+        dry_run=True,
+    )
+    assert list(csv_dry["sheets"].keys()) == ["Sheet1"]
+
+    # Vault restore supports dry-run and column allowlist.
+    restore_stats = unmask_workbook(
+        masked_report,
+        None,
+        root / ".keys" / "selftest.key",
+        root / "output" / "datamask_selftest_masked.enc",
+        columns=["类别"],
+        dry_run=True,
+    )
+    assert restore_stats["dry_run"] is True
+    assert restore_stats["replaced_tokens"] > 0
 
     # A value that exists only in sheet B must still be scrubbed from sheet A's
     # prompt (this is why analyze() preloads tokens across all sheets).
