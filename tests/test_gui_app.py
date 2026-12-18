@@ -139,6 +139,40 @@ class GuiAppTests(unittest.TestCase):
         self.assertEqual(at.selectbox(key="w_pol_1_1_0_0").value, "不脱敏（保留原值）")
         self.assertEqual(at.selectbox(key="w_type_1_1_0_10").value, "公司")
 
+    def test_sidebar_navigation_and_dark_theme_support(self) -> None:
+        at = AppTest.from_file(APP, default_timeout=60).run()
+        self._assert_clean(at)
+        # Navigation lives in the left sidebar.
+        self.assertEqual(len(at.sidebar.radio), 1)
+        self.assertEqual(at.radio(key="w_app_mode").value, "脱敏")
+        side_html = " ".join(str(m.value) for m in at.sidebar.markdown)
+        self.assertIn("dm-side-brand", side_html)
+        self.assertIn("dm-side-steps", side_html)
+        self.assertNotIn("dm-github", side_html)
+        self.assertNotIn("dm-local-badge", side_html)
+        self.assertNotIn("本地运行", side_html)
+        rendered_all = " ".join(str(m.value) for m in at.markdown)
+        self.assertIn('class="dm-github"', rendered_all)
+
+        # Light and dark custom themes are configured and styled.
+        theme_cfg = (ROOT / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+        self.assertIn("[theme.light]", theme_cfg)
+        self.assertIn("[theme.dark]", theme_cfg)
+        source = (ROOT / "src" / "datamask" / "gui_app.py").read_text(encoding="utf-8")
+        self.assertIn("DARK_CSS", source)
+        self.assertIn("--dm-bg: #0f1115", source)
+        self.assertIn("a.dm-github", source)
+        self.assertIn("--dm-icon: #111827", source)
+        self.assertIn("DEFAULT_THEME_SCRIPT", source)
+        self.assertIn("unsafe_allow_javascript=True", source)
+        self.assertIn('data-collapsed="true"', source)
+        self.assertIn("width 300ms ease", source)
+        self.assertIn("right: 62px", source)
+        self.assertIn("z-index: 1000040", source)
+        self.assertIn('"跟随系统"', source)
+        self.assertNotIn("dm-local-badge", source)
+        self.assertNotIn("dm-side-foot", source)
+
     def test_policy_table_shows_real_sample_and_github_link(self) -> None:
         at = _load_example(AppTest.from_file(APP, default_timeout=60))
         at.button(key="w_step1_next").click().run(timeout=60)
@@ -146,16 +180,26 @@ class GuiAppTests(unittest.TestCase):
 
         info = next(i for i in at.session_state["infos"] if i["sheet"] == "明细A")
         name_col = next(c for c in info["columns"] if c["name"] == "姓名")
-        expected, row = svc.column_sample(name_col)
+        expected, _row = svc.column_sample(name_col)
         self.assertTrue(expected)
         rendered = " ".join(str(m.value) for m in at.markdown)
         self.assertIn(f'<div class="dm-sample">{expected}</div>', rendered)
-        self.assertIn(f"第 {row} 行", rendered)
+        # The sample row number is no longer shown, only the source value.
+        self.assertNotIn("第 1 行", rendered)
+        self.assertNotIn("dm-sample-row", rendered)
 
-        # Streamlit's Deploy button is hidden and replaced by a GitHub link.
+        # Default policy: data-type columns stay unmasked, PII stays masked.
+        self.assertEqual(at.selectbox(key="w_pol_1_0_0_5").value, "不脱敏（保留原值）")
+        self.assertEqual(at.selectbox(key="w_pol_1_0_0_0").value, "一致性 Token")
+
+        # Left sidebar navigation and black GitHub icon replace the top menu.
+        self.assertIn("dm-side-brand", rendered)
+        self.assertIn("dm-side-steps", rendered)
         self.assertIn("stAppDeployButton", rendered)
         self.assertIn('<a class="dm-github" href="https://github.com/', rendered)
         self.assertIn('target="_blank"', rendered)
+        self.assertIn("a.dm-github", rendered)
+        self.assertIn("--dm-icon: #111827", rendered)
 
     def test_unchecking_sheets_updates_selection_and_blocks_empty(self) -> None:
         at = _load_example(AppTest.from_file(APP, default_timeout=60))
@@ -199,7 +243,7 @@ class GuiAppTests(unittest.TestCase):
         self._assert_clean(at)
         self.assertEqual(at.session_state["editor_rev"], 1)
         self.assertFalse(at.button(key="w_step2_next").disabled)
-        self.assertEqual(at.selectbox(key="w_pol_1_1_0_5").value, "日期平移")
+        self.assertEqual(at.selectbox(key="w_pol_1_1_0_5").value, "不脱敏（保留原值）")
 
         # Token type selection is only shown for token columns and is saved.
         at.selectbox(key="w_pol_1_1_0_5").set_value("一致性 Token").run(timeout=30)
@@ -324,7 +368,7 @@ class GuiAppTests(unittest.TestCase):
         self._assert_clean(at)
         self.assertTrue(at.button(key=f"w_run_restore_{run_id}").value is False)
         self.assertTrue(any("本机可还原记录" in str(m.value) for m in at.markdown))
-        self.assertTrue(any("可还原 21 列" in str(m.value) for m in at.markdown))
+        self.assertTrue(any("可还原 9 列" in str(m.value) for m in at.markdown))
         self.assertTrue(any("不可逆 1 列" in str(m.value) for m in at.markdown))
 
         at.button(key=f"w_run_restore_{run_id}").click().run(timeout=60)

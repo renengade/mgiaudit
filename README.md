@@ -37,6 +37,8 @@ datamask web                                 # 本地网页工作台（Streamlit
 | `datamask vault dump/unmask` | 解密导出 vault / 还原报告 Token |
 | `datamask selftest` / `test` / `sample` | 离线自检 / 一致性测试 / 生成演示数据 |
 
+网页工作台为左侧导航的桌面式布局：默认浅色主题、仅对识别出的敏感列脱敏（日期/数值/分类等数据类型默认保留原值），支持浅色/深色主题（可在右上角 ⋮ 菜单切换），策略表只展示真实原值示例、不显示行号。
+
 常用参数：`--sheets "A,B"`（多表）、`--question`、`--mock`、`--salt <值>`（跨运行
 Token 一致）、`--masked-report`（报告保留 Token）、`--sandbox bwrap|none`、
 `--show-prompt`（审计发给云端的 payload）。详见 `datamask <命令> --help`。

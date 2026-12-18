@@ -33,6 +33,96 @@ GITHUB_ICON = (
 )
 KIND_TO_CHOICE = {label: kind for kind, label in svc.GUI_KIND_LABELS.items()}
 TOKEN_TO_CHOICE = {label: ptype for ptype, label in svc.GUI_TOKEN_TYPE_LABELS.items()}
+
+# Default the workbench to the light theme on a fresh browser profile while
+# still allowing Streamlit's ⋮ menu (System / Light / Dark) to change it.
+# Also localize Streamlit's built-in menu / uploader strings to Chinese, since
+# Streamlit hard-codes those labels in English and derives widget locales from
+# the browser language only.
+DEFAULT_THEME_SCRIPT = """
+<script>
+(function () {
+  try {
+    var key = "stActiveTheme-" + window.location.pathname + "-v2";
+    if (!window.localStorage.getItem(key)) {
+      window.localStorage.setItem(key, JSON.stringify("Light"));
+      window.location.reload();
+      return;
+    }
+  } catch (e) {}
+
+  var I18N = {
+    "System": "跟随系统",
+    "Light": "浅色",
+    "Dark": "深色",
+    "Rerun": "重新运行",
+    "Auto rerun": "自动重新运行",
+    "Clear cache": "清除缓存",
+    "Print": "打印",
+    "Record screen": "录制屏幕",
+    "Cancel recording": "取消录制",
+    "Stop recording": "停止录制",
+    "About": "关于",
+    "Report a bug": "报告问题",
+    "Get help": "获取帮助",
+    "Browse files": "浏览文件",
+    "Drag and drop file here": "将文件拖到此处",
+    "Upload": "上传",
+    "Clear file": "移除文件",
+    "Remove": "移除",
+    "No options to select.": "没有可选项",
+    "Choose an option": "请选择",
+    "Press Enter to apply": "按回车应用",
+    "Drag and drop files here": "将文件拖到此处",
+    "Clear all": "全部清除"
+  };
+  var PATTERNS = [
+    [/^(?:Limit\\s+)?([\\d.]+\\s*[KMGT]?B) per file\\s*[·•]\\s*(.+)$/i, "单个文件不超过 $1 · $2"],
+    [/^Made with Streamlit v(.+)$/i, "由 Streamlit 构建 v$1"]
+  ];
+  function translateText(node) {
+    if (!node || node.nodeType !== 3) return;
+    var raw = node.nodeValue;
+    if (!raw || !/[\\x20-\\x7E]/.test(raw)) return;
+    var text = raw.trim();
+    if (!text) return;
+    var out = I18N[text];
+    if (!out) {
+      for (var i = 0; i < PATTERNS.length; i++) {
+        if (PATTERNS[i][0].test(text)) {
+          out = text.replace(PATTERNS[i][0], PATTERNS[i][1]);
+          break;
+        }
+      }
+    }
+    if (out && out !== text) node.nodeValue = raw.replace(text, out);
+  }
+  function scan(root) {
+    if (!root) return;
+    if (root.nodeType === 3) { translateText(root); return; }
+    if (root.nodeType !== 1) return;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    var n;
+    while ((n = walker.nextNode())) translateText(n);
+  }
+  scan(document.body);
+  if (!window.__dmI18nObserver) {
+    window.__dmI18nObserver = new MutationObserver(function (mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        var m = mutations[i];
+        if (m.type === "characterData") translateText(m.target);
+        else if (m.addedNodes) {
+          for (var j = 0; j < m.addedNodes.length; j++) scan(m.addedNodes[j]);
+        }
+      }
+    });
+    window.__dmI18nObserver.observe(document.body, {
+      childList: true, subtree: true, characterData: true
+    });
+  }
+})();
+</script>
+"""
 KIND_CHIP_CLASS = {
     "token": "dm-chip-blue",
     "text_redact": "dm-chip-teal",
@@ -48,7 +138,7 @@ st.set_page_config(
     page_title="datamask 脱敏工作台",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="collapsed",
+    initial_sidebar_state="expanded",
 )
 
 CSS = """
@@ -56,163 +146,207 @@ CSS = """
 :root {
   --dm-ink: #101828;
   --dm-muted: #667085;
+  --dm-faint: #98a2b3;
   --dm-border: #e4e7ec;
-  --dm-bg: #f5f7fb;
+  --dm-border-soft: #f2f4f7;
+  --dm-bg: #f6f7f9;
   --dm-card: #ffffff;
+  --dm-side: #ffffff;
+  --dm-hover: #f3f5f8;
+  --dm-side-active: #eff6ff;
+  --dm-side-active-border: rgba(37, 99, 235, 0.28);
   --dm-blue: #2563eb;
   --dm-blue-soft: #eff6ff;
+  --dm-on-primary: #ffffff;
   --dm-green: #067647;
+  --dm-green-bg: #ecfdf3;
+  --dm-green-border: #abefc6;
   --dm-amber: #b54708;
+  --dm-amber-bg: #fffaeb;
+  --dm-amber-border: #fedf89;
   --dm-red: #b42318;
+  --dm-red-bg: #fef3f2;
+  --dm-red-border: #fecdca;
+  --dm-info-bg: #f5f8ff;
+  --dm-info-border: #d1e0ff;
+  --dm-info-text: #1d3f8f;
+  --dm-warn-text: #93370d;
+  --dm-danger-text: #912018;
+  --dm-icon: #111827;
+  --dm-shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.04);
+  --dm-shadow-md: 0 1px 2px rgba(16, 24, 40, 0.04), 0 10px 26px rgba(16, 24, 40, 0.06);
+  --dm-upload-border: #b7c8f4;
+  --dm-upload-bg: #f8faff;
+  --dm-upload-hover: #f3f7ff;
+  --dm-chip-blue-bg: #eff8ff;
+  --dm-chip-blue-fg: #175cd3;
+  --dm-chip-teal-bg: #f0fdf9;
+  --dm-chip-teal-fg: #107569;
+  --dm-chip-purple-bg: #f4f3ff;
+  --dm-chip-purple-fg: #5925dc;
+  --dm-chip-orange-bg: #fff6ed;
+  --dm-chip-orange-fg: #c4320a;
+  --dm-chip-gray-bg: #f2f4f7;
+  --dm-chip-gray-fg: #475467;
+  --dm-chip-warn-bg: #fffaeb;
+  --dm-chip-warn-fg: #b54708;
+  --dm-chip-warn-border: #fedf89;
+  --dm-chip-ok-bg: #ecfdf3;
+  --dm-chip-ok-fg: #067647;
+  --dm-step-idle-bg: #f2f4f7;
 }
 html, body, [class*="css"] {
   font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Source Han Sans SC",
                system-ui, -apple-system, "Segoe UI", sans-serif;
 }
-.stApp { background: var(--dm-bg); }
+.stApp { background: var(--dm-bg); color: var(--dm-ink); }
 .block-container {
-  max-width: 1220px;
+  max-width: 1320px;
   padding-top: 1.1rem;
-  padding-bottom: 4rem;
+  padding-bottom: 3rem;
+  padding-left: 2rem;
+  padding-right: 2rem;
 }
-#MainMenu, footer { visibility: hidden; }
-header[data-testid="stHeader"] { background: transparent; }
-/* Streamlit's own "Deploy" button is replaced by the GitHub link below. */
+footer { visibility: hidden; }
+header[data-testid="stHeader"] { background: transparent; height: 2.2rem; }
+/* Streamlit's own "Deploy" button is replaced by the GitHub link in the sidebar. */
 [data-testid="stAppDeployButton"], .stAppDeployButton, .stDeployButton {
   display: none !important;
 }
-header[data-testid="stHeader"] [data-testid="stToolbar"] { padding-right: 58px; }
-div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px; }
-.stButton > button, .stDownloadButton > button { border-radius: 10px; font-weight: 600; }
-
-.dm-github {
-  position: fixed; top: 9px; right: 16px; z-index: 1000;
-  width: 38px; height: 38px; border-radius: 12px;
-  display: flex; align-items: center; justify-content: center;
-  background: rgba(255, 255, 255, 0.82);
-  border: 1px solid rgba(16, 24, 40, 0.08);
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 8px 22px rgba(16, 24, 40, 0.07);
-  -webkit-backdrop-filter: saturate(180%) blur(16px);
-  backdrop-filter: saturate(180%) blur(16px);
-  color: #1d2939; text-decoration: none;
-  transition: color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease,
-              border-color 0.18s ease;
+[data-testid="stMainMenu"] button, [data-testid="stMainMenu"] span {
+  color: var(--dm-muted) !important;
 }
-.dm-github:hover {
-  color: var(--dm-blue); transform: translateY(-1px);
-  border-color: rgba(37, 99, 235, 0.28);
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 10px 26px rgba(37, 99, 235, 0.16);
+header[data-testid="stHeader"] [data-testid="stToolbar"] { padding-right: 8px; }
+div[data-testid="stHorizontalBlock"] { gap: 0.9rem; }
+div[data-testid="stVerticalBlockBorderWrapper"] {
+  border-radius: 14px; border-color: var(--dm-border) !important;
 }
-.dm-github:focus-visible { outline: 2px solid var(--dm-blue); outline-offset: 2px; }
-.dm-github svg { width: 20px; height: 20px; fill: currentColor; }
+.stButton > button, .stDownloadButton > button { border-radius: 9px; font-weight: 600; }
 
-/* Apple-style card menu (the 脱敏 / 还原 switch). */
+/* Left sidebar — desktop-agent layout */
+section[data-testid="stSidebar"] {
+  background: var(--dm-side) !important;
+  border-right: 1px solid var(--dm-border);
+  width: 240px !important;
+  min-width: 240px !important;
+  max-width: 240px !important;
+  transition: width 300ms ease, min-width 300ms ease, max-width 300ms ease,
+              transform 300ms ease, border-color 300ms ease !important;
+  will-change: width;
+}
+section[data-testid="stSidebar"][data-collapsed="true"] {
+  width: 0 !important;
+  min-width: 0 !important;
+  max-width: 0 !important;
+  border-right-color: transparent !important;
+}
+section[data-testid="stSidebar"] [data-testid="stSidebarContent"] { padding: 0 !important; }
+section[data-testid="stSidebar"] [data-testid="stSidebarHeader"] {
+  height: 2.5rem !important;
+  min-height: 0 !important;
+  padding: 0.35rem 0.5rem 0 !important;
+}
+section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {
+  padding: 0.6rem 0.8rem 1rem !important;
+}
+section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] { margin: 0; }
+.dm-side-brand {
+  display: flex; align-items: center; gap: 10px; padding: 4px 6px 14px;
+}
+.dm-side-logo {
+  width: 36px; height: 36px; border-radius: 10px; background: var(--dm-blue-soft);
+  color: var(--dm-blue); display: flex; align-items: center; justify-content: center;
+  font-size: 1.1rem; flex: none;
+}
+.dm-side-name {
+  font-size: 1.02rem; font-weight: 800; color: var(--dm-ink);
+  letter-spacing: -0.01em; line-height: 1.25;
+}
+.dm-side-sub { font-size: 0.72rem; color: var(--dm-muted); margin-top: 2px; }
+.dm-side-label {
+  color: var(--dm-faint); font-size: 0.68rem; font-weight: 700;
+  letter-spacing: 0.08em; padding: 8px 8px 6px;
+}
 .st-key-w_app_mode [data-testid="stRadioGroup"] {
-  display: flex; flex-wrap: wrap; align-items: stretch; gap: 14px;
-  margin: 14px 0 20px; padding: 0;
+  display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0;
 }
 .st-key-w_app_mode [data-testid="stRadioGroup"] > div {
-  flex: 1 1 260px; min-width: 0;
-  border-radius: 20px; border: 1px solid rgba(16, 24, 40, 0.07);
-  background: rgba(255, 255, 255, 0.86);
-  padding: 14px 18px 15px;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 10px 30px rgba(16, 24, 40, 0.06);
-  -webkit-backdrop-filter: saturate(180%) blur(18px);
-  backdrop-filter: saturate(180%) blur(18px);
-  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease,
-              background-color 0.2s ease;
+  width: 100%; margin: 0; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid transparent; background: transparent; box-shadow: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
 }
-.st-key-w_app_mode [data-testid="stRadioGroup"] > div:hover {
-  transform: translateY(-1px); background: #ffffff;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 14px 34px rgba(16, 24, 40, 0.09);
-}
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:hover { background: var(--dm-hover); }
 .st-key-w_app_mode [data-testid="stRadioGroup"] > div[data-selected],
 .st-key-w_app_mode [data-testid="stRadioGroup"] > div:has([data-testid="stRadioOption"][data-selected]) {
-  background: linear-gradient(180deg, #ffffff 0%, #f4f8ff 100%);
-  border-color: rgba(37, 99, 235, 0.34);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.10),
-              0 1px 2px rgba(16, 24, 40, 0.05), 0 14px 34px rgba(37, 99, 235, 0.12);
+  background: var(--dm-side-active); border-color: var(--dm-side-active-border);
 }
 .st-key-w_app_mode [data-testid="stRadioGroup"] > div:has(input:focus-visible) {
-  outline: 2px solid rgba(37, 99, 235, 0.45); outline-offset: 2px;
+  outline: 2px solid var(--dm-blue); outline-offset: 2px;
 }
-.st-key-w_app_mode [data-testid="stRadioOption"] { padding: 0; margin: 0; }
+.st-key-w_app_mode [data-testid="stRadioOption"] { padding: 0; margin: 0; width: 100%; }
 .st-key-w_app_mode [data-testid="stRadioOption"] > div > div:first-child { display: none; }
 .st-key-w_app_mode [data-testid="stRadioOption"] [data-testid="stMarkdownContainer"] p {
-  margin: 0; font-size: 1.04rem; font-weight: 720; color: var(--dm-ink);
-  letter-spacing: -0.01em; line-height: 1.4;
+  margin: 0; font-size: 0.9rem; font-weight: 650; color: var(--dm-ink); line-height: 1.35;
 }
 .st-key-w_app_mode [data-testid="stRadioGroup"] > div:nth-child(1)
   [data-testid="stMarkdownContainer"] p::before { content: "🛡️"; margin-right: 8px; }
 .st-key-w_app_mode [data-testid="stRadioGroup"] > div:nth-child(2)
   [data-testid="stMarkdownContainer"] p::before { content: "🔑"; margin-right: 8px; }
-.st-key-w_app_mode [data-testid="stRadioCaption"] {
-  padding: 3px 0 0; margin: 0; font-size: 0.8rem; line-height: 1.5; color: var(--dm-muted);
+.dm-side-steps { margin: 2px 0 10px; }
+.dm-side-step {
+  display: flex; align-items: center; gap: 9px; padding: 5px 7px; color: var(--dm-faint);
 }
+.dm-side-step-num {
+  width: 21px; height: 21px; border-radius: 50%; display: flex; align-items: center;
+  justify-content: center; font-size: 0.68rem; font-weight: 700;
+  background: var(--dm-step-idle-bg); color: var(--dm-muted); flex: none;
+}
+.dm-side-step-title { font-size: 0.82rem; font-weight: 600; line-height: 1.3; }
+.dm-side-step.active { color: var(--dm-ink); }
+.dm-side-step.active .dm-side-step-num {
+  background: var(--dm-blue); color: var(--dm-on-primary);
+}
+.dm-side-step.done { color: var(--dm-muted); }
+.dm-side-step.done .dm-side-step-num {
+  background: var(--dm-blue-soft); color: var(--dm-blue);
+}
+a.dm-github, a.dm-github:visited {
+  position: fixed; top: 7px; right: 62px; z-index: 1000040;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 34px; height: 34px; border-radius: 9px;
+  color: var(--dm-icon) !important;
+  background: var(--dm-card) !important;
+  border: 1px solid var(--dm-border);
+  box-shadow: var(--dm-shadow-sm);
+  text-decoration: none;
+  cursor: pointer; pointer-events: auto;
+  transition: background-color 0.15s ease, transform 0.15s ease;
+}
+a.dm-github:hover {
+  color: var(--dm-icon) !important; background: var(--dm-hover) !important;
+  transform: translateY(-1px);
+}
+a.dm-github:focus-visible { outline: 2px solid var(--dm-blue); outline-offset: 2px; }
+a.dm-github svg { width: 18px; height: 18px; fill: currentColor !important; }
 
-.dm-top {
-  display: flex; justify-content: space-between; align-items: flex-start;
-  gap: 1.2rem; padding: 2px 62px 0 2px;
-}
-.dm-logo {
-  font-size: 1.55rem; font-weight: 800; color: var(--dm-ink);
-  letter-spacing: -0.02em; line-height: 1.25;
-}
-.dm-logo span { font-weight: 500; color: #475467; margin-left: 7px; }
-.dm-tagline { color: var(--dm-muted); font-size: 0.88rem; margin-top: 4px; }
-.dm-local-badge {
-  display: inline-flex; align-items: center; gap: 7px;
-  background: #ecfdf3; color: #067647; border: 1px solid #abefc6;
-  border-radius: 999px; padding: 6px 12px; font-size: 0.8rem;
-  font-weight: 650; white-space: nowrap; margin-top: 4px;
-}
-.dm-dot {
-  width: 7px; height: 7px; border-radius: 50%; background: #12b76a;
-  box-shadow: 0 0 0 3px rgba(18, 183, 106, 0.15);
-}
-.dm-stepper {
-  display: flex; align-items: center; background: var(--dm-card);
-  border: 1px solid var(--dm-border); border-radius: 16px;
-  padding: 13px 20px; margin: 16px 0 22px;
-  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
-}
-.dm-step { display: flex; align-items: center; gap: 10px; color: #98a2b3; }
-.dm-step-num {
-  width: 28px; height: 28px; border-radius: 50%; display: flex;
-  align-items: center; justify-content: center; font-size: 0.82rem;
-  font-weight: 700; background: #f2f4f7; color: #667085; flex: none;
-}
-.dm-step-title { font-size: 0.9rem; font-weight: 650; line-height: 1.25; }
-.dm-step-sub { font-size: 0.74rem; color: #98a2b3; margin-top: 1px; }
-.dm-step.active { color: var(--dm-ink); }
-.dm-step.active .dm-step-num {
-  background: var(--dm-blue); color: #fff;
-  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.12);
-}
-.dm-step.active .dm-step-sub { color: #667085; }
-.dm-step.done { color: #344054; }
-.dm-step.done .dm-step-num { background: var(--dm-blue-soft); color: var(--dm-blue); }
-.dm-step.done .dm-step-sub { color: #98a2b3; }
-.dm-step-line { flex: 1; height: 1px; background: var(--dm-border); margin: 0 14px; min-width: 18px; }
-
+.dm-page-head { margin-bottom: 18px; }
 .dm-kicker {
-  color: var(--dm-blue); font-size: 0.74rem; font-weight: 750;
+  color: var(--dm-blue); font-size: 0.72rem; font-weight: 750;
   letter-spacing: 0.08em; margin-bottom: 4px;
 }
 .dm-h1 {
   color: var(--dm-ink); font-size: 1.55rem; font-weight: 780;
   letter-spacing: -0.015em; margin: 0;
 }
-.dm-lead { color: var(--dm-muted); font-size: 0.92rem; margin-top: 5px; max-width: 820px; }
-.dm-page-head { margin-bottom: 16px; }
-.dm-section-title { color: var(--dm-ink); font-size: 1.02rem; font-weight: 720; margin-bottom: 2px; }
-.dm-muted { color: var(--dm-muted); font-size: 0.84rem; line-height: 1.45; }
+.dm-lead { color: var(--dm-muted); font-size: 0.9rem; margin-top: 6px; max-width: 900px; line-height: 1.5; }
+.dm-section-title { color: var(--dm-ink); font-size: 1rem; font-weight: 720; margin-bottom: 2px; }
+.dm-muted { color: var(--dm-muted); font-size: 0.84rem; line-height: 1.5; }
 .dm-row-head {
-  color: #667085; font-size: 0.74rem; font-weight: 700;
+  color: var(--dm-muted); font-size: 0.74rem; font-weight: 700;
   letter-spacing: 0.02em; padding-bottom: 2px;
 }
 .dm-row-name {
-  color: var(--dm-ink); font-size: 0.9rem; font-weight: 650;
+  color: var(--dm-ink); font-size: 0.92rem; font-weight: 650;
   line-height: 1.35; word-break: break-word;
 }
 .dm-row-error { color: var(--dm-red); font-size: 0.82rem; font-weight: 600; line-height: 1.4; }
@@ -221,57 +355,66 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px; }
   color: var(--dm-ink); font-size: 0.84rem; line-height: 1.4;
   word-break: break-word; font-variant-numeric: tabular-nums;
 }
-.dm-sample-empty { color: #98a2b3; }
-.dm-sample-row { color: #98a2b3; font-size: 0.72rem; margin-top: 2px; }
+.dm-sample-empty { color: var(--dm-faint); }
 .dm-modified {
   display: inline-block; font-size: 0.66rem; font-weight: 700;
-  color: #b54708; background: #fffaeb; border: 1px solid #fedf89;
+  color: var(--dm-amber); background: var(--dm-amber-bg);
+  border: 1px solid var(--dm-amber-border);
   border-radius: 999px; padding: 1px 6px; margin-left: 4px; vertical-align: 1px;
 }
-.dm-rule { height: 1px; background: #f2f4f7; margin: 9px 0; }
+.dm-rule { height: 1px; background: var(--dm-border-soft); margin: 9px 0; }
 .dm-rule-strong { height: 1px; background: var(--dm-border); margin: 6px 0 10px; }
 
 .dm-chip {
-  display: inline-block; border-radius: 999px; padding: 2px 9px;
-  font-size: 0.74rem; font-weight: 650; margin: 0 5px 4px 0; line-height: 1.55;
+  display: inline-block; border-radius: 999px; padding: 3px 10px;
+  font-size: 0.76rem; font-weight: 650; margin: 0 6px 5px 0; line-height: 1.55;
   white-space: nowrap;
 }
-.dm-chip-blue { background: #eff8ff; color: #175cd3; }
-.dm-chip-teal { background: #f0fdf9; color: #107569; }
-.dm-chip-purple { background: #f4f3ff; color: #5925dc; }
-.dm-chip-orange { background: #fff6ed; color: #c4320a; }
-.dm-chip-gray { background: #f2f4f7; color: #475467; }
-.dm-chip-warn { background: #fffaeb; color: #b54708; border: 1px solid #fedf89; }
-.dm-chip-ok { background: #ecfdf3; color: #067647; }
+.dm-chip-blue { background: var(--dm-chip-blue-bg); color: var(--dm-chip-blue-fg); }
+.dm-chip-teal { background: var(--dm-chip-teal-bg); color: var(--dm-chip-teal-fg); }
+.dm-chip-purple { background: var(--dm-chip-purple-bg); color: var(--dm-chip-purple-fg); }
+.dm-chip-orange { background: var(--dm-chip-orange-bg); color: var(--dm-chip-orange-fg); }
+.dm-chip-gray { background: var(--dm-chip-gray-bg); color: var(--dm-chip-gray-fg); }
+.dm-chip-warn {
+  background: var(--dm-chip-warn-bg); color: var(--dm-chip-warn-fg);
+  border: 1px solid var(--dm-chip-warn-border);
+}
+.dm-chip-ok { background: var(--dm-chip-ok-bg); color: var(--dm-chip-ok-fg); }
 
 .dm-file-card { display: flex; align-items: center; gap: 13px; }
 .dm-file-icon {
-  width: 44px; height: 44px; border-radius: 11px; background: #ecfdf3;
-  color: #067647; font-size: 0.68rem; font-weight: 800; display: flex;
+  width: 44px; height: 44px; border-radius: 11px; background: var(--dm-green-bg);
+  color: var(--dm-green); font-size: 0.68rem; font-weight: 800; display: flex;
   align-items: center; justify-content: center; flex: none;
 }
 .dm-file-name { font-size: 0.98rem; font-weight: 700; color: var(--dm-ink); word-break: break-all; }
 .dm-file-meta { font-size: 0.8rem; color: var(--dm-muted); margin-top: 2px; }
 
 .dm-callout {
-  border-radius: 12px; padding: 11px 14px; font-size: 0.86rem;
-  line-height: 1.55; border: 1px solid transparent; margin: 6px 0 12px;
+  border-radius: 12px; padding: 12px 15px; font-size: 0.88rem;
+  line-height: 1.6; border: 1px solid transparent; margin: 8px 0 14px;
 }
-.dm-callout-info { background: #f5f8ff; border-color: #d1e0ff; color: #1d3f8f; }
-.dm-callout-warn { background: #fffaeb; border-color: #fedf89; color: #93370d; }
-.dm-callout-danger { background: #fef3f2; border-color: #fecdca; color: #912018; }
+.dm-callout-info {
+  background: var(--dm-info-bg); border-color: var(--dm-info-border); color: var(--dm-info-text);
+}
+.dm-callout-warn {
+  background: var(--dm-amber-bg); border-color: var(--dm-amber-border); color: var(--dm-warn-text);
+}
+.dm-callout-danger {
+  background: var(--dm-red-bg); border-color: var(--dm-red-border); color: var(--dm-danger-text);
+}
 .dm-callout strong { font-weight: 750; }
 
-.dm-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 11px; margin: 4px 0 12px; }
+.dm-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 8px 0 14px; }
 .dm-stat {
   background: var(--dm-card); border: 1px solid var(--dm-border);
-  border-radius: 14px; padding: 12px 15px;
+  border-radius: 14px; padding: 14px 16px;
 }
-.dm-stat-label { font-size: 0.75rem; color: var(--dm-muted); }
-.dm-stat-value { font-size: 1.35rem; font-weight: 780; color: var(--dm-ink); line-height: 1.35; }
-.dm-stat-sub { font-size: 0.74rem; color: #98a2b3; }
+.dm-stat-label { font-size: 0.78rem; color: var(--dm-muted); }
+.dm-stat-value { font-size: 1.4rem; font-weight: 780; color: var(--dm-ink); line-height: 1.35; }
+.dm-stat-sub { font-size: 0.74rem; color: var(--dm-faint); margin-top: 2px; }
 
-.dm-feature-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 6px; }
+.dm-feature-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 10px; }
 .dm-feature {
   background: var(--dm-card); border: 1px solid var(--dm-border);
   border-radius: 14px; padding: 14px 16px;
@@ -279,34 +422,94 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px; }
 .dm-feature-num {
   width: 24px; height: 24px; border-radius: 8px; background: var(--dm-blue-soft);
   color: var(--dm-blue); font-size: 0.76rem; font-weight: 750;
-  display: inline-flex; align-items: center; justify-content: center; margin-bottom: 7px;
+  display: inline-flex; align-items: center; justify-content: center; margin-bottom: 8px;
 }
-.dm-feature-title { color: var(--dm-ink); font-weight: 680; font-size: 0.9rem; }
-.dm-feature-text { color: var(--dm-muted); font-size: 0.82rem; line-height: 1.5; margin-top: 2px; }
+.dm-feature-title { color: var(--dm-ink); font-weight: 680; font-size: 0.92rem; }
+.dm-feature-text { color: var(--dm-muted); font-size: 0.84rem; line-height: 1.55; margin-top: 4px; }
 
 .dm-sheet-name { font-weight: 650; color: var(--dm-ink); font-size: 0.92rem; word-break: break-word; }
 .dm-mono { font-variant-numeric: tabular-nums; }
-.dm-arrow { color: #98a2b3; padding: 0 4px; }
+.dm-arrow { color: var(--dm-faint); padding: 0 4px; }
 
 div[data-testid="stFileUploaderDropzone"] {
-  border: 1.5px dashed #b7c8f4; border-radius: 14px; background: #f8faff;
-  padding: 26px 22px;
+  border: 1.5px dashed var(--dm-upload-border); border-radius: 12px;
+  background: var(--dm-upload-bg); padding: 24px 22px;
 }
-div[data-testid="stFileUploaderDropzone"]:hover { border-color: #84a9f5; background: #f3f7ff; }
+div[data-testid="stFileUploaderDropzone"]:hover {
+  border-color: var(--dm-blue); background: var(--dm-upload-hover);
+}
 .stTabs [data-baseweb="tab-list"] { gap: 4px; }
-.stExpander { border-radius: 12px; }
+.stExpander { border-radius: 10px; }
 
 @media (max-width: 900px) {
   .dm-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dm-feature-grid { grid-template-columns: 1fr; }
-  .dm-step-sub { display: none; }
-  .dm-top { flex-direction: column; gap: 6px; padding-right: 56px; }
-  .dm-github { top: 6px; right: 10px; width: 34px; height: 34px; }
-  .st-key-w_app_mode [data-testid="stRadioGroup"] > div { flex-basis: 100%; }
+  a.dm-github { top: 5px; right: 56px; width: 30px; height: 30px; }
 }
 </style>
 """
 
+DARK_CSS = """
+<style>
+:root {
+  --dm-ink: #eceef2;
+  --dm-muted: #9aa3b2;
+  --dm-faint: #6c7686;
+  --dm-border: #262b33;
+  --dm-border-soft: #1e232a;
+  --dm-bg: #0f1115;
+  --dm-card: #171a20;
+  --dm-side: #0b0d11;
+  --dm-hover: #1e232b;
+  --dm-side-active: rgba(96, 165, 250, 0.14);
+  --dm-side-active-border: rgba(96, 165, 250, 0.32);
+  --dm-blue: #60a5fa;
+  --dm-blue-soft: rgba(96, 165, 250, 0.16);
+  --dm-on-primary: #0b1220;
+  --dm-green: #4ade80;
+  --dm-green-bg: rgba(74, 222, 128, 0.12);
+  --dm-green-border: rgba(74, 222, 128, 0.30);
+  --dm-amber: #fbbf24;
+  --dm-amber-bg: rgba(251, 191, 36, 0.12);
+  --dm-amber-border: rgba(251, 191, 36, 0.30);
+  --dm-red: #f87171;
+  --dm-red-bg: rgba(248, 113, 113, 0.12);
+  --dm-red-border: rgba(248, 113, 113, 0.30);
+  --dm-info-bg: rgba(96, 165, 250, 0.10);
+  --dm-info-border: rgba(96, 165, 250, 0.30);
+  --dm-info-text: #bfdbfe;
+  --dm-warn-text: #fde68a;
+  --dm-danger-text: #fca5a5;
+  --dm-icon: #f2f4f7;
+  --dm-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --dm-shadow-md: 0 1px 2px rgba(0, 0, 0, 0.35), 0 12px 28px rgba(0, 0, 0, 0.35);
+  --dm-upload-border: #33507f;
+  --dm-upload-bg: rgba(96, 165, 250, 0.06);
+  --dm-upload-hover: rgba(96, 165, 250, 0.12);
+  --dm-chip-blue-bg: rgba(96, 165, 250, 0.15);
+  --dm-chip-blue-fg: #93c5fd;
+  --dm-chip-teal-bg: rgba(45, 212, 191, 0.14);
+  --dm-chip-teal-fg: #5eead4;
+  --dm-chip-purple-bg: rgba(167, 139, 250, 0.15);
+  --dm-chip-purple-fg: #c4b5fd;
+  --dm-chip-orange-bg: rgba(251, 146, 60, 0.15);
+  --dm-chip-orange-fg: #fdba74;
+  --dm-chip-gray-bg: rgba(148, 163, 184, 0.15);
+  --dm-chip-gray-fg: #cbd5e1;
+  --dm-chip-warn-bg: rgba(251, 191, 36, 0.14);
+  --dm-chip-warn-fg: #fcd34d;
+  --dm-chip-warn-border: rgba(251, 191, 36, 0.32);
+  --dm-chip-ok-bg: rgba(74, 222, 128, 0.14);
+  --dm-chip-ok-fg: #86efac;
+  --dm-step-idle-bg: rgba(148, 163, 184, 0.16);
+}
+</style>
+"""
+
+# Fallback used while st.context.theme.type is still unknown on first render.
+DARK_CSS_MEDIA = DARK_CSS.replace(
+    "<style>", "<style>@media (prefers-color-scheme: dark) {"
+).replace("</style>", "}</style>")
 
 # ---------------------------------------------------------------------------
 # Small HTML helpers
@@ -325,8 +528,31 @@ def _format_size(size: int) -> str:
     return f"{size} B"
 
 
+def _theme_css() -> str:
+    """Return light CSS, dark CSS, or a system-preference fallback.
+
+    Streamlit reports the active theme via ``st.context.theme.type``.  On the
+    very first render it may still be unknown; in that case the dark palette is
+    applied through ``prefers-color-scheme`` so OS dark mode is honoured before
+    the next rerun reports the concrete theme.
+    """
+    try:
+        theme = st.context.theme
+        theme_type = (
+            theme.get("type") if hasattr(theme, "get") else getattr(theme, "type", None)
+        )
+    except Exception:  # noqa: BLE001 - context is unavailable in bare previews
+        theme_type = None
+    kind = str(theme_type or "").lower()
+    if kind == "dark":
+        return CSS + DARK_CSS
+    if kind == "light":
+        return CSS
+    return CSS + DARK_CSS_MEDIA
+
+
 def _render_github_link() -> None:
-    """Fixed GitHub icon in the top-right corner (replaces Streamlit's Deploy)."""
+    """GitHub project link fixed at the top-right, next to Streamlit's menu."""
     st.markdown(
         f'<a class="dm-github" href="{_e(REPO_URL)}" target="_blank" '
         'rel="noopener noreferrer" title="查看 GitHub 项目仓库" '
@@ -335,44 +561,16 @@ def _render_github_link() -> None:
     )
 
 
-def _render_menu() -> str:
-    """Apple-style card menu switching between masking and restoring."""
-    return st.radio(
-        "工作模式",
-        ["脱敏", "还原"],
-        horizontal=True,
-        captions=[
-            "上传工作簿，逐列确认策略，导出脱敏副本",
-            "用本机保存的 vault 与密钥还原脱敏副本",
-        ],
-        key="w_app_mode",
-        label_visibility="collapsed",
-    )
-
-
-def _render_brand() -> None:
-    st.markdown(
-        """
-        <div class="dm-top">
-          <div>
-            <div class="dm-logo">datamask<span>脱敏工作台</span></div>
-            <div class="dm-tagline">选择数据、逐列配置策略、核对预览效果，然后带走一份可用的脱敏副本。</div>
-          </div>
-          <div class="dm-local-badge"><span class="dm-dot"></span>本地运行 · 数据不上传云端</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def _render_stepper(step: int, has_source: bool) -> None:
+def _render_sidebar_steps(step: int, has_source: bool) -> None:
     steps = [
-        ("1", "选择数据", "上传工作簿并勾选工作表"),
-        ("2", "配置策略", "逐列选择脱敏方式"),
-        ("3", "预览与导出", "核对效果后下载副本"),
+        ("1", "选择数据"),
+        ("2", "配置策略"),
+        ("3", "预览与导出"),
     ]
-    parts: list[str] = ['<div class="dm-stepper">']
-    for idx, (num, title, sub) in enumerate(steps, start=1):
+    parts: list[str] = [
+        '<div class="dm-side-label">流程</div><div class="dm-side-steps">'
+    ]
+    for idx, (num, title) in enumerate(steps, start=1):
         if idx < step and has_source:
             cls, mark = "done", "✓"
         elif idx == step:
@@ -380,15 +578,35 @@ def _render_stepper(step: int, has_source: bool) -> None:
         else:
             cls, mark = "", str(idx)
         parts.append(
-            f'<div class="dm-step {cls}">'
-            f'<div class="dm-step-num">{mark}</div>'
-            f'<div><div class="dm-step-title">{_e(title)}</div>'
-            f'<div class="dm-step-sub">{_e(sub)}</div></div></div>'
+            f'<div class="dm-side-step {cls}">'
+            f'<div class="dm-side-step-num">{mark}</div>'
+            f'<div class="dm-side-step-title">{_e(title)}</div></div>'
         )
-        if idx != len(steps):
-            parts.append('<div class="dm-step-line"></div>')
     parts.append("</div>")
-    st.markdown("".join(parts), unsafe_allow_html=True)
+    st.sidebar.markdown("".join(parts), unsafe_allow_html=True)
+
+
+def _render_sidebar(step: int, has_source: bool) -> str:
+    """Left navigation rail (desktop-agent layout) with the mode switch."""
+    with st.sidebar:
+        st.markdown(
+            '<div class="dm-side-brand">'
+            '<div class="dm-side-logo">🛡️</div>'
+            '<div><div class="dm-side-name">datamask</div>'
+            '<div class="dm-side-sub">脱敏工作台</div></div></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-side-label">工作台</div>', unsafe_allow_html=True)
+        mode = st.radio(
+            "工作模式",
+            ["脱敏", "还原"],
+            horizontal=False,
+            key="w_app_mode",
+            label_visibility="collapsed",
+        )
+        if mode != "还原":
+            _render_sidebar_steps(step, has_source)
+    return mode
 
 
 def _page_head(kicker: str, title: str, lead: str) -> None:
@@ -427,18 +645,12 @@ def _column_list_text(items: list[tuple[str, str]], limit: int = 6) -> str:
     return text
 
 
-def _sample_cell(col: dict[str, Any], sheet_sample_row: int) -> str:
+def _sample_cell(col: dict[str, Any]) -> str:
     """One real cell value of a column, shown next to its policy (local only)."""
-    text, row = svc.column_sample(col)
+    text, _row = svc.column_sample(col)
     if not text:
         return '<div class="dm-sample dm-sample-empty">（无数据）</div>'
-    note = f"第 {row} 行"
-    if sheet_sample_row and row != sheet_sample_row:
-        note += " · 该列首个非空值"
-    return (
-        f'<div class="dm-sample">{_e(text)}</div>'
-        f'<div class="dm-sample-row">{_e(note)}</div>'
-    )
+    return f'<div class="dm-sample">{_e(text)}</div>'
 
 
 # ---------------------------------------------------------------------------
@@ -633,8 +845,8 @@ def _render_landing(cfg: dict[str, Any]) -> None:
         st.caption("上传、解析和后续脱敏都在本机完成，不会调用任何云端接口。")
 
     st.write("")
-    cols = st.columns([1.0, 1.1, 4.5], vertical_alignment="center")
-    if cols[1].button(
+    cols = st.columns([1.8, 4.2], vertical_alignment="center")
+    if cols[0].button(
         "载入示例数据体验",
         key="w_use_example",
         icon=":material/science:",
@@ -656,8 +868,8 @@ def _render_landing(cfg: dict[str, Any]) -> None:
         <div class="dm-feature-grid">
           <div class="dm-feature">
             <div class="dm-feature-num">1</div>
-            <div class="dm-feature-title">自动识别，先给建议</div>
-            <div class="dm-feature-text">按列名与内容识别手机号、证件号、日期、数值和自由文本，给出可修改的建议策略。</div>
+            <div class="dm-feature-title">默认只脱敏敏感列</div>
+            <div class="dm-feature-text">按列名与内容识别姓名、手机号、证件号、地址等敏感字段；日期、数值、分类等数据类型默认不脱敏，可随时调整。</div>
           </div>
           <div class="dm-feature">
             <div class="dm-feature-num">2</div>
@@ -817,7 +1029,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
     _page_head(
         "STEP 02 · 配置策略",
         "逐列确认脱敏策略",
-        "系统建议已预填，并附一行真实数据方便核对。改动过的列会标记“已修改”；带红色提示的列需要先处理，才能生成预览。",
+        "默认仅对识别出的敏感列脱敏，日期/数值/分类等数据类型默认不脱敏；并附一行真实数据方便核对。改动过的列会标记“已修改”；带红色提示的列需要先处理，才能生成预览。",
     )
     if st.session_state.get("import_notice"):
         st.success(st.session_state.import_notice)
@@ -867,118 +1079,115 @@ def _render_step2(cfg: dict[str, Any]) -> None:
         unsafe_allow_html=True,
     )
 
-    # Import an existing policy YAML.
-    import_error: str | None = None
-    with st.expander("导入已有策略 YAML", expanded=False):
-        st.caption(
-            "按同名工作表和列匹配当前文件；找不到的列会被忽略，其他列沿用当前设置。"
-        )
-        imp_cols = st.columns([4.2, 1.4], vertical_alignment="bottom")
-        upload_key = f"w_policy_upload_{sid}_{st.session_state.editor_rev}"
-        policy_file = imp_cols[0].file_uploader(
-            "策略 YAML 文件",
-            type=["yaml", "yml"],
-            key=upload_key,
-            label_visibility="collapsed",
-        )
-        if imp_cols[1].button(
-            "应用导入策略",
-            key=f"w_apply_import_{sid}_{st.session_state.editor_rev}",
-            disabled=policy_file is None,
-            width="stretch",
-        ):
-            try:
-                result = svc.import_policy_yaml(
-                    policy_file.getvalue(), selected_infos, states
-                )
-            except svc.GuiError as exc:
-                import_error = str(exc)
-            else:
-                if result.applied == 0:
-                    extra = ""
-                    if result.skipped:
-                        extra = f" 未匹配：{_column_list_text([tuple(x.split('.', 1)) for x in result.skipped[:6]])}"
-                    import_error = (
-                        "没有找到与当前工作表/列匹配的策略，未做修改。" + extra
-                    )
-                else:
-                    st.session_state.states = result.states
-                    _invalidate_preview()
-                    st.session_state.editor_rev += 1
-                    message = f"已应用 {result.applied} 列策略。"
-                    if result.skipped:
-                        message += f" 已忽略 {len(result.skipped)} 个未匹配项。"
-                    st.session_state.import_notice = message
-                    st.rerun()
-        if import_error:
-            _callout(_e(import_error), "danger")
-
-    # Bulk edit.
-    col_names = [col["name"] for col in active_info["columns"]]
-    with st.expander("批量设置所选列", expanded=False):
-        bcols = st.columns([2.8, 2.1, 1.6, 1.3], vertical_alignment="bottom")
-        bulk_rev = st.session_state.editor_rev
-        sheet_idx = sheet_names.index(active_sheet)
-        chosen_cols = bcols[0].multiselect(
-            "选择列",
-            col_names,
-            key=f"w_bulk_cols_{sid}_{bulk_rev}_{sheet_idx}",
-            placeholder="选择一列或多列",
-        )
-        target_choice = bcols[1].selectbox(
-            "批量设为",
-            svc.GUI_KIND_CHOICES,
-            key=f"w_bulk_kind_{sid}_{bulk_rev}_{sheet_idx}",
-        )
-        target_kind = KIND_TO_CHOICE.get(target_choice, "token")
-        target_type_label = bcols[2].selectbox(
-            "Token 类型",
-            svc.GUI_TOKEN_TYPE_CHOICES,
-            disabled=target_kind != "token",
-            key=f"w_bulk_type_{sid}_{bulk_rev}_{sheet_idx}",
-        )
-        if bcols[3].button(
-            "应用到所选",
-            key=f"w_bulk_apply_{sid}_{bulk_rev}_{sheet_idx}",
-            disabled=not chosen_cols,
-            width="stretch",
-        ):
-            if target_kind == "token":
-                target_type = TOKEN_TO_CHOICE.get(target_type_label, "generic")
-            elif target_kind == "text_redact":
-                target_type = "text"
-            else:
-                target_type = "generic"
-            for name in chosen_cols:
-                st.session_state.states[active_sheet][name] = {
-                    "kind": target_kind,
-                    "type": target_type,
-                    "note": "",
-                }
-            _invalidate_preview()
-            st.session_state.editor_rev += 1
-            st.session_state.import_notice = (
-                f"已把 {len(chosen_cols)} 列设为「{svc.kind_label(target_kind)}」。"
+    tool_left, tool_right = st.columns(2, gap="small")
+    with tool_left:
+        # Import an existing policy YAML.
+        import_error: str | None = None
+        with st.expander("导入已有策略 YAML", expanded=False):
+            st.caption(
+                "按同名工作表和列匹配当前文件；找不到的列会被忽略，其他列沿用当前设置。"
             )
-            st.rerun()
+            imp_cols = st.columns([4.2, 1.4], vertical_alignment="bottom")
+            upload_key = f"w_policy_upload_{sid}_{st.session_state.editor_rev}"
+            policy_file = imp_cols[0].file_uploader(
+                "策略 YAML 文件",
+                type=["yaml", "yml"],
+                key=upload_key,
+                label_visibility="collapsed",
+            )
+            if imp_cols[1].button(
+                "应用导入策略",
+                key=f"w_apply_import_{sid}_{st.session_state.editor_rev}",
+                disabled=policy_file is None,
+                width="stretch",
+            ):
+                try:
+                    result = svc.import_policy_yaml(
+                        policy_file.getvalue(), selected_infos, states
+                    )
+                except svc.GuiError as exc:
+                    import_error = str(exc)
+                else:
+                    if result.applied == 0:
+                        extra = ""
+                        if result.skipped:
+                            extra = f" 未匹配：{_column_list_text([tuple(x.split('.', 1)) for x in result.skipped[:6]])}"
+                        import_error = (
+                            "没有找到与当前工作表/列匹配的策略，未做修改。" + extra
+                        )
+                    else:
+                        st.session_state.states = result.states
+                        _invalidate_preview()
+                        st.session_state.editor_rev += 1
+                        message = f"已应用 {result.applied} 列策略。"
+                        if result.skipped:
+                            message += f" 已忽略 {len(result.skipped)} 个未匹配项。"
+                        st.session_state.import_notice = message
+                        st.rerun()
+            if import_error:
+                _callout(_e(import_error), "danger")
+    with tool_right:
+        # Bulk edit.
+        col_names = [col["name"] for col in active_info["columns"]]
+        with st.expander("批量设置所选列", expanded=False):
+            bcols = st.columns([2.8, 2.1, 1.6, 1.3], vertical_alignment="bottom")
+            bulk_rev = st.session_state.editor_rev
+            sheet_idx = sheet_names.index(active_sheet)
+            chosen_cols = bcols[0].multiselect(
+                "选择列",
+                col_names,
+                key=f"w_bulk_cols_{sid}_{bulk_rev}_{sheet_idx}",
+                placeholder="选择一列或多列",
+            )
+            target_choice = bcols[1].selectbox(
+                "批量设为",
+                svc.GUI_KIND_CHOICES,
+                key=f"w_bulk_kind_{sid}_{bulk_rev}_{sheet_idx}",
+            )
+            target_kind = KIND_TO_CHOICE.get(target_choice, "token")
+            target_type_label = bcols[2].selectbox(
+                "Token 类型",
+                svc.GUI_TOKEN_TYPE_CHOICES,
+                disabled=target_kind != "token",
+                key=f"w_bulk_type_{sid}_{bulk_rev}_{sheet_idx}",
+            )
+            if bcols[3].button(
+                "应用到所选",
+                key=f"w_bulk_apply_{sid}_{bulk_rev}_{sheet_idx}",
+                disabled=not chosen_cols,
+                width="stretch",
+            ):
+                if target_kind == "token":
+                    target_type = TOKEN_TO_CHOICE.get(target_type_label, "generic")
+                elif target_kind == "text_redact":
+                    target_type = "text"
+                else:
+                    target_type = "generic"
+                for name in chosen_cols:
+                    st.session_state.states[active_sheet][name] = {
+                        "kind": target_kind,
+                        "type": target_type,
+                        "note": "",
+                    }
+                _invalidate_preview()
+                st.session_state.editor_rev += 1
+                st.session_state.import_notice = (
+                    f"已把 {len(chosen_cols)} 列设为「{svc.kind_label(target_kind)}」。"
+                )
+                st.rerun()
 
     # Policy table.
     sid = st.session_state.source_id
     rev = st.session_state.editor_rev
     sheet_idx = sheet_names.index(active_sheet)
-    sample_row = int(active_info.get("sample_row") or 0)
     widths = [1.5, 1.9, 0.95, 1.1, 1.5, 1.05, 2.2]
     with st.container(border=True):
         st.markdown(
             '<div class="dm-section-title">逐列确认策略</div>'
-            '<div class="dm-muted">“真实数据示例”展示一行真实原值，方便判断策略是否合适；'
+            '<div class="dm-muted">“真实数据示例”展示该列一个真实原值，方便判断策略是否合适；'
             "原值只在本机页面显示，不会写入下载的脱敏副本或策略文件。</div>",
             unsafe_allow_html=True,
         )
-        if sample_row:
-            st.caption(
-                f"示例取自本表第 {sample_row} 行；该行为空的列改用该列第一个非空值，并标注行号。"
-            )
         st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
         header = st.columns(widths, vertical_alignment="center")
         for col, label in zip(
@@ -1021,7 +1230,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                 f'<div class="dm-row-name">{_e(name)}{badge}</div>',
                 unsafe_allow_html=True,
             )
-            row[1].markdown(_sample_cell(col, sample_row), unsafe_allow_html=True)
+            row[1].markdown(_sample_cell(col), unsafe_allow_html=True)
             row[2].markdown(
                 f'<div class="dm-muted dm-mono">{int(col["non_null"])} 非空<br>'
                 f"{int(col['unique'])} 唯一</div>",
@@ -1719,27 +1928,31 @@ def _render_restore_page() -> None:
 
 def main() -> None:
     _init_state()
-    st.markdown(CSS, unsafe_allow_html=True)
+    # 首次打开的浏览器默认使用浅色主题（已有显式主题偏好时不干预）。
+    st.html(DEFAULT_THEME_SCRIPT, unsafe_allow_javascript=True)
 
+    theme_css = _theme_css()
     try:
         cfg = svc.load_app_config(os.environ.get("DATAMASK_GUI_CONFIG"))
     except svc.GuiError as exc:
+        st.markdown(theme_css, unsafe_allow_html=True)
         st.error(str(exc))
         st.stop()
 
-    _render_brand()
+    st.markdown(theme_css, unsafe_allow_html=True)
     _render_github_link()
-    mode = _render_menu()
-    if mode == "还原":
-        _render_restore_page()
-        return
 
     source = st.session_state.source
     step = int(st.session_state.step)
     if source is None:
         step = 1
         st.session_state.step = 1
-    _render_stepper(step, source is not None)
+
+    mode = _render_sidebar(step, source is not None)
+    if mode == "还原":
+        _render_restore_page()
+        return
+
     _render_change_confirm()
 
     if source is None:

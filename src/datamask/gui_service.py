@@ -104,8 +104,29 @@ GUI_KIND_HELP: dict[str, str] = {
     "scale": "a·x，保留比率、占比与乘积关系",
     "date_shift": "整体平移日期，保留先后与间隔",
     "drop": "从输出中整列移除，不写入结果",
-    "keep": "原值会直接出现在输出中，请谨慎使用",
+    "keep": "原样写入输出，请确认不含敏感信息",
 }
+
+# GUI 默认策略：数据类型列（日期/数值/分类等）默认不脱敏，只有敏感列才预选脱敏。
+GUI_DATA_KEEP_KINDS = {"date_shift", "affine", "scale", "bucket"}
+GUI_DATA_KEEP_TOKEN_TYPES = {"category", "generic"}
+
+
+def gui_default_policy(col_info: dict[str, Any]) -> tuple[str, str]:
+    """Return the GUI default ``(kind, type)`` for one column.
+
+    Data-type columns (dates, numbers, category values, buckets) are kept as-is
+    by default so business data is not altered unless the user opts in.  PII
+    token types, free-text redaction and explicit config overrides remain.
+    """
+    kind = str(col_info.get("kind") or "keep")
+    ptype = str(col_info.get("type") or "generic")
+    if kind in GUI_DATA_KEEP_KINDS:
+        return "keep", "generic"
+    if kind == "token" and ptype in GUI_DATA_KEEP_TOKEN_TYPES:
+        return "keep", "generic"
+    return kind, ptype
+
 
 GUI_TOKEN_TYPE_LABELS: dict[str, str] = {
     "person": "姓名",
@@ -566,6 +587,11 @@ def inspect_workbook(
         ) from exc
     if not infos:
         raise GuiError("该工作簿中没有可用的工作表。")
+    # GUI 默认：数据类型列不脱敏（日期/数值/分类等），保留 PII 与文本脱敏建议。
+    for info in infos:
+        for col in info.get("columns", []):
+            kind, ptype = gui_default_policy(col)
+            col["kind"], col["type"] = kind, ptype
     return infos
 
 

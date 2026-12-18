@@ -74,11 +74,27 @@ class GuiServiceTests(unittest.TestCase):
             ),
             ("token", "person"),
         )
-        self.assertEqual(self._find_col("明细A", "日期")["kind"], "date_shift")
+        # GUI default: data-type columns stay unmasked (keep), PII stays masked.
+        self.assertEqual(self._find_col("明细A", "日期")["kind"], "keep")
+        self.assertEqual(self._find_col("明细A", "数值A")["kind"], "keep")
+        self.assertEqual(self._find_col("明细A", "类别")["kind"], "keep")
         self.assertEqual(self._find_col("明细B", "证件号")["kind"], "drop")
         self.assertEqual(self._find_col("明细A", "备注")["kind"], "text_redact")
         self.assertEqual(self.states["明细A"]["姓名"]["kind"], "token")
+        self.assertEqual(self.states["明细A"]["日期"]["kind"], "keep")
         self.assertEqual(self.states["明细B"]["证件号"]["kind"], "drop")
+        self.assertEqual(
+            svc.gui_default_policy({"kind": "date_shift", "type": "generic"}),
+            ("keep", "generic"),
+        )
+        self.assertEqual(
+            svc.gui_default_policy({"kind": "token", "type": "category"}),
+            ("keep", "generic"),
+        )
+        self.assertEqual(
+            svc.gui_default_policy({"kind": "token", "type": "phone"}),
+            ("token", "phone"),
+        )
         self.assertEqual(svc.kind_label("token"), "一致性 Token")
         self.assertEqual(svc.token_type_label("phone"), "手机号")
         self.assertEqual(svc.token_type_from_label("手机号"), "phone")
@@ -148,7 +164,7 @@ class GuiServiceTests(unittest.TestCase):
         self.assertFalse(
             svc.is_policy_modified(
                 self._find_col("明细A", "数值A"),
-                {"kind": "scale", "type": "generic", "note": ""},
+                {"kind": "keep", "type": "generic", "note": ""},
             )
         )
         self.assertTrue(
@@ -197,9 +213,10 @@ class GuiServiceTests(unittest.TestCase):
     def test_validation_accepts_default_suggestions(self) -> None:
         svc.validate_states(self.selected_infos, self.states)
         counts = svc.count_policies(self.selected_infos, self.states)
-        self.assertEqual(counts["token"], 9)
+        self.assertEqual(counts["token"], 7)
         self.assertEqual(counts["drop"], 1)
-        self.assertEqual(counts["keep"], 0)
+        self.assertEqual(counts["text_redact"], 2)
+        self.assertEqual(counts["keep"], 12)
         self.assertEqual(sum(counts.values()), 22)
 
     def test_validation_blocks_bad_kinds_types_and_dtypes(self) -> None:
@@ -271,7 +288,23 @@ class GuiServiceTests(unittest.TestCase):
         self.assertEqual(artifact.preview_row_counts, {"明细A": 180, "明细B": 150})
         self.assertEqual(artifact.sheet_rows, {"明细A": 180, "明细B": 150})
         self.assertIn(("明细B", "证件号"), artifact.dropped_columns)
-        self.assertEqual(artifact.kept_columns, [])
+        self.assertEqual(
+            set(artifact.kept_columns),
+            {
+                ("明细A", "类别"),
+                ("明细A", "日期"),
+                ("明细A", "数值A"),
+                ("明细A", "数值B"),
+                ("明细A", "数量"),
+                ("明细A", "比率"),
+                ("明细B", "类别"),
+                ("明细B", "日期"),
+                ("明细B", "数值A"),
+                ("明细B", "数值B"),
+                ("明细B", "数量"),
+                ("明细B", "比率"),
+            },
+        )
 
         wb = openpyxl.load_workbook(io.BytesIO(artifact.content), read_only=True)
         self.assertEqual(wb.sheetnames, ["明细A", "明细B", "脱敏策略", "脱敏后结构"])
@@ -384,7 +417,7 @@ class GuiServiceTests(unittest.TestCase):
         self.assertEqual(record.sheets, ["明细A", "明细B"])
         self.assertEqual(record.rows, 330)
         self.assertEqual(record.columns, 22)
-        self.assertEqual(record.restorable_count, 21)
+        self.assertEqual(record.restorable_count, 9)
         self.assertEqual(record.irreversible, [("明细B", "证件号", "drop")])
 
         result = svc.restore_run(artifact.run_id)
