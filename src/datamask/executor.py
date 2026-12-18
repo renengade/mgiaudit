@@ -757,9 +757,13 @@ def run_code(
     )
     raw = pickle.dumps(payload, protocol=5)
     worker = Path(__file__).with_name("executor_worker.py")
-    # Always hide the project/package directory so generated code cannot read
-    # rules.py, config.yaml, data/, output/ or .keys/ from disk.
+    # Hide the package directory and, when running from a source checkout
+    # (editable install), the repository root that holds rules.py, config.yaml,
+    # data/, output/ and .keys/ — generated code must not read them from disk.
     hide = [Path(__file__).resolve().parent]
+    repo_root = Path(__file__).resolve().parents[2]
+    if (repo_root / "pyproject.toml").exists():
+        hide.append(repo_root)
     hide += [Path(p) for p in (hide_paths or [])]
 
     mode = sandbox.lower().strip()

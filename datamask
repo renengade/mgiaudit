@@ -2,7 +2,10 @@
 set -euo pipefail
 SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
 DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
-if [ -x "$DIR/.venv/bin/python" ]; then
-    exec "$DIR/.venv/bin/python" "$DIR/datamask_cli.py" "$@"
+if [ -x "$DIR/.venv/bin/datamask" ]; then
+    exec "$DIR/.venv/bin/datamask" "$@"
 fi
-exec uv run --project "$DIR" python "$DIR/datamask_cli.py" "$@"
+if [ -x "$DIR/.venv/bin/python" ]; then
+    exec "$DIR/.venv/bin/python" -m datamask.cli "$@"
+fi
+exec uv run --project "$DIR" datamask "$@"

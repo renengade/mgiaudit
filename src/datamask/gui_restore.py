@@ -25,7 +25,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from masker import TOKEN_RE, load_vault
+from datamask.masker import TOKEN_RE, load_vault
 
 AUX_SHEETS = {"脱敏策略", "脱敏后结构"}
 REVERSIBLE_KINDS = {"token", "text_redact", "affine", "scale", "date_shift"}

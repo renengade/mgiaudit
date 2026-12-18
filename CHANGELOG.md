@@ -2,7 +2,7 @@
 
 本文件记录 datamask 的显著变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
-## [Unreleased]
+## [0.4.0] - 2026-12-18
 
 ### Added
 
@@ -14,6 +14,27 @@
   并对比原始数据、本地执行帧与脱敏预览在 8 组业务分析上的结果差异。
   报告记录 3 个待改进发现：单独分析会员台账时备注地址未脱敏、常见计数字段名
   （订单数/客户数）未识别、整数计数列预览取整导致 `invert_number` 存在舍入误差。
+  其中“订单数/客户数/笔数”已加入 k-匿名计数词表。
+
+### Changed
+
+- **重构为标准 src 布局**：全部可导入模块移入 `src/datamask/`（`datamask_cli.py` 更名
+  `cli.py`，GUI/web/selftest/sample_data/business_eval 同入包）；根目录仅保留用户
+  可编辑物（config.yaml / rules.py / config_business.yaml）与生成物目录。
+- **正式可安装包**：接入 hatchling 构建后端 + `project.scripts`（`datamask` console
+  script），`uv sync` 即完成 editable 安装；根目录启动脚本按
+  `.venv/bin/datamask → python -m datamask.cli → uv run` 三级回退。
+- **目录解析统一**：新增 `datamask.paths`（`PACKAGE_DIR` / `find_repo_root`），包内
+  不再有散落的 `Path(__file__).parent` 推算；config / rules / data / output / .keys
+  仍以仓库根为基准，GUI 与网页服务的工作目录随之修正。
+- **沙箱隐藏路径适配新布局**：bwrap 同时隐藏包目录与源码仓库根
+  （config/rules/data/output/.keys），逃逸拦截由 selftest 验证。
+- **README 精简重写**：压缩为安装 / 命令速查 / 策略 / 隐私边界 / FAQ 的速览文档。
+
+### Fixed
+
+- CLI 装入 PATH 后可在家目录等任意位置运行：未指定 `--config` 时回退程序自带配置，
+  `sample` 默认输出到项目 `data/demo.xlsx`。
 
 ## [0.3.0] - 2026-12-18
 

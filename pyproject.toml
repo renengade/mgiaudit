@@ -1,6 +1,10 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "datamask"
-version = "0.3.0"
+version = "0.4.0"
 description = "Privacy-preserving, multi-sheet Excel masking and analysis with a cloud LLM: mask locally, reason remotely, compute locally."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -18,8 +22,14 @@ parquet = ["pyarrow>=15"]
 ner = ["presidio-analyzer>=2.2"]
 dev = ["pytest>=8"]
 
+[project.scripts]
+datamask = "datamask.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/datamask"]
+
 [tool.uv]
-package = false
+package = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

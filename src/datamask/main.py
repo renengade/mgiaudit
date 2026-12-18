@@ -19,9 +19,10 @@ from pathlib import Path
 
 import yaml
 
-from agent import analyze
-from llm_client import LLMError, build_llm
-from mask_flow import (
+from datamask.agent import analyze
+from datamask.llm_client import LLMError, build_llm
+from datamask.paths import REPO_ROOT
+from datamask.mask_flow import (
     confirm_execution,
     inspect_headers,
     load_policy_yaml,
@@ -151,7 +152,7 @@ def main(argv: list[str] | None = None) -> int:
     if not cfg_path.exists():
         # CLI 安装在 PATH（如 ~/.local/bin/datamask）后应可在任意目录运行：
         # 未显式指定 --config 且当前目录没有 config.yaml 时，回退到程序自带配置。
-        bundled = Path(__file__).resolve().parent / "config.yaml"
+        bundled = REPO_ROOT / "config.yaml"
         if args.config == "config.yaml" and bundled.exists():
             cfg_path = bundled
         else:

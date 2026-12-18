@@ -21,8 +21,8 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from agent import read_excel_smart, resolve_sheets
-from masker import (
+from datamask.agent import read_excel_smart, resolve_sheets
+from datamask.masker import (
     KIND_DESC,
     Masker,
     load_or_create_key,

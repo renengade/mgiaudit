@@ -20,7 +20,8 @@ import argparse
 import sys
 from pathlib import Path
 
-VERSION = "0.3.0"
+from datamask import __version__ as VERSION
+from datamask.paths import REPO_ROOT
 
 ANALYZE_LIKE = {
     "analyze": "完整分析：脱敏 → LLM 规划 → 本地执行 → 报告",
@@ -82,8 +83,8 @@ def _sample_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--out",
-        default=str(Path(__file__).resolve().parent / "data" / "demo.xlsx"),
-        help="输出路径（默认项目目录 data/demo.xlsx）",
+        default=str(REPO_ROOT / "data" / "demo.xlsx"),
+        help="输出路径（默认项目根 data/demo.xlsx）",
     )
     parser.add_argument("--n", type=int, default=180, help="每个 sheet 行数")
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
@@ -102,15 +103,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv[0] == "help":
         if len(argv) > 1 and argv[1] in ANALYZE_LIKE:
-            from main import main as legacy_main
+            from datamask.main import main as legacy_main
 
             return legacy_main(["--mode", argv[1], "--help"])
         if len(argv) > 1 and argv[1] == "vault":
-            from vault_tool import main as vault_main
+            from datamask.vault_tool import main as vault_main
 
             return vault_main(["--help"])
         if len(argv) > 1 and argv[1] == "web":
-            from web_launcher import main as web_main
+            from datamask.web_launcher import main as web_main
 
             return web_main(["--help"])
         _top_parser().print_help()
@@ -120,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     rest = argv[1:]
 
     if command in ANALYZE_LIKE:
-        from main import main as legacy_main
+        from datamask.main import main as legacy_main
 
         mode = "analyze" if command in {"analyze", "dry-run"} else command
         extra = ["--mode", mode]
@@ -129,17 +130,17 @@ def main(argv: list[str] | None = None) -> int:
         return legacy_main([*extra, *rest])
 
     if command == "web":
-        from web_launcher import main as web_main
+        from datamask.web_launcher import main as web_main
 
         return web_main(rest)
 
     if command == "vault":
-        from vault_tool import main as vault_main
+        from datamask.vault_tool import main as vault_main
 
         return vault_main(rest)
 
     if command == "selftest":
-        from selftest import main as selftest_main
+        from datamask.selftest import main as selftest_main
 
         selftest_main()
         return 0
@@ -150,15 +151,23 @@ def main(argv: list[str] | None = None) -> int:
                 "用法：datamask test\n运行 tests/masking_consistency.py 的三类业务数据一致性测试。"
             )
             return 0
-        from tests.masking_consistency import run_all
+        tests_dir = REPO_ROOT / "tests"
+        if not (tests_dir / "masking_consistency.py").exists():
+            print(
+                "test 子命令需要源码仓库（tests/masking_consistency.py）。",
+                file=sys.stderr,
+            )
+            return 1
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from tests.masking_consistency import run_all  # noqa: E402
 
-        out = Path(__file__).resolve().parent / "tests" / "output"
-        run_all(out)
+        run_all(tests_dir / "output")
         return 0
 
     if command == "sample":
         ns = _sample_parser().parse_args(rest)
-        from sample_data import main as sample_main
+        from datamask.sample_data import main as sample_main
 
         path = sample_main(out=ns.out, n=ns.n, seed=ns.seed)
         print(f"已生成：{path}")
@@ -170,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Backward-friendly shorthand: `datamask file.xlsx --mock` == analyze.
     if not command.startswith("-"):
-        from main import main as legacy_main
+        from datamask.main import main as legacy_main
 
         return legacy_main(["--mode", "analyze", *argv])
 

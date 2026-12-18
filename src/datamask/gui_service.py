@@ -33,9 +33,9 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from agent import list_sheets
-from gui_restore import RestoreError, restore_workbook
-from mask_flow import (
+from datamask.agent import list_sheets
+from datamask.gui_restore import RestoreError, restore_workbook
+from datamask.mask_flow import (
     KIND_ALIASES,
     VALID_KINDS,
     inspect_headers,
@@ -43,7 +43,9 @@ from mask_flow import (
     policy_overlay,
 )
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+from datamask.paths import REPO_ROOT
+
+PROJECT_ROOT = REPO_ROOT
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
 PREVIEW_SAMPLE_LIMIT = 50
 MAX_OUTPUT_STEM_CHARS = 160
@@ -850,7 +852,7 @@ def generate_masked_workbook(
 
 def build_example_workbook() -> bytes:
     """Generate the synthetic two-sheet demo workbook in memory."""
-    from sample_data import main as build_demo
+    from datamask.sample_data import main as build_demo
 
     with tempfile.TemporaryDirectory(prefix="datamask-gui-demo-") as tmp:
         path = build_demo(Path(tmp) / "示例数据.xlsx")

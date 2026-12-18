@@ -11,10 +11,10 @@ from pathlib import Path
 import openpyxl
 from streamlit.testing.v1 import AppTest
 
-import gui_service as svc
+import datamask.gui_service as svc
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = str(ROOT / "gui_app.py")
+APP = str(ROOT / "src" / "datamask" / "gui_app.py")
 
 
 def _load_example(at: AppTest) -> AppTest:

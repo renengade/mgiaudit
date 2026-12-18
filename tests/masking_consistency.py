@@ -28,9 +28,9 @@ PROJECT = Path(__file__).resolve().parent.parent
 if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
-from agent import analyze, load_params, read_excel_smart  # noqa: E402
-from llm_client import BaseLLM  # noqa: E402
-from masker import Masker  # noqa: E402
+from datamask.agent import analyze, load_params, read_excel_smart  # noqa: E402
+from datamask.llm_client import BaseLLM  # noqa: E402
+from datamask.masker import Masker  # noqa: E402
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DATASETS = {

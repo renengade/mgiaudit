@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from agent import (
+from datamask.agent import (
     analyze,
     list_sheets,
     load_params,
@@ -17,14 +17,15 @@ from agent import (
     resolve_sheets,
     share_result,
 )
-from executor import CodeRejected, lint_literals, normalize_result, run_code
-from llm_client import MOCK_CODE, MockLLM
-from masker import Masker, load_vault
-from sample_data import main as make_sample
+from datamask.executor import CodeRejected, lint_literals, normalize_result, run_code
+from datamask.llm_client import MOCK_CODE, MockLLM
+from datamask.masker import Masker, load_vault
+from datamask.sample_data import main as make_sample
+from datamask.paths import REPO_ROOT
 
 
 def main() -> None:
-    root = Path(__file__).resolve().parent
+    root = REPO_ROOT
     sample = root / "data" / "demo.xlsx"
     make_sample(sample)
 
@@ -407,7 +408,7 @@ def main() -> None:
     ), "未还原模式仍把 Token 还原成了原值"
 
     # Vault restore CLI: unmask the masked report using the encrypted vault.
-    from vault_tool import unmask_workbook
+    from datamask.vault_tool import unmask_workbook
 
     restored_report = root / "output" / "datamask_selftest_restored.xlsx"
     unmask_workbook(

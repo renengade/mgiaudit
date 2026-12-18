@@ -33,7 +33,7 @@ from typing import Any
 import pandas as pd
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from utils import is_text_series, short
+from datamask.utils import is_text_series, short
 
 # ---------------------------------------------------------------------------
 # Detectors / header hints

@@ -11,8 +11,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-import datamask_cli
-import web_launcher
+from datamask import cli as datamask_cli
+from datamask import web_launcher
 
 
 def _free_port() -> int:

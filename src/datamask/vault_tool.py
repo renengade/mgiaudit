@@ -24,7 +24,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from masker import TOKEN_RE, load_vault
+from datamask.masker import TOKEN_RE, load_vault
 
 
 def _sha256_file(path: str | Path) -> str:

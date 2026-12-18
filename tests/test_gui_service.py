@@ -13,8 +13,8 @@ import openpyxl
 import pandas as pd
 import yaml
 
-import gui_service as svc
-from mask_flow import TOKEN_TYPES
+import datamask.gui_service as svc
+from datamask.mask_flow import TOKEN_TYPES
 
 ROOT = Path(__file__).resolve().parents[1]
 

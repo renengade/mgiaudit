@@ -22,10 +22,10 @@ from typing import Any
 
 import pandas as pd
 
-from executor import CodeRejected, normalize_result, run_code
-from llm_client import BaseLLM
-from risk import assess_sheet, overall_risk, profile_sheet
-from masker import (
+from datamask.executor import CodeRejected, normalize_result, run_code
+from datamask.llm_client import BaseLLM
+from datamask.risk import assess_sheet, overall_risk, profile_sheet
+from datamask.masker import (
     COUNT_HINTS,
     ID_HINTS,
     PHONE_HINTS,
@@ -38,7 +38,7 @@ from masker import (
     make_date_delta,
     save_vault,
 )
-from utils import df_to_markdown, is_text_series
+from datamask.utils import df_to_markdown, is_text_series
 
 SYSTEM_PLAN = """\
 你是一名严谨的数据分析师和 Python 工程师。用户数据保存在本地，你只会收到脱敏后的结构、样例和统计量。
@@ -507,7 +507,9 @@ def share_result(
     # 同义词命名计数列，漏识别会静默放行小样本分组。
     # 注意：缩放豁免仍使用较窄的 COUNT_AGG_HINTS，避免把“销售数量”这类
     # 源度量列误保留为真实值。
-    count_hints = tuple(dict.fromkeys(COUNT_AGG_HINTS + COUNT_HINTS))
+    count_hints = tuple(
+        dict.fromkeys(COUNT_AGG_HINTS + COUNT_HINTS + ("订单数", "客户数", "笔数"))
+    )
     count_cols = [c for c in out.columns if any(h in c.lower() for h in count_hints)]
     if count_cols:
         before = len(out)
@@ -1095,10 +1097,15 @@ def analyze(
     if sanitize is None:
         sanitize = bool(report_cfg.get("sanitize", False))
 
-    project_root = Path(__file__).resolve().parent
-    hide_paths = [
-        project_root,
-        excel_path,
+    # 沙箱隐藏清单：包目录（可含代码/规则源）+ 源码仓库根（config/rules/data/
+    # output/.keys，仅 editable 安装时存在）+ 本次的输入输出与密钥路径。
+    package_dir = Path(__file__).resolve().parent
+    repo_root = package_dir.parents[1]
+    hide_paths = [package_dir]
+    if (repo_root / "pyproject.toml").exists():
+        hide_paths.append(repo_root)
+    hide_paths += [
+        Path(excel_path),
         Path(vault_path),
         Path(out_path),
         Path(key_path),

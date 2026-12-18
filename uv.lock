@@ -516,8 +516,8 @@ wheels = [
 
 [[package]]
 name = "datamask"
-version = "0.3.0"
-source = { virtual = "." }
+version = "0.4.0"
+source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
     { name = "numpy" },

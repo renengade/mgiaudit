@@ -28,8 +28,10 @@ from http.client import HTTPConnection
 from pathlib import Path
 from typing import Any
 
-PROJECT_ROOT = Path(__file__).resolve().parent
-APP_FILE = PROJECT_ROOT / "gui_app.py"
+from datamask.paths import PACKAGE_DIR, REPO_ROOT
+
+PROJECT_ROOT = REPO_ROOT  # config/output/.streamlit 所在的仓库根
+APP_FILE = PACKAGE_DIR / "gui_app.py"
 DEFAULT_PORT = 8501
 PORT_SCAN_LIMIT = 50
 HEALTH_PATH = "/_stcore/health"
