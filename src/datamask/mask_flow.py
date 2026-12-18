@@ -115,39 +115,85 @@ HELP_TEXT = """\
 # ---------------------------------------------------------------------------
 
 
+def _sample_row_position(df: pd.DataFrame, scan: int = 200) -> int | None:
+    """Pick one real data row to show as an example.
+
+    The row with the most filled cells wins (earliest on ties), so the sample
+    is a usable record rather than a mostly empty first row.
+    """
+    if df.empty:
+        return None
+    counts = df.head(scan).notna().sum(axis=1).to_numpy()
+    if counts.size == 0:
+        return None
+    return int(counts.argmax())
+
+
+def _column_sample(series: pd.Series, position: int | None) -> tuple[Any, int]:
+    """Return ``(value, 1-based data row number)`` for one column's real value.
+
+    The sample row is preferred; when that cell is empty the first non-empty
+    value of the column is used instead.  ``(None, 0)`` means the column has
+    no data at all.
+    """
+    if position is not None and 0 <= position < len(series):
+        value = series.iloc[position]
+        if pd.notna(value):
+            return value, position + 1
+    filled = series.notna().to_numpy()
+    if not filled.any():
+        return None, 0
+    pos = int(filled.argmax())
+    return series.iloc[pos], pos + 1
+
+
 def inspect_headers(
     excel_path: str | Path,
     cfg: dict[str, Any],
     sheets: Any = None,
     include_hidden: bool = False,
+    include_samples: bool = False,
 ) -> list[dict[str, Any]]:
-    """Read selected sheets and return their headers plus suggested policies."""
+    """Read selected sheets and return their headers plus suggested policies.
+
+    With ``include_samples=True`` every column also carries one real cell value
+    (``sample``) and its 1-based data row number (``sample_row``), and each
+    sheet carries the row number the samples were taken from.  Samples are raw
+    original values, so callers must keep them local.
+    """
     result: list[dict[str, Any]] = []
     for sheet_name in resolve_sheets(excel_path, sheets, include_hidden=include_hidden):
         df = read_excel_smart(excel_path, sheet_name)
         masker = Masker(cfg, sheet_name=sheet_name)
         policies = masker.classify(df)
+        sample_position = _sample_row_position(df) if include_samples else None
         columns: list[dict[str, Any]] = []
         for idx, col in enumerate(df.columns, start=1):
             policy = policies[col]
-            columns.append(
-                {
-                    "index": idx,
-                    "name": str(col),
-                    "dtype": str(df[col].dtype),
-                    "non_null": int(df[col].notna().sum()),
-                    "unique": int(df[col].nunique(dropna=True)),
-                    "kind": policy.kind,
-                    "type": policy.ptype,
-                    "note": policy.note,
-                }
-            )
+            entry: dict[str, Any] = {
+                "index": idx,
+                "name": str(col),
+                "dtype": str(df[col].dtype),
+                "non_null": int(df[col].notna().sum()),
+                "unique": int(df[col].nunique(dropna=True)),
+                "kind": policy.kind,
+                "type": policy.ptype,
+                "note": policy.note,
+            }
+            if include_samples:
+                value, row_no = _column_sample(df[col], sample_position)
+                entry["sample"] = value
+                entry["sample_row"] = row_no
+            columns.append(entry)
         result.append(
             {
                 "sheet": sheet_name,
                 "rows": len(df),
                 "cols": len(df.columns),
                 "columns": columns,
+                "sample_row": (sample_position + 1)
+                if sample_position is not None
+                else 0,
             }
         )
     return result

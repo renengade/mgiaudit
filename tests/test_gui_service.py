@@ -88,6 +88,58 @@ class GuiServiceTests(unittest.TestCase):
         self.assertEqual(len(svc.GUI_KIND_CHOICES), len(svc.GUI_KIND_ORDER))
         self.assertEqual(set(svc.GUI_TOKEN_TYPES), set(TOKEN_TYPES))
 
+    def test_inspect_returns_one_real_sample_row(self) -> None:
+        info = next(i for i in self.infos if i["sheet"] == "明细A")
+        self.assertGreaterEqual(int(info["sample_row"]), 1)
+        text, row = svc.column_sample(self._find_col("明细A", "姓名"))
+        self.assertTrue(text)
+        self.assertEqual(row, int(info["sample_row"]))
+        # Samples are optional: without them the policy table shows no values.
+        plain = svc.inspect_workbook(
+            self.demo, "示例数据.xlsx", self.cfg, include_samples=False
+        )
+        self.assertNotIn("sample", plain[0]["columns"][0])
+        self.assertEqual(svc.column_sample(plain[0]["columns"][0]), ("", 0))
+
+    def test_sample_row_prefers_fullest_row_and_falls_back(self) -> None:
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "样例"
+        ws.append(["姓名", "备注"])
+        ws.append([None, None])
+        ws.append(["张三", None])
+        ws.append(["李四", "有备注"])
+        buf = io.BytesIO()
+        wb.save(buf)
+
+        infos = svc.inspect_workbook(buf.getvalue(), "样例.xlsx", self.cfg)
+        info = infos[0]
+        # Blank rows are dropped while reading, and the fullest row wins.
+        self.assertEqual(int(info["sample_row"]), 2)
+        self.assertEqual(svc.column_sample(info["columns"][0]), ("李四", 2))
+
+        wb2 = openpyxl.Workbook()
+        ws2 = wb2.active
+        ws2.title = "样例"
+        ws2.append(["姓名", "备注"])
+        ws2.append(["张三", None])
+        ws2.append([None, "稍后才有"])
+        buf2 = io.BytesIO()
+        wb2.save(buf2)
+        info2 = svc.inspect_workbook(buf2.getvalue(), "样例.xlsx", self.cfg)[0]
+        self.assertEqual(int(info2["sample_row"]), 1)
+        # An empty cell in the sample row falls back to the first non-empty value.
+        self.assertEqual(svc.column_sample(info2["columns"][1]), ("稍后才有", 2))
+
+    def test_sample_text_formats_and_truncates(self) -> None:
+        self.assertEqual(svc.sample_text(None), "")
+        self.assertEqual(svc.sample_text(float("nan")), "")
+        self.assertEqual(svc.sample_text("  多  空格\n值 "), "多 空格 值")
+        self.assertEqual(svc.sample_text(pd.Timestamp("2024-04-26")), "2024-04-26")
+        self.assertEqual(svc.sample_text(15332181960), "15332181960")
+        self.assertEqual(svc.sample_text("x" * 80).endswith("…"), True)
+        self.assertEqual(len(svc.sample_text("x" * 80)), svc.SAMPLE_TEXT_LIMIT)
+
     def test_modified_flags_follow_suggestions(self) -> None:
         col = self._find_col("明细A", "手机号")
         self.assertFalse(svc.is_policy_modified(col, self.states["明细A"]["手机号"]))

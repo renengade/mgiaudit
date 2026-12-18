@@ -26,7 +26,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +48,7 @@ from datamask.paths import REPO_ROOT
 PROJECT_ROOT = REPO_ROOT
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
 PREVIEW_SAMPLE_LIMIT = 50
+SAMPLE_TEXT_LIMIT = 60
 MAX_OUTPUT_STEM_CHARS = 160
 DEFAULT_KEEP_RUNS = 30
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
@@ -232,6 +233,44 @@ def policy_label(kind: str, ptype: str = "generic") -> str:
     if kind == "token":
         return f"Token · {token_type_label(ptype)}"
     return kind_short_label(kind)
+
+
+def sample_text(value: Any, limit: int = SAMPLE_TEXT_LIMIT) -> str:
+    """Format one real cell value for on-screen display (local page only)."""
+    if value is None:
+        return ""
+    try:
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, datetime):
+        text = value.isoformat(sep=" ", timespec="seconds")
+        if text.endswith(" 00:00:00"):
+            text = text[: -len(" 00:00:00")]
+    elif isinstance(value, date):
+        text = value.isoformat()
+    else:
+        text = str(value)
+    text = " ".join(text.split())
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def column_sample(col_info: dict[str, Any]) -> tuple[str, int]:
+    """Return ``(display text, 1-based data row)`` for a column's real sample.
+
+    ``("", 0)`` means the column has no value to show (empty column, or the
+    workbook was inspected without samples).
+    """
+    if "sample" not in col_info:
+        return "", 0
+    try:
+        row = int(col_info.get("sample_row") or 0)
+    except (TypeError, ValueError):
+        row = 0
+    return sample_text(col_info.get("sample")), row
 
 
 def _clean_basename(raw: str) -> str:
@@ -501,12 +540,24 @@ def inspect_workbook(
     filename: str,
     cfg: dict[str, Any],
     sheets: Any = None,
+    include_samples: bool = True,
 ) -> list[dict[str, Any]]:
-    """Read workbook headers and suggested policies without exposing raw rows."""
+    """Read workbook headers and suggested policies.
+
+    With ``include_samples`` (default) every column also carries one real cell
+    value so the user can judge the suggested policy.  Samples stay inside the
+    local page: they are never written to the masked workbook or the policy
+    YAML.
+    """
     validate_source_filename(filename)
     try:
         with _staged_source(data) as src:
-            infos = inspect_headers(src, cfg, sheets if sheets is not None else "all")
+            infos = inspect_headers(
+                src,
+                cfg,
+                sheets if sheets is not None else "all",
+                include_samples=include_samples,
+            )
     except GuiError:
         raise
     except Exception as exc:

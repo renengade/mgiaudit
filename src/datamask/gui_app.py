@@ -20,6 +20,17 @@ import datamask.gui_service as svc
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 YAML_MIME = "application/x-yaml"
+REPO_URL = os.environ.get("DATAMASK_REPO_URL", "https://github.com/renengade/datamask")
+GITHUB_ICON = (
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
+    '<path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38'
+    " 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53"
+    ".63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95"
+    " 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09"
+    " 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65"
+    " 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+    '"/></svg>'
+)
 KIND_TO_CHOICE = {label: kind for kind, label in svc.GUI_KIND_LABELS.items()}
 TOKEN_TO_CHOICE = {label: ptype for ptype, label in svc.GUI_TOKEN_TYPE_LABELS.items()}
 KIND_CHIP_CLASS = {
@@ -66,12 +77,82 @@ html, body, [class*="css"] {
 }
 #MainMenu, footer { visibility: hidden; }
 header[data-testid="stHeader"] { background: transparent; }
+/* Streamlit's own "Deploy" button is replaced by the GitHub link below. */
+[data-testid="stAppDeployButton"], .stAppDeployButton, .stDeployButton {
+  display: none !important;
+}
+header[data-testid="stHeader"] [data-testid="stToolbar"] { padding-right: 58px; }
 div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px; }
 .stButton > button, .stDownloadButton > button { border-radius: 10px; font-weight: 600; }
 
+.dm-github {
+  position: fixed; top: 9px; right: 16px; z-index: 1000;
+  width: 38px; height: 38px; border-radius: 12px;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(255, 255, 255, 0.82);
+  border: 1px solid rgba(16, 24, 40, 0.08);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 8px 22px rgba(16, 24, 40, 0.07);
+  -webkit-backdrop-filter: saturate(180%) blur(16px);
+  backdrop-filter: saturate(180%) blur(16px);
+  color: #1d2939; text-decoration: none;
+  transition: color 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease,
+              border-color 0.18s ease;
+}
+.dm-github:hover {
+  color: var(--dm-blue); transform: translateY(-1px);
+  border-color: rgba(37, 99, 235, 0.28);
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 10px 26px rgba(37, 99, 235, 0.16);
+}
+.dm-github:focus-visible { outline: 2px solid var(--dm-blue); outline-offset: 2px; }
+.dm-github svg { width: 20px; height: 20px; fill: currentColor; }
+
+/* Apple-style card menu (the 脱敏 / 还原 switch). */
+.st-key-w_app_mode [data-testid="stRadioGroup"] {
+  display: flex; flex-wrap: wrap; align-items: stretch; gap: 14px;
+  margin: 14px 0 20px; padding: 0;
+}
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div {
+  flex: 1 1 260px; min-width: 0;
+  border-radius: 20px; border: 1px solid rgba(16, 24, 40, 0.07);
+  background: rgba(255, 255, 255, 0.86);
+  padding: 14px 18px 15px;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 10px 30px rgba(16, 24, 40, 0.06);
+  -webkit-backdrop-filter: saturate(180%) blur(18px);
+  backdrop-filter: saturate(180%) blur(18px);
+  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease,
+              background-color 0.2s ease;
+}
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:hover {
+  transform: translateY(-1px); background: #ffffff;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05), 0 14px 34px rgba(16, 24, 40, 0.09);
+}
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div[data-selected],
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:has([data-testid="stRadioOption"][data-selected]) {
+  background: linear-gradient(180deg, #ffffff 0%, #f4f8ff 100%);
+  border-color: rgba(37, 99, 235, 0.34);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.10),
+              0 1px 2px rgba(16, 24, 40, 0.05), 0 14px 34px rgba(37, 99, 235, 0.12);
+}
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:has(input:focus-visible) {
+  outline: 2px solid rgba(37, 99, 235, 0.45); outline-offset: 2px;
+}
+.st-key-w_app_mode [data-testid="stRadioOption"] { padding: 0; margin: 0; }
+.st-key-w_app_mode [data-testid="stRadioOption"] > div > div:first-child { display: none; }
+.st-key-w_app_mode [data-testid="stRadioOption"] [data-testid="stMarkdownContainer"] p {
+  margin: 0; font-size: 1.04rem; font-weight: 720; color: var(--dm-ink);
+  letter-spacing: -0.01em; line-height: 1.4;
+}
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:nth-child(1)
+  [data-testid="stMarkdownContainer"] p::before { content: "🛡️"; margin-right: 8px; }
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:nth-child(2)
+  [data-testid="stMarkdownContainer"] p::before { content: "🔑"; margin-right: 8px; }
+.st-key-w_app_mode [data-testid="stRadioCaption"] {
+  padding: 3px 0 0; margin: 0; font-size: 0.8rem; line-height: 1.5; color: var(--dm-muted);
+}
+
 .dm-top {
   display: flex; justify-content: space-between; align-items: flex-start;
-  gap: 1.2rem; padding: 2px 2px 0;
+  gap: 1.2rem; padding: 2px 62px 0 2px;
 }
 .dm-logo {
   font-size: 1.55rem; font-weight: 800; color: var(--dm-ink);
@@ -136,6 +217,12 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px; }
 }
 .dm-row-error { color: var(--dm-red); font-size: 0.82rem; font-weight: 600; line-height: 1.4; }
 .dm-row-warn { color: var(--dm-amber); font-size: 0.82rem; line-height: 1.4; }
+.dm-sample {
+  color: var(--dm-ink); font-size: 0.84rem; line-height: 1.4;
+  word-break: break-word; font-variant-numeric: tabular-nums;
+}
+.dm-sample-empty { color: #98a2b3; }
+.dm-sample-row { color: #98a2b3; font-size: 0.72rem; margin-top: 2px; }
 .dm-modified {
   display: inline-block; font-size: 0.66rem; font-weight: 700;
   color: #b54708; background: #fffaeb; border: 1px solid #fedf89;
@@ -213,7 +300,9 @@ div[data-testid="stFileUploaderDropzone"]:hover { border-color: #84a9f5; backgro
   .dm-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dm-feature-grid { grid-template-columns: 1fr; }
   .dm-step-sub { display: none; }
-  .dm-top { flex-direction: column; gap: 6px; }
+  .dm-top { flex-direction: column; gap: 6px; padding-right: 56px; }
+  .dm-github { top: 6px; right: 10px; width: 34px; height: 34px; }
+  .st-key-w_app_mode [data-testid="stRadioGroup"] > div { flex-basis: 100%; }
 }
 </style>
 """
@@ -234,6 +323,31 @@ def _format_size(size: int) -> str:
     if size >= 1024:
         return f"{size / 1024:.1f} KB"
     return f"{size} B"
+
+
+def _render_github_link() -> None:
+    """Fixed GitHub icon in the top-right corner (replaces Streamlit's Deploy)."""
+    st.markdown(
+        f'<a class="dm-github" href="{_e(REPO_URL)}" target="_blank" '
+        'rel="noopener noreferrer" title="查看 GitHub 项目仓库" '
+        f'aria-label="查看 GitHub 项目仓库">{GITHUB_ICON}</a>',
+        unsafe_allow_html=True,
+    )
+
+
+def _render_menu() -> str:
+    """Apple-style card menu switching between masking and restoring."""
+    return st.radio(
+        "工作模式",
+        ["脱敏", "还原"],
+        horizontal=True,
+        captions=[
+            "上传工作簿，逐列确认策略，导出脱敏副本",
+            "用本机保存的 vault 与密钥还原脱敏副本",
+        ],
+        key="w_app_mode",
+        label_visibility="collapsed",
+    )
 
 
 def _render_brand() -> None:
@@ -311,6 +425,20 @@ def _column_list_text(items: list[tuple[str, str]], limit: int = 6) -> str:
     if len(items) > limit:
         text += f" 等 {len(items)} 列"
     return text
+
+
+def _sample_cell(col: dict[str, Any], sheet_sample_row: int) -> str:
+    """One real cell value of a column, shown next to its policy (local only)."""
+    text, row = svc.column_sample(col)
+    if not text:
+        return '<div class="dm-sample dm-sample-empty">（无数据）</div>'
+    note = f"第 {row} 行"
+    if sheet_sample_row and row != sheet_sample_row:
+        note += " · 该列首个非空值"
+    return (
+        f'<div class="dm-sample">{_e(text)}</div>'
+        f'<div class="dm-sample-row">{_e(note)}</div>'
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -480,7 +608,7 @@ def _render_landing(cfg: dict[str, Any]) -> None:
     _page_head(
         "STEP 01 · 选择数据",
         "从一个 Excel 工作簿开始",
-        "上传后只读取表头和列统计，并自动给出每列的建议策略；此时不会写出任何文件。",
+        "上传后读取表头、列统计和一行真实数据，并自动给出每列的建议策略；此时不会写出任何文件。",
     )
     if st.session_state.get("error"):
         _callout(_e(st.session_state.error), "danger")
@@ -689,7 +817,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
     _page_head(
         "STEP 02 · 配置策略",
         "逐列确认脱敏策略",
-        "系统建议已预填。改动过的列会标记“已修改”；带红色提示的列需要先处理，才能生成预览。",
+        "系统建议已预填，并附一行真实数据方便核对。改动过的列会标记“已修改”；带红色提示的列需要先处理，才能生成预览。",
     )
     if st.session_state.get("import_notice"):
         st.success(st.session_state.import_notice)
@@ -838,12 +966,32 @@ def _render_step2(cfg: dict[str, Any]) -> None:
     sid = st.session_state.source_id
     rev = st.session_state.editor_rev
     sheet_idx = sheet_names.index(active_sheet)
-    widths = [1.85, 1.05, 1.15, 1.7, 1.15, 2.7]
+    sample_row = int(active_info.get("sample_row") or 0)
+    widths = [1.5, 1.9, 0.95, 1.1, 1.5, 1.05, 2.2]
     with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">逐列确认策略</div>'
+            '<div class="dm-muted">“真实数据示例”展示一行真实原值，方便判断策略是否合适；'
+            "原值只在本机页面显示，不会写入下载的脱敏副本或策略文件。</div>",
+            unsafe_allow_html=True,
+        )
+        if sample_row:
+            st.caption(
+                f"示例取自本表第 {sample_row} 行；该行为空的列改用该列第一个非空值，并标注行号。"
+            )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
         header = st.columns(widths, vertical_alignment="center")
         for col, label in zip(
             header,
-            ["列名", "数据概况", "系统建议", "脱敏策略", "Token 类型", "说明"],
+            [
+                "列名",
+                "真实数据示例",
+                "数据概况",
+                "系统建议",
+                "脱敏策略",
+                "Token 类型",
+                "说明",
+            ],
             strict=True,
         ):
             col.markdown(
@@ -873,12 +1021,13 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                 f'<div class="dm-row-name">{_e(name)}{badge}</div>',
                 unsafe_allow_html=True,
             )
-            row[1].markdown(
+            row[1].markdown(_sample_cell(col, sample_row), unsafe_allow_html=True)
+            row[2].markdown(
                 f'<div class="dm-muted dm-mono">{int(col["non_null"])} 非空<br>'
                 f"{int(col['unique'])} 唯一</div>",
                 unsafe_allow_html=True,
             )
-            row[2].markdown(
+            row[3].markdown(
                 f'<div class="dm-muted">{_e(svc.policy_label(col["kind"], col.get("type", "generic")))}</div>',
                 unsafe_allow_html=True,
             )
@@ -889,7 +1038,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                 if current_choice in svc.GUI_KIND_CHOICES
                 else len(svc.GUI_KIND_CHOICES) - 1
             )
-            row[3].selectbox(
+            row[4].selectbox(
                 "脱敏策略",
                 svc.GUI_KIND_CHOICES,
                 index=kind_index,
@@ -909,7 +1058,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
             if policy_kind == "token":
                 type_label = svc.token_type_label(policy.get("type", "generic"))
                 type_index = svc.GUI_TOKEN_TYPE_CHOICES.index(type_label)
-                row[4].selectbox(
+                row[5].selectbox(
                     "Token 类型",
                     svc.GUI_TOKEN_TYPE_CHOICES,
                     index=type_index,
@@ -919,17 +1068,17 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                     label_visibility="collapsed",
                 )
             else:
-                row[4].markdown('<div class="dm-muted">—</div>', unsafe_allow_html=True)
+                row[5].markdown('<div class="dm-muted">—</div>', unsafe_allow_html=True)
 
             problem = svc.column_policy_problem(col, policy)
             if problem:
-                row[5].markdown(
+                row[6].markdown(
                     f'<div class="dm-row-error">⚠ {_e(problem)}</div>',
                     unsafe_allow_html=True,
                 )
             else:
                 cls = "dm-row-warn" if policy_kind == "keep" else "dm-muted"
-                row[5].markdown(
+                row[6].markdown(
                     f'<div class="{cls}">{_e(svc.kind_help(policy_kind))}</div>',
                     unsafe_allow_html=True,
                 )
@@ -1579,13 +1728,8 @@ def main() -> None:
         st.stop()
 
     _render_brand()
-    mode = st.radio(
-        "工作模式",
-        ["脱敏", "还原"],
-        horizontal=True,
-        key="w_app_mode",
-        label_visibility="collapsed",
-    )
+    _render_github_link()
+    mode = _render_menu()
     if mode == "还原":
         _render_restore_page()
         return

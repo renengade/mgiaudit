@@ -139,6 +139,24 @@ class GuiAppTests(unittest.TestCase):
         self.assertEqual(at.selectbox(key="w_pol_1_1_0_0").value, "不脱敏（保留原值）")
         self.assertEqual(at.selectbox(key="w_type_1_1_0_10").value, "公司")
 
+    def test_policy_table_shows_real_sample_and_github_link(self) -> None:
+        at = _load_example(AppTest.from_file(APP, default_timeout=60))
+        at.button(key="w_step1_next").click().run(timeout=60)
+        self._assert_clean(at)
+
+        info = next(i for i in at.session_state["infos"] if i["sheet"] == "明细A")
+        name_col = next(c for c in info["columns"] if c["name"] == "姓名")
+        expected, row = svc.column_sample(name_col)
+        self.assertTrue(expected)
+        rendered = " ".join(str(m.value) for m in at.markdown)
+        self.assertIn(f'<div class="dm-sample">{expected}</div>', rendered)
+        self.assertIn(f"第 {row} 行", rendered)
+
+        # Streamlit's Deploy button is hidden and replaced by a GitHub link.
+        self.assertIn("stAppDeployButton", rendered)
+        self.assertIn('<a class="dm-github" href="https://github.com/', rendered)
+        self.assertIn('target="_blank"', rendered)
+
     def test_unchecking_sheets_updates_selection_and_blocks_empty(self) -> None:
         at = _load_example(AppTest.from_file(APP, default_timeout=60))
         at.checkbox(key="w_sheet_1_1").uncheck().run(timeout=30)

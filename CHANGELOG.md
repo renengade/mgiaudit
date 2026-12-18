@@ -2,6 +2,24 @@
 
 本文件记录 datamask 的显著变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased]
+
+### Added
+
+- **策略表展示真实数据示例**：第 2 步「逐列确认脱敏策略」新增「真实数据示例」列，
+  每列展示一行真实原值及其行号（默认取该工作表非空单元格最多的一行，该行为空的列
+  回退到该列首个非空值），方便判断建议策略是否合适。示例只在本机页面显示，不会写入
+  脱敏副本或策略 YAML（`inspect_headers(..., include_samples=True)`、
+  `gui_service.inspect_workbook()`、`gui_service.column_sample()`）。
+- **GitHub 仓库入口**：页面右上角新增 GitHub 图标，点击在新标签页打开项目仓库
+  （地址可用环境变量 `DATAMASK_REPO_URL` 覆盖）。
+
+### Changed
+
+- **卡片式菜单**：顶部「脱敏 / 还原」切换改为苹果风格圆角卡片（毛玻璃、柔和阴影、
+  选中态蓝色描边），并附一句功能说明。
+- **移除 Deploy 按钮**：隐藏 Streamlit 自带的 Deploy 按钮，右上角改放 GitHub 图标。
+
 ## [0.4.0] - 2026-12-18
 
 ### Added
