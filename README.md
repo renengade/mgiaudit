@@ -130,6 +130,12 @@ datamask selftest
 # 跑业务数据一致性测试（销售订单/成本分析/费用报销）
 datamask test
 
+# 跑企业业务场景脱敏测试与原始/脱敏分析准确性对比
+# 生成连锁零售 3 个 sheet 的测试数据，检查脱敏/泄漏/可逆性，
+# 对比原始数据、本地执行帧、脱敏预览的分析结果
+# 产物：BUSINESS_TEST_REPORT.md、output/business_analysis_comparison.xlsx 等
+uv run python business_eval.py
+
 # 审计：打印每个 sheet 实际发送给云端的脱敏 payload
 datamask analyze data/demo.xlsx --mock --show-prompt
 ```
@@ -586,6 +592,10 @@ datamask/
 ├── llm_client.py      # OpenAI 兼容客户端 + 离线 MockLLM
 ├── rules.py           # 本地业务规则示例（通用）
 ├── sample_data.py     # 生成通用多 sheet 演示数据
+├── business_sample.py # 生成企业业务场景（连锁零售）测试数据
+├── config_business.yaml # 企业业务场景脱敏/参数配置
+├── business_eval.py   # 业务场景脱敏测试与原始/执行帧/脱敏预览分析对比
+├── BUSINESS_TEST_REPORT.md # 业务场景测试与准确性对比报告
 ├── selftest.py        # 离线端到端自检
 ├── tests/             # 测试数据、一致性测试与核心改进回归测试
 ├── utils.py           # DataFrame/Markdown/文本工具

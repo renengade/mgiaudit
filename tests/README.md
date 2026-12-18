@@ -11,7 +11,12 @@ tests/
 ├── generate_test_data.py         # 重新生成测试数据（确定性 seed）
 ├── masking_consistency.py        # 一致性对比逻辑与独立运行入口
 ├── test_masking_consistency.py   # pytest 测试用例
-└── report.md                     # 最近一次模拟测试报告
+├── report.md                     # 最近一次模拟测试报告
+└── (根目录)
+    ├── business_sample.py        # 企业业务场景（连锁零售）测试数据生成
+    ├── config_business.yaml      # 企业业务场景脱敏/参数配置
+    ├── business_eval.py          # 业务场景脱敏测试与原始/执行帧/脱敏预览对比
+    └── BUSINESS_TEST_REPORT.md   # 业务场景测试与准确性对比报告
 ```
 
 ## 运行
@@ -22,6 +27,9 @@ datamask test
 
 # 或者直接运行脚本
 python tests/masking_consistency.py
+
+# 企业业务场景脱敏测试与原始/脱敏分析准确性对比
+uv run python business_eval.py
 
 # 安装 dev 依赖后用 pytest
 uv sync --extra dev
