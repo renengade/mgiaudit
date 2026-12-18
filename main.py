@@ -149,7 +149,13 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
-        parser.error(f"配置文件不存在：{cfg_path}")
+        # CLI 安装在 PATH（如 ~/.local/bin/datamask）后应可在任意目录运行：
+        # 未显式指定 --config 且当前目录没有 config.yaml 时，回退到程序自带配置。
+        bundled = Path(__file__).resolve().parent / "config.yaml"
+        if args.config == "config.yaml" and bundled.exists():
+            cfg_path = bundled
+        else:
+            parser.error(f"配置文件不存在：{cfg_path}")
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     if args.policy:
         policy_path = Path(args.policy)

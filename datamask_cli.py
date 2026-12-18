@@ -80,7 +80,11 @@ def _sample_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="datamask sample", description="生成演示工作簿"
     )
-    parser.add_argument("--out", default="data/demo.xlsx", help="输出路径")
+    parser.add_argument(
+        "--out",
+        default=str(Path(__file__).resolve().parent / "data" / "demo.xlsx"),
+        help="输出路径（默认项目目录 data/demo.xlsx）",
+    )
     parser.add_argument("--n", type=int, default=180, help="每个 sheet 行数")
     parser.add_argument("--seed", type=int, default=42, help="随机种子")
     return parser
