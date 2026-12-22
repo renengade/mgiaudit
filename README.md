@@ -14,6 +14,42 @@ ln -sf "$(pwd)/datamask" ~/.local/bin/datamask   # 挂到 PATH（可选）
 datamask version             # 任意目录运行
 ```
 
+## Docker 一键部署（参考 Memos 轻量部署方式）
+
+镜像内置 Python 3.12、Streamlit 工作台与 **PP-OCRv6** OCR 引擎（无需另装 `.ocr-venv`），
+所有数据（首启生成的 `config.yaml`、`keys/master.key`、`gui_runs/`、`audit.jsonl`、
+`gui_policy.yaml`）都保存在 `/data` 一个持久化目录里；默认只监听 `127.0.0.1`，
+容器异常退出/重启后自动拉起。
+
+```bash
+./scripts/docker-up.sh          # 等价于 docker compose up -d --build，一键构建并后台启动
+# 打开 http://127.0.0.1:8501
+```
+
+或使用 `docker compose` / `docker run`：
+
+```bash
+docker compose up -d --build    # 默认数据目录 ./docker-data，端口 127.0.0.1:8501
+docker compose logs -f datamask
+docker compose down             # 停止（数据保留在 ./docker-data）
+```
+
+```bash
+# 不依赖 compose 的单容器方式（与 Memos 的 docker run 一致）
+docker build -t datamask:local .
+docker run -d --name datamask --restart unless-stopped \
+  -p 127.0.0.1:8501:8501 \
+  -e DATAMASK_UID=$(id -u) -e DATAMASK_GID=$(id -g) \
+  -v ~/.datamask:/data \
+  datamask:local
+```
+
+可选环境变量：`DATAMASK_PORT`（宿主端口，默认 `8501`）、`DATAMASK_BIND`（宿主绑定地址，
+默认 `127.0.0.1`）、`DATAMASK_HOST_DATA`（compose 数据目录，默认 `./docker-data`）、
+`DATAMASK_UID` / `DATAMASK_GID`（容器运行用户，默认 `10001:10001`，入口脚本会自动修正
+挂载目录属主）。升级：`docker compose build --pull && docker compose up -d`；备份只需复制
+数据目录。
+
 ## 快速开始
 
 ```bash
@@ -31,13 +67,24 @@ datamask web                                 # 本地网页工作台（Streamlit
 | `datamask analyze <xlsx>` | 完整分析：脱敏 → LLM 规划 → 本地执行 → 报告 |
 | `datamask dry-run <xlsx>` | 只输出策略建议/风险提示/数据画像 |
 | `datamask inspect <xlsx>` | 只读表头与自动识别策略 |
-| `datamask mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本 |
+| `datamask mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（支持 .xlsx/.xls；Word/PDF 请用网页工作台） |
 | `datamask interactive <xlsx>` | 交互逐列选策略，确认后脱敏 |
 | `datamask web` | 网页工作台（`--stop` / `--status` / `--no-browser`） |
 | `datamask vault dump/unmask` | 解密导出 vault / 还原报告 Token |
 | `datamask selftest` / `test` / `sample` | 离线自检 / 一致性测试 / 生成演示数据 |
 
-网页工作台为左侧导航的桌面式布局：默认浅色主题、仅对识别出的敏感列脱敏（日期/数值/分类等数据类型默认保留原值），支持浅色/深色主题（可在右上角 ⋮ 菜单切换），策略表只展示真实原值示例、不显示行号。
+网页工作台为左侧导航的桌面式布局：默认浅色主题，提供脱敏、还原、审计、策略四个模块；系统建议按数据类型生成（日期 → 日期平移、文本 → 一致性 Token、数值 → 保留原值），不再细分 Token 子类型；支持浅色/深色主题（可在右上角 ⋮ 菜单切换），策略表只展示真实原值示例、不显示行号。审计模块展示脱敏/还原/删除/策略变更的操作日志（JSONL 元数据，不含原始单元格值）；策略模块可配置数据类型默认策略、按列名/工作表覆盖规则，并支持 YAML 导入导出与重置（保存到 `output/gui_policy.yaml`）。
+
+支持文件类型：`.xlsx` / `.xls` / `.docx` / `.pdf`。`.xls` 自动转换为 `.xlsx` 处理（公式与部分格式不保留，输出为 `.xlsx`）；`.doc` 暂不支持，请先另存为 `.docx`。Word/PDF 采用“用户指定字段”方式脱敏：输入要脱敏的内容（如 `A公司`）或勾选自动识别的手机号/证件号/邮箱等候选值，系统在原文位置替换为一致性 Token（可在本机还原）或等长 `▇` 打码（不可还原）；输出保持原格式（`<名称>_masked.docx` / `<名称>_masked.pdf`），Token 映射写入本机加密 vault，可在还原页一键还原。Word 覆盖正文、表格（含嵌套）与页眉页脚；PDF 使用真实 redaction（删除原文后原位置写回 Token）。**扫描版/图片型 PDF** 在未检测到文本层时自动调用独立 OCR worker（RapidOCR + PP-OCRv6 small）识别文字并按 OCR 坐标覆盖原图区域、写入 Token（跨行断开的字段可能无法匹配）。本地开发环境使用独立 Python 3.12 虚拟环境运行 OCR worker（与主项目 Python 3.15 隔离；Docker 镜像中已内置，无需执行）：
+
+```bash
+uv venv --python 3.12 .ocr-venv
+uv pip install --python .ocr-venv/bin/python rapidocr onnxruntime
+```
+
+可用 `DATAMASK_OCR_PYTHON` 指定 OCR Python 路径，`DATAMASK_OCR_DPI`（默认 200）与 `DATAMASK_OCR_TIMEOUT`（默认 600 秒）调整渲染与超时。
+
+还原页支持上传经过筛选、分类汇总、透视等处理后的 `.xlsx` 表格：自动按 Token 命中与数值/日期列名匹配推荐对应脱敏记录（也可手动选择），还原 `⟦T:...⟧` Token，并按 vault 参数反推匹配到的数值（`affine`/`scale`）和日期（`date_shift`）列；同工作表名优先直接匹配，重命名/汇总表按列名全局匹配（参数一致才自动还原，歧义列跳过并提示）。表格结构和其它单元格保持不变；透视表/公式缓存建议先复制为值再还原。
 
 常用参数：`--sheets "A,B"`（多表）、`--question`、`--mock`、`--salt <值>`（跨运行
 Token 一致）、`--masked-report`（报告保留 Token）、`--sandbox bwrap|none`、
@@ -50,15 +97,14 @@ Token 一致）、`--masked-report`（报告保留 Token）、`--sandbox bwrap|n
 | 策略 | 说明 |
 |---|---|
 | `token` | 一致性 HMAC Token（可逆，写 vault），保分组/计数/跨表对齐 |
-| `hash_nonreversible` | 同上但不可逆，不写 vault |
-| `format_token` | 保留前后缀的格式 Token，不可逆 |
 | `affine` / `scale` | 数值 a·x+b / a·x（仅脱敏预览；本地执行用真值） |
 | `date_shift` | 日期统一平移 δ 天（仅预览；本地执行用真值） |
-| `bucket` | 分桶泛化（bins / step / quantiles） |
-| `text_redact` | 自由文本中的 PII 替换为 Token |
-| `redact` / `drop` | 整列打码 / 整列移除 |
+| `text_redact` | 自由文本中的 PII 替换为 Token（可逆） |
+| `keep` | 不脱敏（保留原值） |
 
-未配置的列会自动识别（值正则 > 表头语义 > dtype > 文本基数），`kind: auto` 可显式启用。
+所有提供的脱敏策略均可还原；已删除无法还原的策略（原 `bucket` / `drop` / `redact` / `hash_nonreversible` / `format_token`），导入含旧策略的 YAML 会被校验拒绝。
+
+未配置的列按数据类型自动给出建议（日期 → `date_shift`，文本 → `token`，数值 → `keep`），`kind: auto` 可显式启用。
 完整字段说明见 `config.yaml` 内注释。
 
 ### 关键开关

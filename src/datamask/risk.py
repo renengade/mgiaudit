@@ -55,7 +55,7 @@ def assess_sheet(
     rows: list[dict[str, Any]] = []
     n = len(df)
     policies = masker.policies
-    active = [c for c in df.columns if policies.get(c) and policies[c].kind != "drop"]
+    active = [c for c in df.columns if policies.get(c)]
 
     def add(item: str, result: str, level: str, advice: str) -> None:
         rows.append({"检查项": item, "结果": result, "风险级别": level, "建议": advice})
@@ -69,7 +69,7 @@ def assess_sheet(
         f"{len(rev)}/{len(active)}（{ratio:.0%}）："
         + (", ".join(str(c) for c in rev[:8]) + ("…" if len(rev) > 8 else "")),
         level,
-        "能不可逆就不可逆；仅对需要还原的列使用可逆策略",
+        "请确认 vault 权限最小化；注意本报告与 vault 含可还原原值",
     )
 
     # Direct identifiers
@@ -78,13 +78,13 @@ def assess_sheet(
         "L4 直接标识列",
         ", ".join(str(c) for c in l4[:12]) or "无",
         "高" if l4 else "低",
-        "确认 vault 权限最小化；报告中尽量不还原或使用不可逆 Token",
+        "确认 vault 权限最小化；报告外发时使用“不还原 Token”模式",
     )
 
     # High-cardinality identifiers
     high: list[str] = []
     for c in l4:
-        if policies[c].kind not in {"token", "hash_nonreversible", "format_token"}:
+        if policies[c].kind != "token":
             continue
         unique = int(df[c].nunique(dropna=True))
         if unique / max(n, 1) > 0.5:
@@ -100,11 +100,10 @@ def assess_sheet(
     qi: list[str] = []
     for c in active:
         p = policies[c]
-        if p.kind in {"drop", "keep"}:
+        if p.kind == "keep":
             continue
         if p.ptype in {"category", "address", "company"} or p.kind in {
             "date_shift",
-            "bucket",
         }:
             if p.risk_level in {"L1", "L3"}:
                 qi.append(c)
@@ -124,7 +123,7 @@ def assess_sheet(
             f"列: {', '.join(str(c) for c in qi[:8])}; 组合数 {total}; "
             f"小样本组(<{k}) {small}; 最小组合 {min_size}",
             level,
-            "对组合字段做泛化/分桶/抑制，或提高 k",
+            "对组合字段做 Token 化/缩放或抑制，或提高 k",
         )
     else:
         add("准标识符组合", "准标识符列不足 2 个", "低", "—")

@@ -1,0 +1,23 @@
+services:
+  datamask:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PYTHON_IMAGE: "${DATAMASK_PYTHON_IMAGE:-python:3.12-slim}"
+        PIP_INDEX_URL: "${PIP_INDEX_URL:-https://pypi.org/simple}"
+    image: datamask:local
+    container_name: datamask
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 15s
+    ports:
+      - "${DATAMASK_BIND:-127.0.0.1}:${DATAMASK_PORT:-8501}:8501"
+    environment:
+      DATAMASK_DATA_DIR: /data
+      DATAMASK_WEB_ADDRESS: 0.0.0.0
+      DATAMASK_OCR_PYTHON: /usr/local/bin/python
+      DATAMASK_UID: "${DATAMASK_UID:-10001}"
+      DATAMASK_GID: "${DATAMASK_GID:-10001}"
+    volumes:
+      - "${DATAMASK_HOST_DATA:-./docker-data}:/data"

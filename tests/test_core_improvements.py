@@ -163,24 +163,6 @@ def test_text_redact_leaves_clean_cells_untouched() -> None:
     assert preview["备注"].iloc[2] == "普通备注二"
 
 
-def test_hash_series_unique_based() -> None:
-    m = Masker(
-        {
-            "masking": {
-                "columns": {"编号": {"kind": "hash_nonreversible", "type": "id"}}
-            }
-        },
-        salt="hash-uniq",
-    )
-    df = pd.DataFrame({"编号": ["A1", "A1", None, "A2"]})
-    preview, _exec_df, _ = m.build(df)
-    vals = preview["编号"].tolist()
-    assert vals[0] == vals[1]
-    assert pd.isna(vals[2])
-    assert str(vals[0]).startswith("⟦H:")
-    assert not any("⟦H:" in k for k in m.tokens)
-
-
 # ---------------------------------------------------------------------------
 # prompts / code extraction
 # ---------------------------------------------------------------------------

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime as _dt
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -24,6 +25,7 @@ from datamask.llm_client import LLMError, build_llm
 from datamask.paths import REPO_ROOT
 from datamask.mask_flow import (
     confirm_execution,
+    convert_xls_to_xlsx,
     inspect_headers,
     load_policy_yaml,
     mask_workbook,
@@ -35,7 +37,7 @@ from datamask.mask_flow import (
 
 
 def _mask_output_path(excel_path: Path, out: str | None) -> Path:
-    return Path(out) if out else excel_path.with_name(f"{excel_path.stem}_脱敏后.xlsx")
+    return Path(out) if out else excel_path.with_name(f"{excel_path.stem}_masked.xlsx")
 
 
 def _run_mask(
@@ -213,7 +215,50 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.mode == "mask":
-        return _run_mask(excel_path, cfg, None, args)
+        mask_input = excel_path
+        suffix = mask_input.suffix.lower()
+        if suffix in {".docx", ".doc", ".pdf"}:
+            print(
+                "[error] mask 命令暂不支持 Word/PDF；"
+                "请在网页工作台（datamask web）中使用文档脱敏。",
+                file=sys.stderr,
+            )
+            return 1
+        if suffix == ".xls":
+            try:
+                converted = convert_xls_to_xlsx(mask_input.read_bytes())
+            except Exception as exc:  # noqa: BLE001
+                print(f"[error] 读取 .xls 失败：{exc}", file=sys.stderr)
+                return 1
+            tmp = Path(
+                tempfile.NamedTemporaryFile(  # noqa: DTZ050 - 进程内短期使用
+                    prefix="datamask-xls-", suffix=".xlsx", delete=False
+                ).name
+            )
+            tmp.write_bytes(converted)
+            # 输出文件名仍按原 .xls 文件名推导，而不是临时文件名。
+            if args.out is None:
+                args.out = str(
+                    mask_input.with_name(f"{mask_input.stem}_masked.xlsx")
+                )
+            print(
+                "[ok] 已将 .xls 转换为 .xlsx 处理（公式与部分格式不会保留）；"
+                "输出为 .xlsx。"
+            )
+            mask_input = tmp
+        return _run_mask(mask_input, cfg, None, args)
+
+    non_excel = excel_path.suffix.lower() in {".xls", ".doc", ".docx", ".pdf"}
+    if non_excel and args.mode in {"interactive", "inspect"}:
+        if excel_path.suffix.lower() in {".docx", ".doc", ".pdf"}:
+            hint = "Word/PDF 请在网页工作台（datamask web）中使用文档脱敏。"
+        else:
+            hint = "请先另存为 .xlsx，或使用 mask / datamask web。"
+        print(
+            f"[error] {args.mode} 暂不支持该文件类型；{hint}",
+            file=sys.stderr,
+        )
+        return 1
 
     if args.mode == "interactive":
         try:
@@ -232,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
         if not confirm_execution(sheet_infos, states):
             return 0
         mask_out = _mask_output_path(excel_path, args.out)
-        policy_path = mask_out.with_name(f"{mask_out.stem}_策略.yaml")
+        policy_path = mask_out.with_name(f"{mask_out.stem}_policy.yaml")
         saved = save_policy_yaml(policy_path, states)
         print(f"[ok] 已保存策略：{saved}（可编辑后用 --policy 复用）")
         return _run_mask(excel_path, cfg, states, args)

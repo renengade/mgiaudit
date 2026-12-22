@@ -78,6 +78,16 @@ class WebLauncherTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(web_launcher.show_status(), 1)
 
+    def test_streamlit_cmd_uses_configurable_bind_address(self) -> None:
+        with mock.patch.dict(os.environ, {"DATAMASK_WEB_ADDRESS": "0.0.0.0"}):
+            cmd = web_launcher._streamlit_cmd(8501, headless=True)
+        idx = cmd.index("--server.address")
+        self.assertEqual(cmd[idx + 1], "0.0.0.0")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DATAMASK_WEB_ADDRESS", None)
+            default_cmd = web_launcher._streamlit_cmd(8501, headless=True)
+        self.assertEqual(default_cmd[default_cmd.index("--server.address") + 1], "127.0.0.1")
+
     def test_no_browser_does_not_launch_browser(self) -> None:
         with (
             mock.patch.object(web_launcher, "_open_browser") as opener,

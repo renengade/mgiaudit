@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import os
 from typing import Any
@@ -19,7 +20,11 @@ import streamlit as st
 import datamask.gui_service as svc
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+PDF_MIME = "application/pdf"
 YAML_MIME = "application/x-yaml"
+DOC_KIND_LABELS = {"token": "一致性 Token（可还原）", "mask": "打码 ▇（不可还原）"}
+KIND_TO_DOC = {label: kind for kind, label in DOC_KIND_LABELS.items()}
 REPO_URL = os.environ.get("DATAMASK_REPO_URL", "https://github.com/renengade/datamask")
 GITHUB_ICON = (
     '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">'
@@ -32,7 +37,6 @@ GITHUB_ICON = (
     '"/></svg>'
 )
 KIND_TO_CHOICE = {label: kind for kind, label in svc.GUI_KIND_LABELS.items()}
-TOKEN_TO_CHOICE = {label: ptype for ptype, label in svc.GUI_TOKEN_TYPE_LABELS.items()}
 
 # Default the workbench to the light theme on a fresh browser profile while
 # still allowing Streamlit's ⋮ menu (System / Light / Dark) to change it.
@@ -126,11 +130,9 @@ DEFAULT_THEME_SCRIPT = """
 KIND_CHIP_CLASS = {
     "token": "dm-chip-blue",
     "text_redact": "dm-chip-teal",
-    "bucket": "dm-chip-orange",
     "affine": "dm-chip-teal",
     "scale": "dm-chip-teal",
     "date_shift": "dm-chip-purple",
-    "drop": "dm-chip-gray",
     "keep": "dm-chip-warn",
 }
 
@@ -193,7 +195,6 @@ CSS = """
   --dm-chip-warn-border: #fedf89;
   --dm-chip-ok-bg: #ecfdf3;
   --dm-chip-ok-fg: #067647;
-  --dm-step-idle-bg: #f2f4f7;
 }
 html, body, [class*="css"] {
   font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Source Han Sans SC",
@@ -215,6 +216,29 @@ header[data-testid="stHeader"] { background: transparent; height: 2.2rem; }
 }
 [data-testid="stMainMenu"] button, [data-testid="stMainMenu"] span {
   color: var(--dm-muted) !important;
+}
+/* Keep the Streamlit menu button and our GitHub icon on the same baseline. */
+header[data-testid="stHeader"] [data-testid="stMainMenu"] {
+  position: fixed !important;
+  top: 7px !important;
+  right: 14px !important;
+  width: 34px !important;
+  height: 34px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+header[data-testid="stHeader"] [data-testid="stMainMenuButton"] {
+  width: 34px !important;
+  height: 34px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  border-radius: 9px;
 }
 header[data-testid="stHeader"] [data-testid="stToolbar"] { padding-right: 8px; }
 div[data-testid="stHorizontalBlock"] { gap: 0.9rem; }
@@ -292,24 +316,10 @@ section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] { margin: 0
   [data-testid="stMarkdownContainer"] p::before { content: "🛡️"; margin-right: 8px; }
 .st-key-w_app_mode [data-testid="stRadioGroup"] > div:nth-child(2)
   [data-testid="stMarkdownContainer"] p::before { content: "🔑"; margin-right: 8px; }
-.dm-side-steps { margin: 2px 0 10px; }
-.dm-side-step {
-  display: flex; align-items: center; gap: 9px; padding: 5px 7px; color: var(--dm-faint);
-}
-.dm-side-step-num {
-  width: 21px; height: 21px; border-radius: 50%; display: flex; align-items: center;
-  justify-content: center; font-size: 0.68rem; font-weight: 700;
-  background: var(--dm-step-idle-bg); color: var(--dm-muted); flex: none;
-}
-.dm-side-step-title { font-size: 0.82rem; font-weight: 600; line-height: 1.3; }
-.dm-side-step.active { color: var(--dm-ink); }
-.dm-side-step.active .dm-side-step-num {
-  background: var(--dm-blue); color: var(--dm-on-primary);
-}
-.dm-side-step.done { color: var(--dm-muted); }
-.dm-side-step.done .dm-side-step-num {
-  background: var(--dm-blue-soft); color: var(--dm-blue);
-}
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:nth-child(3)
+  [data-testid="stMarkdownContainer"] p::before { content: "🧾"; margin-right: 8px; }
+.st-key-w_app_mode [data-testid="stRadioGroup"] > div:nth-child(4)
+  [data-testid="stMarkdownContainer"] p::before { content: "⚙️"; margin-right: 8px; }
 a.dm-github, a.dm-github:visited {
   position: fixed; top: 7px; right: 62px; z-index: 1000040;
   display: inline-flex; align-items: center; justify-content: center;
@@ -445,6 +455,13 @@ div[data-testid="stFileUploaderDropzone"]:hover {
   .dm-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dm-feature-grid { grid-template-columns: 1fr; }
   a.dm-github { top: 5px; right: 56px; width: 30px; height: 30px; }
+  header[data-testid="stHeader"] [data-testid="stMainMenu"] {
+    top: 5px !important; right: 12px !important;
+    width: 30px !important; height: 30px !important;
+  }
+  header[data-testid="stHeader"] [data-testid="stMainMenuButton"] {
+    width: 30px !important; height: 30px !important;
+  }
 }
 </style>
 """
@@ -501,7 +518,6 @@ DARK_CSS = """
   --dm-chip-warn-border: rgba(251, 191, 36, 0.32);
   --dm-chip-ok-bg: rgba(74, 222, 128, 0.14);
   --dm-chip-ok-fg: #86efac;
-  --dm-step-idle-bg: rgba(148, 163, 184, 0.16);
 }
 </style>
 """
@@ -561,33 +577,8 @@ def _render_github_link() -> None:
     )
 
 
-def _render_sidebar_steps(step: int, has_source: bool) -> None:
-    steps = [
-        ("1", "选择数据"),
-        ("2", "配置策略"),
-        ("3", "预览与导出"),
-    ]
-    parts: list[str] = [
-        '<div class="dm-side-label">流程</div><div class="dm-side-steps">'
-    ]
-    for idx, (num, title) in enumerate(steps, start=1):
-        if idx < step and has_source:
-            cls, mark = "done", "✓"
-        elif idx == step:
-            cls, mark = "active", str(idx)
-        else:
-            cls, mark = "", str(idx)
-        parts.append(
-            f'<div class="dm-side-step {cls}">'
-            f'<div class="dm-side-step-num">{mark}</div>'
-            f'<div class="dm-side-step-title">{_e(title)}</div></div>'
-        )
-    parts.append("</div>")
-    st.sidebar.markdown("".join(parts), unsafe_allow_html=True)
-
-
-def _render_sidebar(step: int, has_source: bool) -> str:
-    """Left navigation rail (desktop-agent layout) with the mode switch."""
+def _render_sidebar() -> str:
+    """Left navigation rail (desktop-agent layout) with module switch."""
     with st.sidebar:
         st.markdown(
             '<div class="dm-side-brand">'
@@ -598,14 +589,12 @@ def _render_sidebar(step: int, has_source: bool) -> str:
         )
         st.markdown('<div class="dm-side-label">工作台</div>', unsafe_allow_html=True)
         mode = st.radio(
-            "工作模式",
-            ["脱敏", "还原"],
+            "功能模块",
+            ["脱敏", "还原", "审计", "策略"],
             horizontal=False,
             key="w_app_mode",
             label_visibility="collapsed",
         )
-        if mode != "还原":
-            _render_sidebar_steps(step, has_source)
     return mode
 
 
@@ -679,7 +668,12 @@ def _init_state() -> None:
         "restore_result": None,
         "restore_notice": None,
         "restore_error": None,
+        "processed_result": None,
+        "processed_error": None,
+        "processed_upload_sig": None,
         "confirm_delete_run": None,
+        "policy_notice": None,
+        "policy_error": None,
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
@@ -710,11 +704,37 @@ def _reset_source() -> None:
     st.session_state.confirm_change = False
 
 
+def _reset_document() -> None:
+    for key in ("doc_source", "doc_fields", "doc_result", "doc_error", "doc_rev"):
+        st.session_state.pop(key, None)
+
+
 def _load_source(data: bytes, filename: str, cfg: dict[str, Any]) -> bool:
     _reset_source()
+    _reset_document()
     try:
-        infos = svc.inspect_workbook(data, filename, cfg)
         safe_name = svc.validate_source_filename(filename)
+        kind = svc.source_kind(safe_name)
+        if kind == "excel" and safe_name.lower().endswith(".xls"):
+            data, safe_name = svc.convert_xls_bytes(data, safe_name)
+            st.session_state.import_notice = (
+                "已将 .xls 转换为 .xlsx 处理（公式与部分格式不会保留），输出文件为 .xlsx。"
+            )
+        if kind in {"word", "pdf"}:
+            info = svc.inspect_document(data, safe_name, cfg)
+            st.session_state.doc_source = {
+                "name": safe_name,
+                "data": data,
+                "type": kind,
+                "info": info,
+            }
+            st.session_state.doc_fields = []
+            st.session_state.doc_rev = 0
+            st.session_state.doc_result = None
+            st.session_state.doc_error = None
+            st.session_state.error = None
+            return True
+        infos = svc.inspect_workbook(data, safe_name, cfg)
     except svc.GuiError as exc:
         st.session_state.error = str(exc)
         return False
@@ -731,51 +751,286 @@ def _selected_infos() -> list[dict[str, Any]]:
     return [info for info in st.session_state.infos if info["sheet"] in selected]
 
 
-def _on_kind_change(
-    sheet: str,
-    col_name: str,
-    policy_key: str,
-    type_key: str,
-    suggested_kind: str,
-    suggested_type: str,
-) -> None:
+def _on_kind_change(sheet: str, col_name: str, policy_key: str) -> None:
     label = st.session_state.get(policy_key)
     kind = KIND_TO_CHOICE.get(label, "keep")
-    if kind == "token":
-        if suggested_kind == "token" and suggested_type in svc.GUI_TOKEN_TYPES:
-            ptype = suggested_type
-        else:
-            ptype = "generic"
-        st.session_state.states[sheet][col_name] = {
-            "kind": "token",
-            "type": ptype,
-            "note": "",
-        }
-        # The type widget is (re)mounted on the next run; initialise it here so
-        # its value always agrees with the policy state.
-        st.session_state[type_key] = svc.token_type_label(ptype)
-    else:
-        ptype = "text" if kind == "text_redact" else "generic"
-        st.session_state.states[sheet][col_name] = {
-            "kind": kind,
-            "type": ptype,
-            "note": "",
-        }
-        st.session_state.pop(type_key, None)
-    st.session_state.import_notice = None
-    _invalidate_preview()
-
-
-def _on_type_change(sheet: str, col_name: str, type_key: str) -> None:
-    label = st.session_state.get(type_key)
-    ptype = TOKEN_TO_CHOICE.get(label, "generic")
+    ptype = "text" if kind == "text_redact" else "generic"
     st.session_state.states[sheet][col_name] = {
-        "kind": "token",
+        "kind": kind,
         "type": ptype,
         "note": "",
     }
     st.session_state.import_notice = None
     _invalidate_preview()
+
+
+# ---------------------------------------------------------------------------
+# Document (Word/PDF) masking
+# ---------------------------------------------------------------------------
+
+
+def _on_doc_kind_change(index: int, key: str) -> None:
+    fields = st.session_state.get("doc_fields") or []
+    if 0 <= index < len(fields):
+        fields[index]["kind"] = KIND_TO_DOC.get(st.session_state.get(key), "token")
+    st.session_state.doc_result = None
+
+
+def _on_doc_field_change() -> None:
+    st.session_state.doc_result = None
+
+
+def _document_occurrences(info: dict[str, Any], value: str) -> int:
+    return str(info.get("text") or "").count(value)
+
+
+def _render_document_page(cfg: dict[str, Any]) -> None:
+    doc = st.session_state.get("doc_source") or {}
+    if not doc:
+        return
+    info: dict[str, Any] = doc.get("info") or {}
+    fields: list[dict[str, str]] = st.session_state.get("doc_fields") or []
+    doc_type = str(doc.get("type"))
+    type_name = {"word": "Word (.docx)", "pdf": "PDF (.pdf)"}.get(doc_type, doc_type)
+    _page_head(
+        "脱敏 · DOCUMENT",
+        "文档脱敏",
+        "为 Word / PDF 指定要脱敏的字段（例如公司名、姓名、手机号），系统在原文位置替换为一致性 Token 或打码；输出保持原格式，Token 映射写入本机加密 vault，可在还原页还原。",
+    )
+    if st.session_state.get("doc_error"):
+        _callout(_e(st.session_state.doc_error), "danger")
+        st.session_state.doc_error = None
+
+    has_text = bool(str(info.get("text") or "").strip())
+    if info.get("ocr_applied"):
+        _callout(
+            f"该 PDF 未检测到原始文本层，已自动使用 <strong>{_e(str(info.get('ocr_engine') or 'PP-OCRv6'))}</strong> "
+            f"识别 {int(info.get('ocr_pages') or 0)} 页文字。请核对下方预览；生成时将在原位置覆盖并写入 Token。",
+            "info",
+        )
+    if not has_text:
+        if info.get("ocr_error"):
+            _callout(
+                "该 PDF 没有可用的文本层，自动 OCR 未成功："
+                f"{_e(str(info.get('ocr_error')))}",
+                "danger",
+            )
+        else:
+            _callout(
+                "该文件未读取到可选择的文本层（0 个文本区域），无法匹配字段。"
+                "若为扫描版 / 图片型 PDF，请确认 OCR 识别结果。",
+                "warn",
+            )
+
+    head = st.columns([4.4, 1.2], vertical_alignment="center")
+    ocr_badge = " · 已自动 OCR" if info.get("ocr_applied") else ""
+    head[0].markdown(
+        f'<div class="dm-file-name">{_e(doc.get("name", ""))}</div>'
+        f'<div class="dm-file-meta">{_e(type_name)} · '
+        f'{int(info.get("segment_count") or 0)} 个文本区域{ocr_badge} · 原文件不会被修改</div>',
+        unsafe_allow_html=True,
+    )
+    if head[1].button("更换文件", key="w_doc_change", width="stretch"):
+        _reset_document()
+        st.session_state.uploader_nonce += 1
+        st.rerun()
+
+    # Field list ------------------------------------------------------------
+    with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">脱敏字段</div>'
+            '<div class="dm-muted">命中的文本将按所选方式处理；“一致性 Token”可在本机还原，“打码”不可还原。</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+        rev = int(st.session_state.get("doc_rev") or 0)
+        if not fields:
+            st.markdown(
+                '<div class="dm-muted" style="padding:4px 0 10px">还没有添加字段。可以在下方手动输入（例如“A公司”），或勾选自动识别的候选值。</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            head_cols = st.columns([3.4, 2.4, 1.2, 0.9], vertical_alignment="center")
+            for col, label in zip(
+                head_cols, ["字段内容", "处理方式", "出现次数", "操作"], strict=True
+            ):
+                col.markdown(
+                    f'<div class="dm-row-head">{_e(label)}</div>',
+                    unsafe_allow_html=True,
+                )
+            st.markdown('<div class="dm-rule"></div>', unsafe_allow_html=True)
+            for idx, field in enumerate(fields):
+                value = str(field.get("value", ""))
+                cols = st.columns([3.4, 2.4, 1.2, 0.9], vertical_alignment="center")
+                cols[0].markdown(
+                    f'<div class="dm-row-name">{_e(value)}</div>',
+                    unsafe_allow_html=True,
+                )
+                kind_label = DOC_KIND_LABELS.get(field.get("kind", "token"), DOC_KIND_LABELS["token"])
+                selected = cols[1].selectbox(
+                    f"{value} 处理方式",
+                    list(DOC_KIND_LABELS.values()),
+                    index=list(DOC_KIND_LABELS.values()).index(kind_label),
+                    key=f"w_doc_kind_{rev}_{idx}",
+                    on_change=_on_doc_kind_change,
+                    args=(idx, f"w_doc_kind_{rev}_{idx}"),
+                    label_visibility="collapsed",
+                )
+                field["kind"] = KIND_TO_DOC.get(selected, field.get("kind", "token"))
+                count = _document_occurrences(info, value)
+                cols[2].markdown(
+                    f'<div class="dm-muted dm-mono">{count} 处</div>',
+                    unsafe_allow_html=True,
+                )
+                if cols[3].button("删除", key=f"w_doc_del_{rev}_{idx}", width="stretch"):
+                    st.session_state.doc_fields = [
+                        f for i, f in enumerate(fields) if i != idx
+                    ]
+                    st.session_state.doc_rev = rev + 1
+                    st.session_state.doc_result = None
+                    st.rerun()
+                if idx != len(fields) - 1:
+                    st.markdown('<div class="dm-rule"></div>', unsafe_allow_html=True)
+
+        add_cols = st.columns([3.4, 2.4, 1.4], vertical_alignment="bottom")
+        new_value = add_cols[0].text_input(
+            "新增字段内容",
+            key=f"w_doc_new_value_{rev}",
+            placeholder="例如：A公司",
+        )
+        new_kind = add_cols[1].selectbox(
+            "新增字段处理方式",
+            list(DOC_KIND_LABELS.values()),
+            key="w_doc_new_kind",
+        )
+        if add_cols[2].button("添加字段", key="w_doc_add_field", width="stretch"):
+            value = str(new_value or "").strip()
+            if not value:
+                st.session_state.doc_error = "请填写要脱敏的字段内容。"
+                st.rerun()
+            if any(f.get("value") == value for f in fields):
+                st.session_state.doc_error = f"字段已存在：{value}"
+                st.rerun()
+            st.session_state.doc_fields = [
+                *fields,
+                {"value": value, "kind": KIND_TO_DOC.get(new_kind, "token")},
+            ]
+            st.session_state.doc_rev = rev + 1
+            st.session_state.doc_result = None
+            st.session_state.doc_error = None
+            st.rerun()
+
+        candidates = info.get("candidates") or []
+        if candidates:
+            st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+            cand_labels = [
+                f"{item['value']}（{int(item['count'])} 处）" for item in candidates
+            ]
+            picked = st.multiselect(
+                "自动识别的候选（手机号 / 证件号 / 邮箱等）",
+                cand_labels,
+                key=f"w_doc_cand_{rev}",
+                placeholder="勾选后点击“加入字段列表”",
+            )
+            if st.button("加入字段列表", key="w_doc_apply_candidates"):
+                by_label = dict(zip(cand_labels, candidates, strict=True))
+                added = 0
+                merged = list(fields)
+                for label in picked:
+                    item = by_label.get(label)
+                    if not item:
+                        continue
+                    value = str(item["value"])
+                    if any(f.get("value") == value for f in merged):
+                        continue
+                    merged.append({"value": value, "kind": "token"})
+                    added += 1
+                if added:
+                    st.session_state.doc_fields = merged
+                    st.session_state.doc_rev = rev + 1
+                    st.session_state.doc_result = None
+                    st.rerun()
+
+    # Preview ---------------------------------------------------------------
+    segments = info.get("segments") or []
+    with st.expander(
+        f"文档内容预览（前 {min(len(segments), 60)} 个区域）", expanded=False
+    ):
+        parts: list[str] = []
+        for segment in segments[:60]:
+            label = str(segment.get("label") or "")
+            text = str(segment.get("text") or "")
+            if str(segment.get("kind")) == "page":
+                parts.append(f"【{label}】" + chr(10) + text)
+            else:
+                parts.append(f"[{label}] {text}")
+        st.text((chr(10) * 2).join(parts) or "（未读取到文本内容）")
+
+    # Generate --------------------------------------------------------------
+    with st.container(border=True):
+        gcols = st.columns([3.4, 2.0], vertical_alignment="bottom")
+        output_name = gcols[0].text_input(
+            "输出文件名",
+            value=svc.default_output_name(str(doc.get("name", ""))),
+            key=f"w_doc_output_{st.session_state.source_id}",
+        )
+        if gcols[1].button(
+            "生成脱敏文档",
+            key="w_doc_generate",
+            type="primary",
+            width="stretch",
+            disabled=not has_text,
+        ):
+            # 输入框里有待添加字段时自动并入字段列表，避免“填了但没点添加”。
+            effective_fields = list(fields)
+            pending_value = str(new_value or "").strip()
+            if pending_value and not any(
+                f.get("value") == pending_value for f in effective_fields
+            ):
+                effective_fields.append(
+                    {"value": pending_value, "kind": KIND_TO_DOC.get(new_kind, "token")}
+                )
+                st.session_state.doc_fields = effective_fields
+                st.session_state.doc_rev = rev + 1
+            if not effective_fields:
+                st.session_state.doc_error = "请至少添加一个要脱敏的字段。"
+                st.rerun()
+            try:
+                artifact = svc.generate_masked_document(
+                    doc.get("data") or b"",
+                    str(doc.get("name", "")),
+                    cfg,
+                    effective_fields,
+                    output_name,
+                )
+            except svc.GuiError as exc:
+                st.session_state.doc_error = str(exc)
+                st.rerun()
+            st.session_state.doc_result = artifact
+            st.session_state.doc_error = None
+            st.rerun()
+
+    result = st.session_state.get("doc_result")
+    if result is not None:
+        stat_parts = " · ".join(
+            f"{_e(item['value'])}→{int(item['replacements'])} 处"
+            for item in result.field_stats
+            if int(item.get("replacements") or 0) > 0
+        )
+        _callout(
+            f"<strong>脱敏文档已生成</strong>：共替换 {result.total_replacements} 处，"
+            f"注册 Token {result.token_count} 个，已在本机保存加密 vault（可在左侧“还原”页还原）。"
+            + (f"<br>{stat_parts}" if stat_parts else ""),
+            "success",
+        )
+        st.download_button(
+            "下载脱敏文档",
+            data=result.content,
+            file_name=result.output_name,
+            mime=DOCX_MIME if result.file_type == "word" else PDF_MIME,
+            key="w_doc_download",
+            width="stretch",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -827,14 +1082,14 @@ def _render_landing(cfg: dict[str, Any]) -> None:
 
     with st.container(border=True):
         st.markdown(
-            '<div class="dm-section-title">上传 Excel 工作簿</div>'
-            '<div class="dm-muted">仅支持 .xlsx；.xls / .xlsm 请先另存为 .xlsx。文件只在本机内存和临时目录中处理。</div>',
+            '<div class="dm-section-title">上传文件</div>'
+            '<div class="dm-muted">支持 .xlsx / .xls / .docx / .pdf（.doc 请先另存为 .docx；.xls 自动转换为 .xlsx 处理）。文件只在本机内存和临时目录中处理。</div>',
             unsafe_allow_html=True,
         )
         upload_key = f"w_upload_{st.session_state.uploader_nonce}"
         uploaded = st.file_uploader(
-            "选择 .xlsx 文件",
-            type=["xlsx"],
+            "选择文件",
+            type=["xlsx", "xls", "docx", "pdf"],
             key=upload_key,
             label_visibility="collapsed",
         )
@@ -868,13 +1123,13 @@ def _render_landing(cfg: dict[str, Any]) -> None:
         <div class="dm-feature-grid">
           <div class="dm-feature">
             <div class="dm-feature-num">1</div>
-            <div class="dm-feature-title">默认只脱敏敏感列</div>
-            <div class="dm-feature-text">按列名与内容识别姓名、手机号、证件号、地址等敏感字段；日期、数值、分类等数据类型默认不脱敏，可随时调整。</div>
+            <div class="dm-feature-title">表格与文档都支持</div>
+            <div class="dm-feature-text">Excel（.xlsx/.xls）按列给出策略建议；Word（.docx）/PDF 支持指定字段脱敏，均可一键还原。</div>
           </div>
           <div class="dm-feature">
             <div class="dm-feature-num">2</div>
             <div class="dm-feature-title">逐列确认，批量调整</div>
-            <div class="dm-feature-text">每列都能单独选择 Token、平移、缩放、移除或保留原值；也可导入已有策略 YAML。</div>
+            <div class="dm-feature-text">每列都能单独选择 Token、平移、缩放或保留原值；也可导入已有策略 YAML。</div>
           </div>
           <div class="dm-feature">
             <div class="dm-feature-num">3</div>
@@ -1029,7 +1284,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
     _page_head(
         "STEP 02 · 配置策略",
         "逐列确认脱敏策略",
-        "默认仅对识别出的敏感列脱敏，日期/数值/分类等数据类型默认不脱敏；并附一行真实数据方便核对。改动过的列会标记“已修改”；带红色提示的列需要先处理，才能生成预览。",
+        "系统按数据类型给出默认建议：日期 → 日期平移，文本 → 一致性 Token，数值 → 保留原值；并附一行真实数据方便核对。改动过的列会标记“已修改”；带红色提示的列需要先处理，才能生成预览。",
     )
     if st.session_state.get("import_notice"):
         st.success(st.session_state.import_notice)
@@ -1130,7 +1385,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
         # Bulk edit.
         col_names = [col["name"] for col in active_info["columns"]]
         with st.expander("批量设置所选列", expanded=False):
-            bcols = st.columns([2.8, 2.1, 1.6, 1.3], vertical_alignment="bottom")
+            bcols = st.columns([3.1, 2.1, 1.3], vertical_alignment="bottom")
             bulk_rev = st.session_state.editor_rev
             sheet_idx = sheet_names.index(active_sheet)
             chosen_cols = bcols[0].multiselect(
@@ -1145,24 +1400,13 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                 key=f"w_bulk_kind_{sid}_{bulk_rev}_{sheet_idx}",
             )
             target_kind = KIND_TO_CHOICE.get(target_choice, "token")
-            target_type_label = bcols[2].selectbox(
-                "Token 类型",
-                svc.GUI_TOKEN_TYPE_CHOICES,
-                disabled=target_kind != "token",
-                key=f"w_bulk_type_{sid}_{bulk_rev}_{sheet_idx}",
-            )
-            if bcols[3].button(
+            if bcols[2].button(
                 "应用到所选",
                 key=f"w_bulk_apply_{sid}_{bulk_rev}_{sheet_idx}",
                 disabled=not chosen_cols,
                 width="stretch",
             ):
-                if target_kind == "token":
-                    target_type = TOKEN_TO_CHOICE.get(target_type_label, "generic")
-                elif target_kind == "text_redact":
-                    target_type = "text"
-                else:
-                    target_type = "generic"
+                target_type = "text" if target_kind == "text_redact" else "generic"
                 for name in chosen_cols:
                     st.session_state.states[active_sheet][name] = {
                         "kind": target_kind,
@@ -1180,7 +1424,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
     sid = st.session_state.source_id
     rev = st.session_state.editor_rev
     sheet_idx = sheet_names.index(active_sheet)
-    widths = [1.5, 1.9, 0.95, 1.1, 1.5, 1.05, 2.2]
+    widths = [1.5, 1.9, 0.95, 1.1, 1.6, 2.3]
     with st.container(border=True):
         st.markdown(
             '<div class="dm-section-title">逐列确认策略</div>'
@@ -1198,7 +1442,6 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                 "数据概况",
                 "系统建议",
                 "脱敏策略",
-                "Token 类型",
                 "说明",
             ],
             strict=True,
@@ -1221,7 +1464,6 @@ def _render_step2(cfg: dict[str, Any]) -> None:
             if policy_kind not in svc.GUI_KIND_ORDER:
                 policy_kind = "keep"
             policy_key = f"w_pol_{sid}_{rev}_{sheet_idx}_{col_idx}"
-            type_key = f"w_type_{sid}_{rev}_{sheet_idx}_{col_idx}"
             row = st.columns(widths, vertical_alignment="center")
 
             modified = svc.is_policy_modified(col, policy)
@@ -1237,7 +1479,7 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                 unsafe_allow_html=True,
             )
             row[3].markdown(
-                f'<div class="dm-muted">{_e(svc.policy_label(col["kind"], col.get("type", "generic")))}</div>',
+                f'<div class="dm-muted">{_e(svc.policy_label(col["kind"]))}</div>',
                 unsafe_allow_html=True,
             )
 
@@ -1253,41 +1495,19 @@ def _render_step2(cfg: dict[str, Any]) -> None:
                 index=kind_index,
                 key=policy_key,
                 on_change=_on_kind_change,
-                args=(
-                    active_sheet,
-                    name,
-                    policy_key,
-                    type_key,
-                    col["kind"],
-                    col.get("type", "generic"),
-                ),
+                args=(active_sheet, name, policy_key),
                 label_visibility="collapsed",
             )
 
-            if policy_kind == "token":
-                type_label = svc.token_type_label(policy.get("type", "generic"))
-                type_index = svc.GUI_TOKEN_TYPE_CHOICES.index(type_label)
-                row[5].selectbox(
-                    "Token 类型",
-                    svc.GUI_TOKEN_TYPE_CHOICES,
-                    index=type_index,
-                    key=type_key,
-                    on_change=_on_type_change,
-                    args=(active_sheet, name, type_key),
-                    label_visibility="collapsed",
-                )
-            else:
-                row[5].markdown('<div class="dm-muted">—</div>', unsafe_allow_html=True)
-
             problem = svc.column_policy_problem(col, policy)
             if problem:
-                row[6].markdown(
+                row[5].markdown(
                     f'<div class="dm-row-error">⚠ {_e(problem)}</div>',
                     unsafe_allow_html=True,
                 )
             else:
                 cls = "dm-row-warn" if policy_kind == "keep" else "dm-muted"
-                row[6].markdown(
+                row[5].markdown(
                     f'<div class="{cls}">{_e(svc.kind_help(policy_kind))}</div>',
                     unsafe_allow_html=True,
                 )
@@ -1318,12 +1538,9 @@ def _render_step2(cfg: dict[str, Any]) -> None:
     total_counts = svc.count_policies(selected_infos, states)
     total_cols = sum(len(info["columns"]) for info in selected_infos)
     keep_count = total_counts.get("keep", 0)
-    drop_count = total_counts.get("drop", 0)
     summary_parts = [f"{len(selected_infos)} 个工作表", f"{total_cols} 列"]
     if keep_count:
         summary_parts.append(f"⚠ {keep_count} 列保留原值")
-    if drop_count:
-        summary_parts.append(f"{drop_count} 列移除")
     with st.container(border=True):
         foot = st.columns([1.15, 4.3, 1.65, 1.55], vertical_alignment="center")
         if foot[0].button("← 上一步", key="w_step2_back", width="stretch"):
@@ -1438,12 +1655,9 @@ def _render_step3(cfg: dict[str, Any]) -> None:
     sheet_names = [info["sheet"] for info in selected_infos]
     total_rows = sum(artifact.sheet_rows.get(name, 0) for name in sheet_names)
     total_cols = sum(len(info["columns"]) for info in selected_infos)
-    drop_count = len(artifact.dropped_columns)
     keep_count = len(artifact.kept_columns)
-    masked_cols = total_cols - drop_count - keep_count
-    removed_note = f"另有 {drop_count} 列整列移除"
-    if keep_count:
-        removed_note = f"另有 {keep_count} 列原样保留 · {drop_count} 列移除"
+    masked_cols = total_cols - keep_count
+    removed_note = f"另有 {keep_count} 列原样保留" if keep_count else "全部列已脱敏"
 
     st.markdown(
         f"""
@@ -1471,25 +1685,12 @@ def _render_step3(cfg: dict[str, Any]) -> None:
             f"{_column_list_text(artifact.kept_columns, 6)}。请确认这些列不包含敏感信息。",
             "warn",
         )
-    irreversible_note = ""
-    if artifact.irreversible_columns:
-        names = "、".join(
-            f"{sheet}.{col}（{svc.kind_label(kind)}）"
-            for sheet, col, kind in artifact.irreversible_columns[:6]
-        )
-        if len(artifact.irreversible_columns) > 6:
-            names += f" 等 {len(artifact.irreversible_columns)} 列"
-        irreversible_note = f"<br>其中不可逆列：{_e(names)}，还原时会保留脱敏值或缺失。"
     _callout(
         "<strong>本次脱敏已在本机保存加密 vault 和还原密钥。</strong>"
-        "可切换到顶部“还原”页一键还原本次脱敏副本；vault 与密钥只保存在本机，"
-        "不会随下载的 Excel 一起外发。" + irreversible_note,
+        "可切换到左侧“还原”页还原本次脱敏副本，或上传处理后的表格按 Token/列参数映射还原；"
+        "vault 与密钥只保存在本机，不会随下载的 Excel 一起外发。",
         "info",
     )
-    if artifact.dropped_columns:
-        st.caption(
-            "已整列移除：" + "、".join(f"{s}.{c}" for s, c in artifact.dropped_columns)
-        )
 
     # Preview area.
     preview_rev_key = f"w_preview_sheet_{sid}_{srev}"
@@ -1529,10 +1730,7 @@ def _render_step3(cfg: dict[str, Any]) -> None:
         masked_view = masked_sample.head(n_show)
         original_view = original_sample.head(n_show)
         total_sheet_rows = artifact.sheet_rows.get(preview_sheet, len(original_sample))
-        removed_here = [c for s, c in artifact.dropped_columns if s == preview_sheet]
         info_line = f"显示前 {n_show} 行，共 {total_sheet_rows} 行"
-        if removed_here:
-            info_line += "；已移除列：" + "、".join(removed_here)
         st.caption(info_line)
 
         grid_height = min(560, max(150, 38 * n_show + 44))
@@ -1566,30 +1764,16 @@ def _render_step3(cfg: dict[str, Any]) -> None:
         with st.expander("逐列核对：非空数与唯一值变化", expanded=False):
             stats_rows: list[dict[str, Any]] = []
             for entry in artifact.column_stats.get(preview_sheet, []):
-                if entry["removed"]:
-                    stats_rows.append(
-                        {
-                            "列名": entry["name"],
-                            "策略": entry["policy"],
-                            "处理结果": "已整列移除",
-                            "原非空": str(entry["original_non_null"]),
-                            "脱敏后非空": "—",
-                            "原唯一值": str(entry["original_unique"]),
-                            "脱敏后唯一值": "—",
-                        }
-                    )
-                else:
-                    stats_rows.append(
-                        {
-                            "列名": entry["name"],
-                            "策略": entry["policy"],
-                            "处理结果": "已写入脱敏值",
-                            "原非空": str(entry["original_non_null"]),
-                            "脱敏后非空": str(entry["masked_non_null"]),
-                            "原唯一值": str(entry["original_unique"]),
-                            "脱敏后唯一值": str(entry["masked_unique"]),
-                        }
-                    )
+                stats_rows.append(
+                    {
+                        "列名": entry["name"],
+                        "策略": entry["policy"],
+                        "原非空": str(entry["original_non_null"]),
+                        "脱敏后非空": str(entry["masked_non_null"]),
+                        "原唯一值": str(entry["original_unique"]),
+                        "脱敏后唯一值": str(entry["masked_unique"]),
+                    }
+                )
             st.dataframe(
                 pd.DataFrame(stats_rows),
                 hide_index=True,
@@ -1690,10 +1874,10 @@ def _render_restore_result(result: svc.RestoredArtifact) -> None:
                 <div class="dm-stat-sub">Token / 文本 / 数值 / 日期</div></div>
               <div class="dm-stat"><div class="dm-stat-label">还原单元格</div>
                 <div class="dm-stat-value">{result.total_restored_cells}</div>
-                <div class="dm-stat-sub">Token {result.replaced_tokens} 处 · 数值 {result.restored_numbers} 个 · 日期 {result.restored_dates} 个</div></div>
-              <div class="dm-stat"><div class="dm-stat-label">不可逆列</div>
-                <div class="dm-stat-value">{len(result.irreversible)}</div>
-                <div class="dm-stat-sub">保留脱敏值或保持缺失</div></div>
+                <div class="dm-stat-sub">Token {result.replaced_tokens} 处</div></div>
+              <div class="dm-stat"><div class="dm-stat-label">数值 / 日期</div>
+                <div class="dm-stat-value">{result.restored_numbers + result.restored_dates}</div>
+                <div class="dm-stat-sub">数值 {result.restored_numbers} 个 · 日期 {result.restored_dates} 个</div></div>
               <div class="dm-stat"><div class="dm-stat-label">未匹配 Token</div>
                 <div class="dm-stat-value">{result.unresolved_tokens}</div>
                 <div class="dm-stat-sub">vault 中找不到原值的 Token</div></div>
@@ -1701,19 +1885,6 @@ def _render_restore_result(result: svc.RestoredArtifact) -> None:
             """,
             unsafe_allow_html=True,
         )
-        if result.irreversible:
-            items = "、".join(
-                f"{sheet}.{col}（{svc.kind_label(kind)}）"
-                for sheet, col, kind in result.irreversible[:10]
-            )
-            if len(result.irreversible) > 10:
-                items += f" 等 {len(result.irreversible)} 列"
-            _callout(
-                "<strong>以下列无法还原：</strong>"
-                + _e(items)
-                + "。整列移除的原列不会重新出现，分桶/打码等列保留当前脱敏值。",
-                "warn",
-            )
         if result.failed_cells:
             details = "；".join(
                 f"{item.get('sheet', '')}.{item.get('column', '')} {item.get('cell', '')}：{item.get('reason', '')}"
@@ -1774,18 +1945,113 @@ def _render_restore_result(result: svc.RestoredArtifact) -> None:
             )
 
 
-def _render_restore_page() -> None:
+def _render_processed_restore_result(result: svc.ProcessedRestoreResult) -> None:
+    with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">处理后表还原结果</div>'
+            '<div class="dm-muted">已按所选脱敏记录替换单元格中的 <code>⟦T:...⟧</code> Token，'
+            "并按 vault 参数反推匹配到的数值/日期列；表格结构、行列和其它值保持不变。"
+            "还原文件只保存在当前页面内存中，不会写入磁盘。</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+        st.markdown(
+            f"""
+            <div class="dm-stats">
+              <div class="dm-stat"><div class="dm-stat-label">已替换 Token</div>
+                <div class="dm-stat-value">{result.replaced_tokens}</div>
+                <div class="dm-stat-sub">数值 {result.restored_numbers} 个 · 日期 {result.restored_dates} 个</div></div>
+              <div class="dm-stat"><div class="dm-stat-label">修改单元格</div>
+                <div class="dm-stat-value">{result.changed_cells}</div>
+                <div class="dm-stat-sub">涉及 {len(result.sheets)} 个工作表</div></div>
+              <div class="dm-stat"><div class="dm-stat-label">未匹配 Token</div>
+                <div class="dm-stat-value">{result.unresolved_tokens}</div>
+                <div class="dm-stat-sub">当前记录中找不到原值</div></div>
+              <div class="dm-stat"><div class="dm-stat-label">使用脱敏记录</div>
+                <div class="dm-stat-value" style="font-size:0.92rem">{_e(result.run_id)}</div>
+                <div class="dm-stat-sub">来源：{_e(result.run_source_filename or "—")}</div></div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if result.restored_columns:
+            shown = "、".join(
+                f"{item.get('sheet', '')}.{item.get('column', '')}（"
+                f"{svc.kind_label(str(item.get('kind', '')))}，{item.get('cells', 0)} 格）"
+                for item in result.restored_columns[:8]
+            )
+            if len(result.restored_columns) > 8:
+                shown += f" 等 {len(result.restored_columns)} 列"
+            st.caption("已按 vault 参数反推数值/日期列：" + shown)
+        if result.ambiguous_columns:
+            _callout(
+                "<strong>以下列在多个工作表中参数不同，无法自动确定来源，已跳过：</strong>"
+                + _e("、".join(result.ambiguous_columns[:8]))
+                + (" 等" if len(result.ambiguous_columns) > 8 else "")
+                + "。请让工作表名与脱敏时一致后再上传。",
+                "warn",
+            )
+        if result.unresolved_tokens:
+            _callout(
+                f"有 {result.unresolved_tokens} 处 Token 未在当前脱敏记录中找到原值，已按原样保留。"
+                "请确认选择的脱敏记录与生成该表时使用的是同一次脱敏。",
+                "warn",
+            )
+        out_key = f"w_processed_output_{result.result_id}"
+        pcols = st.columns([3.4, 1.5, 1.2], vertical_alignment="bottom")
+        with pcols[0]:
+            current_name = st.text_input(
+                "还原文件名",
+                value=st.session_state.get(out_key, result.suggested_output_name),
+                key=out_key,
+                max_chars=200,
+                help="下载时使用这个文件名；不会覆盖或修改你上传的文件。",
+            )
+        name_error: str | None = None
+        valid_name: str | None = None
+        try:
+            valid_name = svc.validate_output_name(
+                current_name or "", result.input_filename
+            )
+        except svc.GuiError as exc:
+            name_error = str(exc)
+        pcols[1].download_button(
+            "下载还原文件 .xlsx",
+            data=result.content,
+            file_name=valid_name or result.suggested_output_name,
+            mime=XLSX_MIME,
+            type="primary",
+            disabled=valid_name is None,
+            width="stretch",
+            key=f"w_processed_download_{result.result_id}",
+        )
+        if pcols[2].button(
+            "清除结果",
+            key=f"w_processed_clear_{result.result_id}",
+            width="stretch",
+        ):
+            st.session_state.processed_result = None
+            st.rerun()
+        if name_error:
+            _callout(_e(name_error), "danger")
+        else:
+            st.caption(
+                "还原结果包含原值，请只保存到可信位置；使用完毕后可点击“清除结果”移除页面中的还原副本。"
+            )
+
+
+def _render_restore_page(cfg: dict[str, Any]) -> None:
     _page_head(
         "还原 · RESTORE",
         "还原脱敏文件",
-        "使用本机保存的加密 vault 与密钥，还原本工作台生成的脱敏副本。还原在本机内存中完成，不调用云端接口。",
+        "使用本机保存的加密 vault 与密钥，还原本工作台生成的脱敏副本，或还原经过筛选、汇总、二次加工后仍保留脱敏 Token 的表格。还原在本机内存中完成，不调用云端接口。",
     )
     if st.session_state.get("restore_notice"):
         st.success(st.session_state.restore_notice)
         st.session_state.restore_notice = None
     _callout(
-        "<strong>可还原：</strong>一致性 Token、文本内嵌 Token、数值仿射/比例、日期平移。"
-        "<strong>无法还原：</strong>整列移除、分桶泛化、打码等不可逆处理，会保留当前值或保持缺失。<br>"
+        "<strong>可还原：</strong>一致性 Token、文本内嵌 Token（包括分类汇总/加工后仍保留 Token 的表格）、"
+        "数值仿射/比例、日期平移；处理后的表格会按 Token 与列参数映射还原，同时保持表格结构和其它单元格不变。<br>"
         "<strong>还原结果包含原值</strong>，请仅保存到可信位置。",
         "warn",
     )
@@ -1796,10 +2062,157 @@ def _render_restore_page() -> None:
         runs = []
         _callout(_e(exc), "danger")
 
+    # Arbitrary processed workbook restore: token map lookup only -------------
+    with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">还原处理后的表（按 Token 与列参数映射）</div>'
+            '<div class="dm-muted">上传经过分类汇总、筛选、透视、合并等处理的 .xlsx 文件；'
+            "程序会还原单元格中的脱敏 Token（<code>⟦T:...⟧</code>），并按 vault 参数反推可匹配的"
+            "数值（affine/scale）和日期（date_shift）列。程序会自动按 Token 命中情况推荐脱敏记录；"
+            "含透视表或公式缓存的表建议先复制为值再还原。目前处理后上传还原仅支持 .xlsx 表格；"
+            "Word/PDF 脱敏副本请在下方“本机可还原记录”中一键还原。</div>",
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+        uploaded = st.file_uploader(
+            "上传处理后的表格",
+            type=["xlsx"],
+            key="w_processed_upload",
+            label_visibility="collapsed",
+        )
+        uploaded_data = uploaded.getvalue() if uploaded is not None else b""
+        sig = hashlib.sha256(uploaded_data).hexdigest() if uploaded_data else None
+        if sig != st.session_state.get("processed_upload_sig"):
+            st.session_state.processed_upload_sig = sig
+            st.session_state.processed_result = None
+            st.session_state.processed_error = None
+
+        tokens: set[str] = set()
+        matches: dict[str, dict[str, int]] = {}
+        scan_error: str | None = None
+        if uploaded is not None:
+            try:
+                tokens = svc.scan_processed_workbook(uploaded_data, uploaded.name)
+                matches = svc.match_runs_for_workbook(uploaded_data, uploaded.name)
+            except svc.GuiError as exc:
+                scan_error = str(exc)
+
+        if scan_error:
+            _callout(_e(scan_error), "danger")
+        elif uploaded is None:
+            st.caption("尚未上传处理后的表格。")
+        elif not runs:
+            _callout(
+                "本机没有可用于映射的脱敏记录。请先到“脱敏”页完成一次脱敏生成 vault。",
+                "warn",
+            )
+        else:
+            run_ids = [r.run_id for r in runs]
+            run_by_id = {r.run_id: r for r in runs}
+
+            def _hits(run_id: str) -> tuple[int, int]:
+                item = matches.get(run_id) or {}
+                return int(item.get("tokens", 0)), int(item.get("columns", 0))
+
+            best_idx = max(
+                range(len(run_ids)),
+                key=lambda i: (
+                    *_hits(run_ids[i]),
+                    runs[i].created_at or "",
+                    run_ids[i],
+                ),
+            )
+
+            def _run_label(run_id: str) -> str:
+                rec = run_by_id[run_id]
+                created = (rec.created_at or "").replace("T", " ")[:16]
+                tok_hits, col_hits = _hits(run_id)
+                token_part = (
+                    f"命中 {tok_hits}/{len(tokens)} Token" if tokens else "无 Token"
+                )
+                return (
+                    f"{created} · {rec.masked_filename} · {token_part}"
+                    f" · 匹配 {col_hits} 列"
+                )
+
+            selected_run = st.selectbox(
+                "对应脱敏记录",
+                run_ids,
+                index=best_idx,
+                format_func=_run_label,
+                key=f"w_processed_run_{sig[:10] if sig else 'none'}",
+            )
+            tok_hits, col_hits = _hits(selected_run)
+            if not tokens and col_hits == 0:
+                _callout(
+                    "未检测到脱敏 Token，所选记录也没有匹配到可还原的数值/日期列。"
+                    "请确认上传的是在本次脱敏副本基础上处理的表格。",
+                    "warn",
+                )
+            elif tokens and tok_hits == 0 and col_hits == 0:
+                _callout(
+                    "所选脱敏记录未命中任何 Token 或数值/日期列。"
+                    "请确认该表是在哪一次脱敏副本基础上处理的。",
+                    "warn",
+                )
+            elif tokens and tok_hits == len(tokens):
+                suffix = f"；匹配 {col_hits} 个数值/日期列" if col_hits else ""
+                st.caption(
+                    f"检测到 {len(tokens)} 个不同 Token，全部命中所选脱敏记录{suffix}。"
+                )
+            else:
+                parts: list[str] = []
+                if not tokens:
+                    parts.append(
+                        f"未检测到脱敏 Token；匹配 {col_hits} 个数值/日期列，将按 vault 参数还原"
+                    )
+                elif tok_hits > 0:
+                    parts.append(
+                        f"检测到 {len(tokens)} 个不同 Token，所选记录命中 {tok_hits} 个；"
+                        "未命中的 Token 在还原时会原样保留"
+                    )
+                else:
+                    parts.append("所选脱敏记录未命中 Token")
+                if tokens and col_hits:
+                    parts.append(f"匹配 {col_hits} 个数值/日期列")
+                _callout(
+                    "；".join(parts), "info" if tok_hits > 0 or not tokens else "warn"
+                )
+
+            can_restore = bool(tokens) or col_hits > 0
+            if st.button(
+                "按 Token / 列参数还原",
+                key="w_processed_restore",
+                type="primary",
+                disabled=not uploaded_data or not can_restore,
+            ):
+                try:
+                    with st.spinner("正在还原处理后的表格…"):
+                        result = svc.restore_processed_workbook(
+                            uploaded_data, uploaded.name, selected_run, cfg=cfg
+                        )
+                except svc.GuiError as exc:
+                    st.session_state.processed_error = str(exc)
+                    st.session_state.processed_result = None
+                else:
+                    st.session_state.processed_result = result
+                    st.session_state.processed_error = None
+                st.rerun()
+
+    if st.session_state.get("processed_error"):
+        _callout(_e(st.session_state.processed_error), "danger")
+        st.session_state.processed_error = None
+
+    processed_result = st.session_state.get("processed_result")
+    if processed_result is not None:
+        _render_processed_restore_result(processed_result)
+
     with st.container(border=True):
         st.markdown(
             '<div class="dm-section-title">本机可还原记录</div>'
-            '<div class="dm-muted">只列出本工作台生成并保存在本机的脱敏记录（含加密 vault 与密钥）。记录按时间倒序展示，最早记录会自动清理。</div>',
+            '<div class="dm-muted">只列出本工作台生成并保存在本机的脱敏记录（含加密 vault 与密钥）。'
+            "记录按时间倒序展示，最早记录会自动清理；点击“还原”按原始脱敏副本结构还原（含数值/日期反推），"
+            "处理后的表格请使用上方上传还原。</div>",
             unsafe_allow_html=True,
         )
         st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
@@ -1838,21 +2251,26 @@ def _render_restore_page() -> None:
                     f'<div class="dm-muted dm-mono">{_e(created)}</div>',
                     unsafe_allow_html=True,
                 )
-                if len(run.sheets) > 3:
-                    sheet_text = "、".join(run.sheets[:3]) + f" 等 {len(run.sheets)} 个"
+                if run.sheets:
+                    if len(run.sheets) > 3:
+                        sheet_text = (
+                            "、".join(run.sheets[:3]) + f" 等 {len(run.sheets)} 个"
+                        )
+                    else:
+                        sheet_text = "、".join(run.sheets)
+                    size_text = f"{run.rows} 行 · {run.columns} 列"
+                elif run.columns:
+                    sheet_text = "文档字段"
+                    size_text = f"{run.columns} 个字段 · Token {run.restorable_count} 个"
                 else:
-                    sheet_text = "、".join(run.sheets) or "—"
+                    sheet_text = "—"
+                    size_text = f"{run.rows} 行 · {run.columns} 列"
                 cols[2].markdown(
                     f'<div class="dm-muted">{_e(sheet_text)}<br>'
-                    f"{run.rows} 行 · {run.columns} 列</div>",
+                    f"{_e(size_text)}</div>",
                     unsafe_allow_html=True,
                 )
                 chips = f'<span class="dm-chip dm-chip-ok">可还原 {run.restorable_count} 列</span>'
-                if run.irreversible:
-                    chips += (
-                        f'<span class="dm-chip dm-chip-warn">不可逆 '
-                        f"{len(run.irreversible)} 列</span>"
-                    )
                 cols[3].markdown(f"<div>{chips}</div>", unsafe_allow_html=True)
 
                 if st.session_state.get("confirm_delete_run") == run.run_id:
@@ -1864,13 +2282,16 @@ def _render_restore_page() -> None:
                         width="stretch",
                     ):
                         try:
-                            svc.delete_run(run.run_id)
+                            svc.delete_run(run.run_id, cfg=cfg)
                         except svc.GuiError as exc:
                             st.session_state.restore_error = str(exc)
                         else:
                             result = st.session_state.get("restore_result")
                             if result is not None and result.run_id == run.run_id:
                                 st.session_state.restore_result = None
+                            processed = st.session_state.get("processed_result")
+                            if processed is not None and processed.run_id == run.run_id:
+                                st.session_state.processed_result = None
                             st.session_state.restore_notice = (
                                 "已删除该脱敏记录（已下载到别处的文件不受影响）。"
                             )
@@ -1893,7 +2314,7 @@ def _render_restore_page() -> None:
                     ):
                         try:
                             with st.spinner("正在还原…"):
-                                result = svc.restore_run(run.run_id)
+                                result = svc.restore_run(run.run_id, cfg=cfg)
                         except svc.GuiError as exc:
                             st.session_state.restore_result = None
                             st.session_state.restore_error = str(exc)
@@ -1919,6 +2340,585 @@ def _render_restore_page() -> None:
     result = st.session_state.get("restore_result")
     if result is not None:
         _render_restore_result(result)
+
+
+# ---------------------------------------------------------------------------
+# Audit module
+# ---------------------------------------------------------------------------
+
+AUDIT_ACTION_LABELS = {
+    "gui_mask": "脱敏生成",
+    "gui_restore": "还原脱敏副本",
+    "gui_restore_processed": "还原处理后表",
+    "gui_run_delete": "删除脱敏记录",
+    "gui_policy_update": "更新策略配置",
+    "mask": "CLI 脱敏报告",
+    "dry_run": "CLI 策略预检",
+}
+
+
+def _audit_action(event: dict[str, Any]) -> str:
+    return str(event.get("event") or event.get("action") or "unknown")
+
+
+def _audit_action_label(action: str) -> str:
+    return AUDIT_ACTION_LABELS.get(action, action)
+
+
+def _audit_object(event: dict[str, Any]) -> str:
+    for key in (
+        "source_filename",
+        "input_filename",
+        "masked_filename",
+        "source_file",
+        "dataset_id",
+        "run_id",
+    ):
+        value = event.get(key)
+        if value:
+            return str(value)
+    return "—"
+
+
+def _audit_detail(event: dict[str, Any]) -> str:
+    action = _audit_action(event)
+    if action == "gui_mask":
+        if event.get("file_type") in {"word", "pdf"}:
+            text = (
+                f"{event.get('file_type')} · 字段 {int(event.get('fields') or 0)} 个 · "
+                f"替换 {int(event.get('replacements') or 0)} 处 · Token "
+                f"{int(event.get('token_count') or 0)} 个"
+            )
+            if event.get("ocr_used"):
+                text += " · 已 OCR"
+            return text
+        sheets = event.get("sheets") or []
+        return (
+            f"{len(sheets)} 个工作表 · {int(event.get('rows') or 0)} 行 × "
+            f"{int(event.get('columns') or 0)} 列 · 可还原 "
+            f"{int(event.get('restorable_columns') or 0)} 列"
+        )
+    if action == "gui_restore":
+        prefix = f"{event.get('file_type')} · " if event.get("file_type") in {"word", "pdf", "excel"} else ""
+        return (
+            f"{prefix}替换 Token {int(event.get('replaced_tokens') or 0)} 处 · "
+            f"未匹配 {int(event.get('unresolved_tokens') or 0)} 处 · "
+            f"还原列 {int(event.get('restored_columns') or 0)}"
+        )
+    if action == "gui_restore_processed":
+        return (
+            f"替换 Token {int(event.get('replaced_tokens') or 0)} 处 · "
+            f"数值 {int(event.get('restored_numbers') or 0)} 个 · "
+            f"日期 {int(event.get('restored_dates') or 0)} 个 · "
+            f"未匹配 {int(event.get('unresolved_tokens') or 0)} 处"
+        )
+    if action == "gui_run_delete":
+        return "已删除本机保存的脱敏副本与加密 vault"
+    if action == "gui_policy_update":
+        changed = str(event.get("change") or "保存")
+        return (
+            f"{changed} · 列规则 {int(event.get('columns') or 0)} 条 · "
+            f"工作表规则 {int(event.get('sheets') or 0)} 条"
+        )
+    if action == "mask":
+        sheets = event.get("sheets") or []
+        return f"工作表 {len(sheets)} 个 · Token {int(event.get('token_count') or 0)} 个"
+    if action == "dry_run":
+        return "仅做策略预检，未写 vault"
+    return "—"
+
+
+def _audit_category(action: str) -> str:
+    if action in {"gui_mask", "mask", "dry_run"}:
+        return "脱敏"
+    if action in {"gui_restore", "gui_restore_processed"}:
+        return "还原"
+    if action == "gui_run_delete":
+        return "删除记录"
+    if action == "gui_policy_update":
+        return "策略配置"
+    return "其他"
+
+
+def _render_audit_page(cfg: dict[str, Any]) -> None:
+    _page_head(
+        "审计 · AUDIT",
+        "操作审计日志",
+        "记录脱敏、还原、删除与策略变更等本机操作元数据（时间、对象、数量、哈希与用户），不记录原始单元格值；日志追加写入本地 JSONL 文件。",
+    )
+    events = svc.load_audit_events(cfg)
+    log_path = svc.audit_log_path(cfg)
+
+    mask_count = sum(
+        1 for e in events if _audit_category(_audit_action(e)) == "脱敏"
+    )
+    restore_count = sum(
+        1 for e in events if _audit_category(_audit_action(e)) == "还原"
+    )
+    policy_count = sum(
+        1 for e in events if _audit_category(_audit_action(e)) == "策略配置"
+    )
+    mcols = st.columns(4)
+    mcols[0].metric("审计事件", len(events))
+    mcols[1].metric("脱敏操作", mask_count)
+    mcols[2].metric("还原操作", restore_count)
+    mcols[3].metric("策略变更", policy_count)
+
+    with st.container(border=True):
+        fcols = st.columns([1.6, 3.2, 1.0], vertical_alignment="bottom")
+        category = fcols[0].selectbox(
+            "操作类型",
+            ["全部", "脱敏", "还原", "删除记录", "策略配置", "其他"],
+            key="w_audit_filter",
+        )
+        keyword = fcols[1].text_input(
+            "搜索事件",
+            key="w_audit_search",
+            placeholder="文件名、记录号、操作类型…",
+        )
+        if fcols[2].button("刷新", key="w_audit_refresh", width="stretch"):
+            st.rerun()
+
+        rows: list[dict[str, str]] = []
+        needle = keyword.strip().lower()
+        for event in events:
+            action = _audit_action(event)
+            if category != "全部" and _audit_category(action) != category:
+                continue
+            row = {
+                "时间": str(
+                    event.get("timestamp") or event.get("created_at") or "—"
+                ).replace("T", " ")[:19],
+                "操作": _audit_action_label(action),
+                "对象": _audit_object(event),
+                "详情": _audit_detail(event),
+                "用户": str(event.get("user") or "—"),
+            }
+            if needle and not any(needle in value.lower() for value in row.values()):
+                continue
+            rows.append(row)
+
+        if not events:
+            st.markdown(
+                '<div class="dm-muted" style="padding:8px 0">暂无审计记录。完成一次脱敏、还原或策略保存后会自动记录。</div>',
+                unsafe_allow_html=True,
+            )
+        elif not rows:
+            st.markdown(
+                '<div class="dm-muted" style="padding:8px 0">没有符合筛选条件的审计事件。</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.dataframe(
+                pd.DataFrame(rows),
+                width="stretch",
+                hide_index=True,
+                height=min(560, 46 + 35 * len(rows)),
+            )
+
+    actions = st.columns([1.4, 3.5], vertical_alignment="center")
+    actions[0].download_button(
+        "下载审计日志 JSONL",
+        data=svc.read_audit_log(cfg),
+        file_name="datamask_audit.jsonl",
+        mime="application/x-ndjson",
+        key="w_audit_download",
+        disabled=not log_path.exists(),
+        width="stretch",
+    )
+    actions[1].caption(f"审计日志文件：{log_path}")
+
+
+# ---------------------------------------------------------------------------
+# Policy module
+# ---------------------------------------------------------------------------
+
+
+def _new_policy_dict(
+    policy: dict[str, Any] | None = None,
+    *,
+    dtype_defaults: dict[str, str] | None = None,
+    columns: dict[str, str] | None = None,
+    sheets: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    base = policy or svc.default_gui_policy()
+    return {
+        "version": 1,
+        "dtype_defaults": dict(
+            dtype_defaults
+            if dtype_defaults is not None
+            else (base.get("dtype_defaults") or svc.DEFAULT_DTYPE_POLICIES)
+        ),
+        "columns": dict(
+            columns if columns is not None else (base.get("columns") or {})
+        ),
+        "sheets": {
+            str(name): dict(cols)
+            for name, cols in (
+                sheets if sheets is not None else (base.get("sheets") or {})
+            ).items()
+            if isinstance(cols, dict)
+        },
+    }
+
+
+def _persist_policy_page(
+    cfg: dict[str, Any], policy: dict[str, Any], change: str
+) -> None:
+    try:
+        path = svc.save_gui_policy(policy, cfg)
+    except svc.GuiError as exc:
+        st.session_state.policy_error = str(exc)
+        st.rerun()
+        return
+    svc.record_gui_audit(
+        cfg,
+        "gui_policy_update",
+        change=change,
+        path=str(path),
+        dtype_defaults=dict(policy.get("dtype_defaults") or {}),
+        columns=len(policy.get("columns") or {}),
+        sheets=len(policy.get("sheets") or {}),
+    )
+    st.session_state.policy_notice = f"策略配置已保存（{change}）。"
+    st.session_state.policy_error = None
+    st.rerun()
+
+
+def _render_policy_page(cfg: dict[str, Any]) -> None:
+    _page_head(
+        "策略 · POLICY",
+        "默认脱敏策略配置",
+        "自主配置系统建议：按数据类型设置默认策略，也可按列名或工作表覆盖。保存后对新读取/上传的数据生效，仍可在逐列确认策略时临时调整。",
+    )
+    if st.session_state.get("policy_notice"):
+        st.success(st.session_state.policy_notice)
+        st.session_state.policy_notice = None
+    if st.session_state.get("policy_error"):
+        _callout(_e(st.session_state.policy_error), "danger")
+        st.session_state.policy_error = None
+
+    try:
+        policy = svc.load_gui_policy(cfg)
+    except svc.GuiError as exc:
+        _callout(_e(exc), "danger")
+        policy = svc.default_gui_policy()
+
+    st.caption(f"策略配置文件：{svc.policy_store_path(cfg)}")
+
+    # 1) dtype defaults ------------------------------------------------------
+    with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">按数据类型默认策略</div>'
+            '<div class="dm-muted">未命中列名/工作表规则时使用；策略文件仍会在生成前校验每一列的数据类型是否匹配。</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+        family_meta = [
+            ("datetime", "日期类型", "默认日期平移，保留先后与间隔"),
+            ("numeric", "数值类型", "默认保留原值，可改为仿射/缩放"),
+            ("text", "文本类型", "默认一致性 Token，可改为文本内嵌替换"),
+        ]
+        fcols = st.columns(3)
+        selected_defaults: dict[str, str] = {}
+        for idx, (family, title, desc) in enumerate(family_meta):
+            allowed = svc.DTYPE_ALLOWED_KINDS[family]
+            choices = [svc.GUI_KIND_LABELS[k] for k in allowed]
+            current_kind = str(
+                policy.get("dtype_defaults", {}).get(
+                    family, svc.DEFAULT_DTYPE_POLICIES[family]
+                )
+            )
+            current_label = svc.GUI_KIND_LABELS.get(current_kind, choices[0])
+            current_idx = (
+                choices.index(current_label) if current_label in choices else 0
+            )
+            with fcols[idx]:
+                st.markdown(
+                    f'<div class="dm-row-name">{_e(title)}</div>'
+                    f'<div class="dm-muted" style="margin-bottom:6px">{_e(desc)}</div>',
+                    unsafe_allow_html=True,
+                )
+                choice = st.selectbox(
+                    title,
+                    choices,
+                    index=current_idx,
+                    key=f"w_policy_dtype_{family}",
+                    label_visibility="collapsed",
+                )
+            selected_defaults[family] = KIND_TO_CHOICE.get(choice, allowed[0])
+        if st.button(
+            "保存数据类型默认策略",
+            key="w_policy_save_dtypes",
+            type="primary",
+        ):
+            _persist_policy_page(
+                cfg,
+                _new_policy_dict(policy, dtype_defaults=selected_defaults),
+                "数据类型默认策略",
+            )
+
+    # 2) global column overrides --------------------------------------------
+    with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">按列名覆盖（全局）</div>'
+            '<div class="dm-muted">匹配任意工作表中的同名列；优先级高于数据类型默认策略。</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+        column_rules = sorted((policy.get("columns") or {}).items())
+        updated_columns: dict[str, str] = {}
+        if not column_rules:
+            st.markdown(
+                '<div class="dm-muted" style="padding:4px 0 10px">暂无全局列名规则，当前全部按数据类型默认策略生成建议。</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            head = st.columns([3.0, 2.2, 0.9], vertical_alignment="center")
+            for col, label in zip(head, ["列名", "策略", "操作"], strict=True):
+                col.markdown(
+                    f'<div class="dm-row-head">{_e(label)}</div>',
+                    unsafe_allow_html=True,
+                )
+            st.markdown('<div class="dm-rule"></div>', unsafe_allow_html=True)
+            for idx, (name, kind) in enumerate(column_rules):
+                cols = st.columns([3.0, 2.2, 0.9], vertical_alignment="center")
+                cols[0].markdown(
+                    f'<div class="dm-row-name">{_e(name)}</div>',
+                    unsafe_allow_html=True,
+                )
+                choices = list(svc.GUI_KIND_CHOICES)
+                cur_label = svc.kind_label(kind)
+                cur_idx = (
+                    choices.index(cur_label) if cur_label in choices else len(choices) - 1
+                )
+                selected = cols[1].selectbox(
+                    f"{name} 策略",
+                    choices,
+                    index=cur_idx,
+                    key=f"w_policy_col_{idx}",
+                    label_visibility="collapsed",
+                )
+                updated_columns[name] = KIND_TO_CHOICE.get(selected, kind)
+                if cols[2].button(
+                    "删除", key=f"w_policy_col_del_{idx}", width="stretch"
+                ):
+                    cols_copy = dict(policy.get("columns") or {})
+                    cols_copy.pop(name, None)
+                    _persist_policy_page(
+                        cfg,
+                        _new_policy_dict(policy, columns=cols_copy),
+                        f"删除列规则：{name}",
+                    )
+                if idx != len(column_rules) - 1:
+                    st.markdown('<div class="dm-rule"></div>', unsafe_allow_html=True)
+            if st.button("保存列名策略修改", key="w_policy_save_columns"):
+                _persist_policy_page(
+                    cfg,
+                    _new_policy_dict(policy, columns=updated_columns),
+                    "更新列名策略",
+                )
+
+        add_cols = st.columns([3.0, 2.2, 1.4], vertical_alignment="bottom")
+        new_col_name = add_cols[0].text_input(
+            "新增列名",
+            key="w_policy_new_col_name",
+            placeholder="例如：手机号",
+        )
+        new_col_choice = add_cols[1].selectbox(
+            "新增列策略",
+            svc.GUI_KIND_CHOICES,
+            key="w_policy_new_col_kind",
+        )
+        if add_cols[2].button(
+            "添加列规则", key="w_policy_add_col", width="stretch"
+        ):
+            name = new_col_name.strip()
+            if not name:
+                st.session_state.policy_error = "请填写要新增的列名。"
+                st.rerun()
+            cols_copy = dict(policy.get("columns") or {})
+            cols_copy[name] = KIND_TO_CHOICE.get(new_col_choice, "keep")
+            _persist_policy_page(
+                cfg,
+                _new_policy_dict(policy, columns=cols_copy),
+                f"新增列规则：{name}",
+            )
+
+    # 3) per-sheet overrides ------------------------------------------------
+    with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">按工作表覆盖</div>'
+            '<div class="dm-muted">匹配指定工作表 + 列名；优先级最高，适合“明细B.地址”等特殊列。</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+        sheet_rules: list[tuple[str, str, str]] = []
+        for sheet, cols in sorted((policy.get("sheets") or {}).items()):
+            if not isinstance(cols, dict):
+                continue
+            for col, kind in sorted(cols.items()):
+                sheet_rules.append((str(sheet), str(col), str(kind)))
+        updated_sheets: dict[str, dict[str, str]] = {
+            sheet: dict(cols)
+            for sheet, cols in (policy.get("sheets") or {}).items()
+            if isinstance(cols, dict)
+        }
+        if not sheet_rules:
+            st.markdown(
+                '<div class="dm-muted" style="padding:4px 0 10px">暂无工作表级规则。</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            head = st.columns([2.4, 2.4, 2.0, 0.9], vertical_alignment="center")
+            for col, label in zip(
+                head, ["工作表", "列名", "策略", "操作"], strict=True
+            ):
+                col.markdown(
+                    f'<div class="dm-row-head">{_e(label)}</div>',
+                    unsafe_allow_html=True,
+                )
+            st.markdown('<div class="dm-rule"></div>', unsafe_allow_html=True)
+            for idx, (sheet, col, kind) in enumerate(sheet_rules):
+                cols = st.columns([2.4, 2.4, 2.0, 0.9], vertical_alignment="center")
+                cols[0].markdown(
+                    f'<div class="dm-row-name">{_e(sheet)}</div>',
+                    unsafe_allow_html=True,
+                )
+                cols[1].markdown(
+                    f'<div class="dm-muted">{_e(col)}</div>',
+                    unsafe_allow_html=True,
+                )
+                choices = list(svc.GUI_KIND_CHOICES)
+                cur_label = svc.kind_label(kind)
+                cur_idx = (
+                    choices.index(cur_label) if cur_label in choices else len(choices) - 1
+                )
+                selected = cols[2].selectbox(
+                    f"{sheet}.{col} 策略",
+                    choices,
+                    index=cur_idx,
+                    key=f"w_policy_sheet_{idx}",
+                    label_visibility="collapsed",
+                )
+                updated_sheets.setdefault(sheet, {})[col] = KIND_TO_CHOICE.get(
+                    selected, kind
+                )
+                if cols[3].button(
+                    "删除", key=f"w_policy_sheet_del_{idx}", width="stretch"
+                ):
+                    copy = {
+                        s: dict(cs)
+                        for s, cs in (policy.get("sheets") or {}).items()
+                        if isinstance(cs, dict)
+                    }
+                    if sheet in copy:
+                        copy[sheet].pop(col, None)
+                        if not copy[sheet]:
+                            copy.pop(sheet, None)
+                    _persist_policy_page(
+                        cfg,
+                        _new_policy_dict(policy, sheets=copy),
+                        f"删除工作表规则：{sheet}.{col}",
+                    )
+                if idx != len(sheet_rules) - 1:
+                    st.markdown('<div class="dm-rule"></div>', unsafe_allow_html=True)
+            if st.button("保存工作表策略修改", key="w_policy_save_sheets"):
+                _persist_policy_page(
+                    cfg,
+                    _new_policy_dict(policy, sheets=updated_sheets),
+                    "更新工作表策略",
+                )
+
+        add_sheet_cols = st.columns(
+            [2.4, 2.4, 2.0, 1.4], vertical_alignment="bottom"
+        )
+        new_sheet = add_sheet_cols[0].text_input(
+            "新增工作表", key="w_policy_new_sheet_name", placeholder="例如：明细B"
+        )
+        new_sheet_col = add_sheet_cols[1].text_input(
+            "新增列", key="w_policy_new_sheet_col", placeholder="例如：地址"
+        )
+        new_sheet_choice = add_sheet_cols[2].selectbox(
+            "新增策略", svc.GUI_KIND_CHOICES, key="w_policy_new_sheet_kind"
+        )
+        if add_sheet_cols[3].button(
+            "添加工作表规则", key="w_policy_add_sheet", width="stretch"
+        ):
+            sheet_name = new_sheet.strip()
+            col_name = new_sheet_col.strip()
+            if not sheet_name or not col_name:
+                st.session_state.policy_error = "请填写工作表名和列名。"
+                st.rerun()
+            copy = {
+                str(s): dict(cs)
+                for s, cs in (policy.get("sheets") or {}).items()
+                if isinstance(cs, dict)
+            }
+            copy.setdefault(sheet_name, {})[col_name] = KIND_TO_CHOICE.get(
+                new_sheet_choice, "keep"
+            )
+            _persist_policy_page(
+                cfg,
+                _new_policy_dict(policy, sheets=copy),
+                f"新增工作表规则：{sheet_name}.{col_name}",
+            )
+
+    # 4) import / export / reset -------------------------------------------
+    with st.container(border=True):
+        st.markdown(
+            '<div class="dm-section-title">导入 / 导出 / 重置</div>'
+            '<div class="dm-muted">导出当前默认策略配置留存；导入合法 YAML 后会立即保存并生效。</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="dm-rule-strong"></div>', unsafe_allow_html=True)
+        ecols = st.columns([1.5, 2.2, 1.2, 1.0], vertical_alignment="bottom")
+        ecols[0].download_button(
+            "下载策略配置 YAML",
+            data=svc.export_gui_policy_yaml(policy),
+            file_name="datamask_gui_policy.yaml",
+            mime=YAML_MIME,
+            key="w_policy_download",
+            width="stretch",
+        )
+        uploaded = ecols[1].file_uploader(
+            "导入策略配置 YAML",
+            type=["yaml", "yml"],
+            key="w_policy_import_file",
+            label_visibility="collapsed",
+        )
+        if ecols[2].button(
+            "导入并保存",
+            key="w_policy_import_apply",
+            disabled=uploaded is None,
+            width="stretch",
+        ):
+            try:
+                new_policy = svc.import_gui_policy_yaml(uploaded.getvalue(), cfg)
+            except svc.GuiError as exc:
+                st.session_state.policy_error = str(exc)
+                st.rerun()
+            else:
+                svc.record_gui_audit(
+                    cfg,
+                    "gui_policy_update",
+                    change="导入策略配置 YAML",
+                    path=str(svc.policy_store_path(cfg)),
+                    dtype_defaults=dict(new_policy.get("dtype_defaults") or {}),
+                    columns=len(new_policy.get("columns") or {}),
+                    sheets=len(new_policy.get("sheets") or {}),
+                )
+                st.session_state.policy_notice = "已导入并保存策略配置。"
+                st.session_state.policy_error = None
+                st.rerun()
+        if ecols[3].button(
+            "恢复系统默认",
+            key="w_policy_reset",
+            width="stretch",
+        ):
+            _persist_policy_page(
+                cfg, svc.default_gui_policy(), "恢复系统默认策略"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1948,9 +2948,19 @@ def main() -> None:
         step = 1
         st.session_state.step = 1
 
-    mode = _render_sidebar(step, source is not None)
+    mode = _render_sidebar()
     if mode == "还原":
-        _render_restore_page()
+        _render_restore_page(cfg)
+        return
+    if mode == "审计":
+        _render_audit_page(cfg)
+        return
+    if mode == "策略":
+        _render_policy_page(cfg)
+        return
+
+    if st.session_state.get("doc_source"):
+        _render_document_page(cfg)
         return
 
     _render_change_confirm()

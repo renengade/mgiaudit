@@ -4,13 +4,11 @@ Unlike :func:`vault_tool.unmask_workbook`, which only replaces ``⟦T:...⟧``
 tokens in reports, this module also inverts the reversible column transforms
 saved in the vault:
 
+Supported strategies (all reversible):
+
 * ``token`` / ``text_redact`` -> replace tokens with original text;
 * ``affine`` / ``scale`` -> ``(v - b) / a`` or ``v / a``;
 * ``date_shift`` -> subtract the saved day delta.
-
-Irreversible strategies (``bucket``, ``drop``, ``redact``,
-``hash_nonreversible``, ``format_token``) are left untouched and reported by
-the caller from the run metadata.
 """
 
 from __future__ import annotations

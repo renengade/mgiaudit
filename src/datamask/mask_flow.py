@@ -11,6 +11,7 @@ CLI entry point: ``main.py --mode inspect|mask|interactive|analyze``.
 from __future__ import annotations
 
 import copy
+import io
 import os
 import secrets
 from collections.abc import Callable
@@ -36,9 +37,7 @@ VALID_KINDS = (
     "affine",
     "scale",
     "date_shift",
-    "bucket",
     "text_redact",
-    "drop",
 )
 
 KIND_ALIASES = {
@@ -55,58 +54,32 @@ KIND_ALIASES = {
     "date_shift": "date_shift",
     "date-shift": "date_shift",
     "日期": "date_shift",
-    "bucket": "bucket",
-    "分桶": "bucket",
     "text": "text_redact",
     "text_redact": "text_redact",
     "text-redact": "text_redact",
-    "redact": "text_redact",
-    "drop": "drop",
-    "删除": "drop",
-    "移除": "drop",
     "auto": "auto",
     "自动": "auto",
 }
 
-TOKEN_TYPES = (
-    "person",
-    "phone",
-    "email",
-    "id",
-    "address",
-    "company",
-    "category",
-    "vehicle_plate",
-    "passport",
-    "wxid",
-    "generic",
-)
-
 HELP_TEXT = """\
 命令（当前工作表生效；列序号见上方表格）：
   keep <列>             不脱敏（保留原样）
-  token <列> [类型]     一致性 Token；类型: person/phone/email/id/address/
-                        company/category/vehicle_plate/passport/wxid/generic
+  token <列>            一致性 Token
   affine <列>           数值仿射 a*x+b（仅预览脱敏，本地执行用真值）
   scale <列>            数值比例 a*x（仅预览脱敏，本地执行用真值）
   date <列>             日期整体平移（仅预览脱敏，本地执行用真值）
-  bucket <列>           分桶泛化
   text <列>             文本内嵌 PII 替换
-  drop <列>             整列移除
-  auto <列>             恢复自动识别
+  auto <列>             恢复按数据类型的系统建议
   reset [all]           撤销修改，恢复初始建议
   sheet <名称或序号>    切换当前工作表
   show                  显示当前策略
   done（或直接回车）   进入确认并执行脱敏
   quit                  取消退出，不生成文件
 
-说明：redact / hash_nonreversible / format_token 三种策略只能在 --policy
-的 YAML 中配置（见 config.yaml 注释），交互命令不开放。
-
 <列> 支持：序号、区间（如 1,3-5）、列名，或 all。例如：
   keep 1,3-5
-  token 16 person
-  drop 备注
+  token 16
+  text 备注
 """
 
 
@@ -199,9 +172,7 @@ def inspect_headers(
     return result
 
 
-def _format_policy(kind: str, ptype: str) -> str:
-    if kind == "token":
-        return f"token/{ptype}"
+def _format_policy(kind: str) -> str:
     return kind
 
 
@@ -211,7 +182,6 @@ def _display_table(sheet_info: dict[str, Any], policies: dict[str, dict]) -> str
         name = col["name"]
         policy = policies[name]
         kind = policy["kind"]
-        ptype = policy.get("type", "generic")
         rows.append(
             {
                 "#": col["index"],
@@ -219,7 +189,7 @@ def _display_table(sheet_info: dict[str, Any], policies: dict[str, dict]) -> str
                 "类型": col["dtype"],
                 "非空": col["non_null"],
                 "唯一值": col["unique"],
-                "策略": _format_policy(kind, ptype),
+                "策略": _format_policy(kind),
                 "说明": KIND_DESC.get(kind, kind),
             }
         )
@@ -388,40 +358,22 @@ def _apply_command(
                 }
         return active, False, False
 
-    # Editing commands: <kind> <selector> [token_type]
+    # Editing commands: <kind> <selector>
     kind = parse_kind(command)
     if not args:
-        raise ValueError(f"用法：{command} <列> [token 类型]")
-    if kind == "token":
-        # token <selector> [type]: a trailing token-type word is optional.
-        if len(args) >= 2 and args[-1].lower() in TOKEN_TYPES:
-            token_type = args[-1].lower()
-            selector_args = args[:-1]
-        else:
-            token_type = None
-            selector_args = args
-    else:
-        token_type = None
-        selector_args = args
-    targets = _parse_selector(selector_args, columns)
+        raise ValueError(f"用法：{command} <列>")
+    targets = _parse_selector(args, columns)
     for name in targets:
-        previous = state[name]
-        if kind == "token":
-            ptype = token_type or (
-                previous.get("type") if previous.get("kind") == "token" else "generic"
-            )
-            state[name] = {"kind": "token", "type": ptype, "note": ""}
-        elif kind == "auto":
+        if kind == "auto":
             # Restore the auto-suggested policy for that column.
             origin = next(c for c in columns if c["name"] == name)
             state[name] = {
                 "kind": origin["kind"],
-                "type": origin["type"],
+                "type": "generic",
                 "note": origin["note"],
             }
         else:
-            ptype = "text" if kind == "text_redact" else "generic"
-            state[name] = {"kind": kind, "type": ptype, "note": ""}
+            state[name] = {"kind": kind, "type": "generic", "note": ""}
     return active, False, False
 
 
@@ -490,10 +442,9 @@ def confirm_execution(
         for col in info["columns"]:
             policy = states[sheet_name][col["name"]]
             kind = policy["kind"]
-            ptype = policy.get("type", "generic")
             lines.append(
                 f"  {col['index']:>3}. {col['name']}: "
-                f"{_format_policy(kind, ptype)} — {KIND_DESC.get(kind, kind)}"
+                f"{_format_policy(kind)} — {KIND_DESC.get(kind, kind)}"
             )
     output_fn("\n".join(lines))
     try:
@@ -519,10 +470,7 @@ def _policy_columns(
         columns: dict[str, dict[str, Any]] = {}
         for col_name, policy in per_col.items():
             kind = policy.get("kind", "keep")
-            entry: dict[str, Any] = {"kind": kind}
-            if kind in {"token", "text_redact", "auto"}:
-                entry["type"] = policy.get("type", "generic")
-            columns[col_name] = entry
+            columns[col_name] = {"kind": kind}
         nested[sheet_name] = columns
     return nested
 
@@ -616,6 +564,27 @@ def _unique_sheet_name(name: str, used: set[str], reserved: set[str]) -> str:
         candidate = fit(name, f"_{n}")
     used.add(candidate)
     return candidate
+
+
+def convert_xls_to_xlsx(data: bytes) -> bytes:
+    """把旧版 .xls 工作簿转换为 .xlsx（内存内完成，保留全部工作表）。
+
+    说明：.xls 的公式与部分格式不会保留；输出统一为 .xlsx 后复用现有
+    Excel 脱敏 / vault / 还原流程。
+    """
+    if not data:
+        raise ValueError("文件内容为空。")
+    buf_in = io.BytesIO(data)
+    try:
+        frames = pd.read_excel(buf_in, sheet_name=None, engine="xlrd")
+    except Exception as exc:
+        raise ValueError(f"无法读取 .xls 工作簿：{exc}") from exc
+    buf_out = io.BytesIO()
+    with pd.ExcelWriter(buf_out, engine="openpyxl") as writer:
+        for name, frame in frames.items():
+            sheet_name = str(name)[:31] or "Sheet1"
+            frame.to_excel(writer, sheet_name=sheet_name, index=False)
+    return buf_out.getvalue()
 
 
 def mask_workbook(

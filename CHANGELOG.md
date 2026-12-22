@@ -6,21 +6,77 @@
 
 ### Added
 
-- **左侧导航栏（桌面 Agent 布局）**：品牌、脱敏/还原切换与三步流程指示收敛到左侧
-  sidebar，移除原顶部卡片式菜单与顶部大标题；侧栏展开/收起时宽度与主内容区平滑过渡
-  （300ms）。GitHub 图标固定在右上角菜单（⋮）左侧（与设置保持间距、层级高于 header
-  可正常点击跳转），浅色主题为黑色图标，侧栏不再显示“本地运行”徽标。
+- **Docker 轻量部署（参考 Memos）**：新增 `Dockerfile`、`docker-compose.yml`、
+  `docker/entrypoint.py`、`scripts/docker-up.sh`、`.dockerignore`。
+  - 基于 `python:3.12-slim`，镜像内置工作台、`python-docx`/`pymupdf`/`xlrd` 与
+    RapidOCR PP-OCRv6（`.[ocr]` extra）；
+  - 单数据目录 `/data` 持久化：首次启动自动生成 `config.yaml`、复制 `rules.py`，
+    并集中存放 `keys/master.key`、`gui_runs/`、`audit.jsonl`、`gui_policy.yaml`；
+  - 入口脚本修正挂载目录属主后降到非 root 用户（默认 `10001:10001`，可用
+    `DATAMASK_UID/GID` 覆盖）；默认仅映射 `127.0.0.1:8501`；
+  - `restart: unless-stopped` 自动重启，内置 Streamlit 健康检查，`init: true` +
+    SIGTERM 优雅退出；`web_launcher` 新增 `DATAMASK_WEB_ADDRESS`（容器内为 `0.0.0.0`）。
+- **Word/PDF/老版 Excel 脱敏**：新增 `.docx` / `.pdf` 文档脱敏与 `.xls` 支持。
+  - Word（`.docx`）：用户指定字段（如 “A公司”）后，在正文、表格（含嵌套）、页眉页脚
+    的原文位置替换为一致性 Token（`⟦T:…⟧`，可还原）或等长 `▇` 打码（不可还原），
+    跨 run 文本先合并定位再分段写回，尽量保留原样式；
+  - PDF：使用 PyMuPDF 真实 redaction（永久删除原文并在原位置写回 ASCII Token
+    `[T:…]`），仅支持文本层 PDF；
+  - `.xls`：自动转换为 `.xlsx` 后复用现有 Excel 脱敏 / vault / 还原流程，输出为
+    `.xlsx`（公式与部分格式不保留）；`.doc` 暂不支持并提示另存；
+  - 自动识别手机号 / 证件号 / 邮箱等候选字段供勾选；文档脱敏同样写入本机加密 vault、
+    审计日志（含 `file_type`）并可在“还原”页一键还原（`<名称>_restored.docx/pdf`）；
+  - 生成时自动并入“新增字段内容”输入框中的待添加字段（不必先点“添加字段”）；
+    字段 0 命中时拒绝生成并提示；无文本层（扫描版/图片型 PDF）在页面明确警告并禁止生成；
+  - 新增依赖 `python-docx`、`pymupdf`（锁定 `<2`，避免 2.x 引入的 onnxruntime 依赖）、
+    `xlrd`。
+- **扫描版 PDF 自动 OCR（PP-OCRv6）**：PDF 无文本层时自动渲染页面并调用独立 OCR worker
+  （`.ocr-venv`，Python 3.12 + RapidOCR 3.10 / onnxruntime，PP-OCRv6 small 中英文模型）识别
+  文字与行框；结果按内容哈希在内存缓存；字段按 OCR 行框映射回 PDF 坐标，redaction 时同时
+  擦除底层扫描图像区域，再在适合字号单行写入 Token（避免 PyMuPDF 自动缩字导致 Token 丢失）；
+  无文本且 OCR 无结果时明确提示并禁止生成；审计记录 `ocr_used`；新增 `tests/test_doc_ocr.py`
+  与 GUI 扫描 PDF 流程测试。OCR Python 可用 `DATAMASK_OCR_PYTHON` 覆盖。
+- **左侧导航栏（桌面 Agent 布局）**：品牌与模块切换收敛到左侧 sidebar，移除原顶部
+  卡片式菜单、顶部大标题以及侧栏“流程”步骤块；导航提供“脱敏 / 还原 / 审计 / 策略”
+  四个模块，侧栏展开/收起时宽度与主内容区平滑过渡（300ms）。GitHub 图标固定在右上角
+  菜单（⋮）左侧（与设置保持间距、层级高于 header 可正常点击跳转），浅色主题为黑色图标，
+  侧栏不再显示“本地运行”徽标。
+- **审计模块**：新增“审计”页，展示本机操作日志并支持按类型筛选、关键字搜索及下载
+  JSONL。GUI 的脱敏生成、还原副本、还原处理后表、删除记录与策略配置变更都会追加写入
+  `audit.log_file`（默认 `output/audit.jsonl`），仅记录时间、对象、数量、哈希等元数据，
+  不包含原始单元格值。
+- **策略模块**：新增“策略”页，可自主配置数据类型默认策略（日期/数值/文本）、按列名
+  全局覆盖、按工作表+列名覆盖，优先级为工作表规则 > 列名规则 > 数据类型默认；支持 YAML
+  导入导出与恢复系统默认，保存到 `output/gui_policy.yaml`（可用
+  `DATAMASK_GUI_POLICY_FILE` 覆盖路径），新上传/读取数据时生效。
 - **界面中文化**：注入脚本将 Streamlit 内置设置菜单（跟随系统/浅色/深色、重新运行、
   清除缓存、打印、录制屏幕、关于等）及文件上传区文案翻译为中文。
+- **英文文件后缀**：脱敏副本默认 `<名称>_masked.xlsx`、策略 `<名称>_masked_policy.yaml`、
+  还原文件 `<名称>_restored.xlsx`（CLI `mask` 与交互式策略保存同步）。
+- **右上角图标对齐**：固定菜单按钮与 GitHub 图标的顶部/尺寸（同为 34px 高，垂直居中
+  同一基线），解决三点设置与 GitHub 图标不在同一水平线的问题。
 - **深色主题**：`.streamlit/config.toml` 配置独立的 `[theme.light]` / `[theme.dark]`
   配色（含 sidebar），界面按 `st.context.theme` 自动切换整套 CSS 变量；默认使用浅色
   主题（首次访问自动写入浅色偏好），可在右上角 Streamlit 菜单（⋮）中切换
   Light / Dark / System；暗色配色采用中性深灰。
-- **默认数据类型不脱敏**：GUI 默认策略仅对识别出的敏感列（Token 类、文本内嵌 PII、
-  显式 drop）预选脱敏；日期、数值、分类等数据类型列默认保留原值（`gui_service.
-  gui_default_policy`），仍可在策略表中手动改为脱敏。
+- **系统建议只看数据类型**：`gui_service.gui_default_policy` / `masker` 自动建议统一为
+  日期 → 日期平移（`date_shift`）、文本 → 一致性 Token（`token`）、数值 → 保留原值
+  （`keep`），并移除 GUI 与交互式配置中的 Token 子类型（姓名/手机号等）判断与选择列，
+  `token` 统一使用 `generic`；导入 YAML 中的 `type` 字段不再生效。
 - **策略表真实数据示例**：每列展示一个真实原值（仅本机页面），不再显示“第 N 行”行号
   与来源行说明。
+- **处理后表格按可逆策略映射还原**：还原页新增“还原处理后的表（按 Token 与列参数映射）”，
+  支持上传经过分类汇总/筛选/透视/二次加工后的任意 `.xlsx`；自动扫描 Token 并按命中数推荐
+  对应脱敏记录（可选记录），还原所有工作表中的 Token（`token`/`text_redact`），同时按
+  vault 参数反推可匹配的数值列（`affine`/`scale`）和日期列（`date_shift`）——同工作表名
+  直接匹配；重命名/汇总表按列名全局匹配，仅在参数一致时自动还原，歧义列跳过并提示。
+  未匹配 Token 原样保留并提示。服务层新增 `scan_processed_workbook`、
+  `match_runs_for_tokens`、`match_runs_for_workbook`、`restore_processed_workbook`。
+- **删除不可逆脱敏策略**：移除 `bucket`、`drop`、`redact`、`hash_nonreversible`、
+  `format_token`，仅保留全部可还原的 `token`、`text_redact`、`affine`、`scale`、
+  `date_shift`、`keep`；GUI 下拉、交互命令、策略导入、配置示例与文档同步精简，
+  `config.yaml` 中示例证件号列改为 `token`，`config_business.yaml` 年龄改为 `affine`、
+  证件号改为 `token`。
 
 ### Changed
 
@@ -28,7 +84,8 @@
   预览与导出」更新。
 - 恢复各板块、卡片与表格行之间的宽松留白，避免内容堆叠；「导入已有策略 YAML」与
   「批量设置所选列」并排展示，减少纵向占用。
-- 原「系统建议」列对数据类型列显示为保留原值，修改策略的“已修改”标记以该默认值为基准。
+- 「系统建议」列随数据类型显示日期平移 / 一致性 Token / 保留原值；“已修改”标记以该
+  默认建议为基准，不再比较 Token 子类型。
 
 ## [0.4.0] - 2026-12-18
 

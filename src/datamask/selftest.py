@@ -74,8 +74,9 @@ def main() -> None:
     # Per-sheet column policies
     assert masker_a.policies["数值A"].kind == "scale"
     assert masker_b.policies["数值A"].kind == "affine"
-    assert masker_b.policies["证件号"].kind == "drop"
-    assert "证件号" not in preview_b.columns
+    assert masker_b.policies["证件号"].kind == "token"
+    assert "证件号" in preview_b.columns
+    assert str(preview_b["证件号"].iloc[0]).startswith("⟦T:")
     assert masker_b.policies["地址"].kind == "token"
     assert masker_a.settings["sample_rows"] == 25
     assert masker_b.settings["sample_rows"] == 30
@@ -193,43 +194,6 @@ def main() -> None:
     assert bad_date_masker.policies["日期"].kind == "token"
     assert "退化为 Token" in bad_date_masker.policies["日期"].note
 
-    # New strategies: redact / hash_nonreversible / format_token / configurable bucket.
-    extra_cfg = {
-        "masking": {
-            "columns": {
-                "手机号": {
-                    "kind": "format_token",
-                    "type": "phone",
-                    "params": {"keep_prefix": 3, "keep_suffix": 4},
-                },
-                "编号": {"kind": "hash_nonreversible", "type": "id"},
-                "备注2": {"kind": "redact", "params": {"mask": "***"}},
-                "金额": {"kind": "bucket", "params": {"step": 100}},
-                "分数": {"kind": "bucket", "params": {"quantiles": 4}},
-            }
-        }
-    }
-    extra_df = pd.DataFrame(
-        {
-            "手机号": ["13800138000", "13912345678"],
-            "编号": ["A1001", "A1002"],
-            "备注2": ["x", "y"],
-            "金额": [10, 250],
-            "分数": [1, 2],
-        }
-    )
-    extra_masker = Masker(extra_cfg, salt="extra-salt")
-    extra_preview, _, _ = extra_masker.build(extra_df)
-    assert extra_preview["手机号"].str[:3].tolist() == ["138", "139"]
-    assert extra_preview["手机号"].str[-4:].tolist() == ["8000", "5678"]
-    assert extra_preview["编号"].str.startswith("⟦H:").all()
-    assert set(extra_preview["备注2"]) == {"***"}
-    assert not any("⟦H:" in k for k in extra_masker.tokens)
-    assert extra_masker.policies["金额"].kind == "bucket"
-    assert (
-        extra_masker.policy_summary()["风险级别"].isin(["L1", "L2", "L3", "L4"]).all()
-    )
-
     # Result sharing must scale small aggregates too (no magnitude heuristic),
     # while counts/ranks stay exact and explicit exceptions stay real.
     small_result = pd.DataFrame(
@@ -341,8 +305,8 @@ def main() -> None:
     assert "mean=" not in prompt_a and "min=" not in prompt_a
     # All model-visible data is wrapped in an unguessable delimiter.
     assert "<DATA_" in prompt_a and "</DATA_" in prompt_a
-    # A dropped column must not leak even its name/metadata.
-    assert "证件号" not in result["sheets"]["明细B"]["prompt"]
+    # ID columns are tokenized in every sheet (all supported strategies are reversible).
+    assert str(df_b["证件号"].iloc[0]) not in result["sheets"]["明细B"]["prompt"]
     # Numeric sharing is explicit, not magnitude-based.
     share_meta_a = result["sheets"]["明细A"]["share_meta"]
     assert "合计" in share_meta_a["scaled_columns"]
@@ -368,7 +332,7 @@ def main() -> None:
         (policies["工作表"].astype(str) == "明细B")
         & (policies["列名"].astype(str) == "证件号")
     ]
-    assert len(b_policy) == 1 and b_policy.iloc[0]["脱敏方式"] == "drop"
+    assert len(b_policy) == 1 and b_policy.iloc[0]["脱敏方式"] == "token"
 
     summary = pd.read_excel(out, sheet_name="分析结论")
     assert set(summary["工作表"].astype(str)) == {"明细A", "明细B"}

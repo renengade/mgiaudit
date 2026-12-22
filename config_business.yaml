@@ -55,10 +55,7 @@ masking:
     成本: {kind: affine}
     折扣率: {kind: scale}
     退款金额: {kind: affine}
-    客户年龄:
-      kind: bucket
-      params:
-        bins: [0, 18, 25, 35, 45, 55, 65, 100]
+    客户年龄: {kind: affine}
     客户备注: {kind: text_redact, type: text}
     处理时长小时: {kind: affine}
     赔付金额: {kind: affine}
@@ -72,8 +69,8 @@ masking:
     售后工单:
       sample_rows: 25
       columns:
-        # 售后工单不需要证件号，整列移除（含列名元数据）
-        证件号: {kind: drop}
+        # 售后工单证件号使用一致性 Token（可还原）
+        证件号: {kind: token, type: id}
     会员台账:
       sample_rows: 25
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import os
 import tempfile
@@ -14,7 +15,6 @@ import pandas as pd
 import yaml
 
 import datamask.gui_service as svc
-from datamask.mask_flow import TOKEN_TYPES
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -30,11 +30,22 @@ class GuiServiceTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="datamask-gui-service-test-")
         self._old_env = {
             key: os.environ.get(key)
-            for key in ("DATAMASK_GUI_RUNS_DIR", "DATAMASK_GUI_KEY_PATH")
+            for key in (
+                "DATAMASK_GUI_RUNS_DIR",
+                "DATAMASK_GUI_KEY_PATH",
+                "DATAMASK_GUI_AUDIT_LOG",
+                "DATAMASK_GUI_POLICY_FILE",
+            )
         }
         os.environ["DATAMASK_GUI_RUNS_DIR"] = str(Path(self._tmp.name) / "runs")
         os.environ["DATAMASK_GUI_KEY_PATH"] = str(
             Path(self._tmp.name) / "keys" / "master.key"
+        )
+        os.environ["DATAMASK_GUI_AUDIT_LOG"] = str(
+            Path(self._tmp.name) / "audit.jsonl"
+        )
+        os.environ["DATAMASK_GUI_POLICY_FILE"] = str(
+            Path(self._tmp.name) / "gui_policy.yaml"
         )
         self.selected_infos = copy.deepcopy(self.infos)
         self.states = svc.initial_states(self.selected_infos)
@@ -67,42 +78,30 @@ class GuiServiceTests(unittest.TestCase):
 
     def test_inspect_suggestions_and_labels(self) -> None:
         self.assertEqual([i["sheet"] for i in self.infos], ["明细A", "明细B"])
-        self.assertEqual(
-            (
-                self._find_col("明细A", "姓名")["kind"],
-                self._find_col("明细A", "姓名")["type"],
-            ),
-            ("token", "person"),
-        )
-        # GUI default: data-type columns stay unmasked (keep), PII stays masked.
-        self.assertEqual(self._find_col("明细A", "日期")["kind"], "keep")
-        self.assertEqual(self._find_col("明细A", "数值A")["kind"], "keep")
-        self.assertEqual(self._find_col("明细A", "类别")["kind"], "keep")
-        self.assertEqual(self._find_col("明细B", "证件号")["kind"], "drop")
-        self.assertEqual(self._find_col("明细A", "备注")["kind"], "text_redact")
+        # 系统建议只按数据类型：文本→一致性 Token（不再区分 Token 子类型）。
+        for name in ("姓名", "手机号", "证件号", "地址", "类别", "备注"):
+            col = self._find_col("明细A", name)
+            self.assertEqual((col["kind"], col["type"]), ("token", "generic"), name)
+            self.assertEqual(self._find_col("明细B", name)["kind"], "token")
+        # 日期→日期平移，数值→保留原值。
+        self.assertEqual(self._find_col("明细A", "日期")["kind"], "date_shift")
+        for name in ("数值A", "数值B", "数量", "比率"):
+            self.assertEqual(self._find_col("明细A", name)["kind"], "keep", name)
+            self.assertEqual(self._find_col("明细B", name)["kind"], "keep", name)
         self.assertEqual(self.states["明细A"]["姓名"]["kind"], "token")
-        self.assertEqual(self.states["明细A"]["日期"]["kind"], "keep")
-        self.assertEqual(self.states["明细B"]["证件号"]["kind"], "drop")
+        self.assertEqual(self.states["明细A"]["日期"]["kind"], "date_shift")
+        self.assertEqual(self.states["明细B"]["证件号"]["kind"], "token")
         self.assertEqual(
-            svc.gui_default_policy({"kind": "date_shift", "type": "generic"}),
-            ("keep", "generic"),
+            svc.gui_default_policy({"dtype": "datetime64[ns]"}),
+            "date_shift",
         )
-        self.assertEqual(
-            svc.gui_default_policy({"kind": "token", "type": "category"}),
-            ("keep", "generic"),
-        )
-        self.assertEqual(
-            svc.gui_default_policy({"kind": "token", "type": "phone"}),
-            ("token", "phone"),
-        )
+        self.assertEqual(svc.gui_default_policy({"dtype": "object"}), "token")
+        self.assertEqual(svc.gui_default_policy({"dtype": "float64"}), "keep")
         self.assertEqual(svc.kind_label("token"), "一致性 Token")
-        self.assertEqual(svc.token_type_label("phone"), "手机号")
-        self.assertEqual(svc.token_type_from_label("手机号"), "phone")
-        self.assertEqual(svc.policy_label("token", "person"), "Token · 姓名")
-        self.assertEqual(svc.policy_label("drop"), "整列移除")
+        self.assertEqual(svc.policy_label("token"), "一致性 Token")
+        self.assertEqual(svc.policy_label("keep"), "保留原值")
         self.assertEqual(svc.GUI_KIND_ORDER[-1], "keep")
         self.assertEqual(len(svc.GUI_KIND_CHOICES), len(svc.GUI_KIND_ORDER))
-        self.assertEqual(set(svc.GUI_TOKEN_TYPES), set(TOKEN_TYPES))
 
     def test_inspect_returns_one_real_sample_row(self) -> None:
         info = next(i for i in self.infos if i["sheet"] == "明细A")
@@ -159,7 +158,7 @@ class GuiServiceTests(unittest.TestCase):
     def test_modified_flags_follow_suggestions(self) -> None:
         col = self._find_col("明细A", "手机号")
         self.assertFalse(svc.is_policy_modified(col, self.states["明细A"]["手机号"]))
-        changed = {"kind": "token", "type": "generic", "note": ""}
+        changed = {"kind": "keep", "type": "generic", "note": ""}
         self.assertTrue(svc.is_policy_modified(col, changed))
         self.assertFalse(
             svc.is_policy_modified(
@@ -182,19 +181,32 @@ class GuiServiceTests(unittest.TestCase):
             "员工名册.XLSX",
         )
         self.assertEqual(
-            svc.default_output_name("员工名册.xlsx"), "员工名册_脱敏后.xlsx"
+            svc.default_output_name("员工名册.xlsx"), "员工名册_masked.xlsx"
         )
         self.assertEqual(
-            svc.validate_output_name("员工名册_脱敏后.xlsx", "员工名册.xlsx"),
-            "员工名册_脱敏后.xlsx",
+            svc.validate_output_name("员工名册_masked.xlsx", "员工名册.xlsx"),
+            "员工名册_masked.xlsx",
         )
         self.assertEqual(
-            svc.default_policy_name("员工名册_脱敏后.xlsx"),
-            "员工名册_脱敏后_策略.yaml",
+            svc.default_policy_name("员工名册_masked.xlsx"),
+            "员工名册_masked_policy.yaml",
         )
-        for bad in ("a.xls", "a.xlsm", "a.csv", "a.xlsx.exe", ""):
+        for bad in ("a.xlsm", "a.csv", "a.xlsx.exe", "", "a.doc"):
             with self.assertRaises(svc.GuiError):
                 svc.validate_source_filename(bad)
+        # Word/PDF/xls 现在是合法上传类型；.xls 输出统一为 .xlsx。
+        self.assertEqual(svc.validate_source_filename("合同.docx"), "合同.docx")
+        self.assertEqual(svc.validate_source_filename("报告.PDF"), "报告.PDF")
+        self.assertEqual(svc.source_kind("a.xlsx"), "excel")
+        self.assertEqual(svc.source_kind("a.xls"), "excel")
+        self.assertEqual(svc.source_kind("a.docx"), "word")
+        self.assertEqual(svc.source_kind("a.pdf"), "pdf")
+        self.assertEqual(svc.default_output_name("合同.docx"), "合同_masked.docx")
+        self.assertEqual(svc.default_output_name("报告.pdf"), "报告_masked.pdf")
+        self.assertEqual(svc.default_output_name("旧表.xls"), "旧表_masked.xlsx")
+        self.assertEqual(svc.default_restore_name("合同.docx"), "合同_restored.docx")
+        with self.assertRaises(svc.GuiError):
+            svc.validate_output_name("旧表_masked.xls", "旧表.xls")
         for bad in (
             "员工名册.xlsx",  # same as source, case-insensitively
             "员工名册.XLSX",
@@ -213,23 +225,17 @@ class GuiServiceTests(unittest.TestCase):
     def test_validation_accepts_default_suggestions(self) -> None:
         svc.validate_states(self.selected_infos, self.states)
         counts = svc.count_policies(self.selected_infos, self.states)
-        self.assertEqual(counts["token"], 7)
-        self.assertEqual(counts["drop"], 1)
-        self.assertEqual(counts["text_redact"], 2)
-        self.assertEqual(counts["keep"], 12)
+        self.assertEqual(counts["token"], 12)
+        self.assertEqual(counts["date_shift"], 2)
+        self.assertEqual(counts["keep"], 8)
         self.assertEqual(sum(counts.values()), 22)
 
-    def test_validation_blocks_bad_kinds_types_and_dtypes(self) -> None:
+    def test_validation_blocks_bad_kinds_and_dtypes(self) -> None:
         states = copy.deepcopy(self.states)
         states["明细A"]["姓名"]["kind"] = "encrypt"
         with self.assertRaises(svc.PolicyValidationError) as ctx:
             svc.validate_states(self.selected_infos, states)
         self.assertTrue(any("不支持的脱敏策略" in p for p in ctx.exception.problems))
-
-        states = copy.deepcopy(self.states)
-        states["明细A"]["姓名"]["type"] = "unknown"
-        with self.assertRaises(svc.PolicyValidationError):
-            svc.validate_states(self.selected_infos, states)
 
         states = copy.deepcopy(self.states)
         states["明细A"]["日期"] = {"kind": "affine", "type": "generic", "note": ""}
@@ -262,19 +268,15 @@ class GuiServiceTests(unittest.TestCase):
         states = copy.deepcopy(self.states)
         svc.validate_states(info, states)
 
-    def test_validation_blocks_dropping_every_column(self) -> None:
-        states = copy.deepcopy(self.states)
-        for name in states["明细B"]:
-            states["明细B"][name] = {"kind": "drop", "type": "generic", "note": ""}
-        with self.assertRaises(svc.PolicyValidationError) as ctx:
-            svc.validate_states(self.selected_infos, states)
-        self.assertTrue(
-            any("所有列都被设为整列移除" in p for p in ctx.exception.problems)
-        )
-        # Only the broken sheet is blocked; validating it alone still fails.
-        only_b = [i for i in self.selected_infos if i["sheet"] == "明细B"]
-        with self.assertRaises(svc.PolicyValidationError):
-            svc.validate_states(only_b, states)
+    def test_validation_rejects_removed_irreversible_kinds(self) -> None:
+        for kind in ("drop", "bucket", "redact", "hash_nonreversible", "format_token"):
+            states = copy.deepcopy(self.states)
+            states["明细A"]["姓名"] = {"kind": kind, "type": "generic", "note": ""}
+            with self.assertRaises(svc.PolicyValidationError) as ctx:
+                svc.validate_states(self.selected_infos, states)
+            self.assertTrue(
+                any("不支持的脱敏策略" in p for p in ctx.exception.problems)
+            )
 
     def test_validation_requires_a_sheet(self) -> None:
         with self.assertRaises(svc.PolicyValidationError):
@@ -284,21 +286,16 @@ class GuiServiceTests(unittest.TestCase):
 
     def test_generate_returns_consistent_workbook_and_preview(self) -> None:
         artifact = self._generate()
-        self.assertEqual(artifact.output_name, "示例数据_脱敏后.xlsx")
+        self.assertEqual(artifact.output_name, "示例数据_masked.xlsx")
         self.assertEqual(artifact.preview_row_counts, {"明细A": 180, "明细B": 150})
         self.assertEqual(artifact.sheet_rows, {"明细A": 180, "明细B": 150})
-        self.assertIn(("明细B", "证件号"), artifact.dropped_columns)
         self.assertEqual(
             set(artifact.kept_columns),
             {
-                ("明细A", "类别"),
-                ("明细A", "日期"),
                 ("明细A", "数值A"),
                 ("明细A", "数值B"),
                 ("明细A", "数量"),
                 ("明细A", "比率"),
-                ("明细B", "类别"),
-                ("明细B", "日期"),
                 ("明细B", "数值A"),
                 ("明细B", "数值B"),
                 ("明细B", "数量"),
@@ -325,14 +322,15 @@ class GuiServiceTests(unittest.TestCase):
             str(artifact.originals_samples["明细A"]["姓名"].iloc[0]),
         )
 
-        # Dropped columns are absent from the preview but still visible in the
-        # explicit original-comparison sample.
+        # ID columns are tokenized everywhere (no irreversible drop strategy).
         sample_b = artifact.preview_samples["明细B"]
-        self.assertNotIn("证件号", sample_b.columns)
-        self.assertIn("证件号", artifact.originals_samples["明细B"].columns)
+        self.assertIn("证件号", sample_b.columns)
+        self.assertTrue(sample_b["证件号"].astype(str).str.startswith("⟦T:").all())
         stats_b = {row["name"]: row for row in artifact.column_stats["明细B"]}
-        self.assertTrue(stats_b["证件号"]["removed"])
-        self.assertIsNone(stats_b["证件号"]["masked_non_null"])
+        self.assertNotIn("removed", stats_b["证件号"])
+        self.assertEqual(
+            stats_b["证件号"]["masked_non_null"], stats_b["证件号"]["original_non_null"]
+        )
 
     def test_generate_keeps_token_consistency_across_sheets(self) -> None:
         artifact = self._generate()
@@ -383,7 +381,7 @@ class GuiServiceTests(unittest.TestCase):
             )
         bad = copy.deepcopy(self.states)
         for name in bad["明细A"]:
-            bad["明细A"][name] = {"kind": "drop", "type": "generic", "note": ""}
+            bad["明细A"][name] = {"kind": "encrypt", "type": "generic", "note": ""}
         with self.assertRaises(svc.PolicyValidationError):
             svc.generate_masked_workbook(
                 self.demo,
@@ -400,7 +398,6 @@ class GuiServiceTests(unittest.TestCase):
         artifact = self._generate()
         self.assertIsNotNone(artifact.run_id)
         self.assertTrue(artifact.restore_available)
-        self.assertIn(("明细B", "证件号", "drop"), artifact.irreversible_columns)
 
         run_dir = Path(os.environ["DATAMASK_GUI_RUNS_DIR"]) / artifact.run_id
         self.assertTrue((run_dir / "masked.xlsx").is_file())
@@ -413,19 +410,17 @@ class GuiServiceTests(unittest.TestCase):
         self.assertEqual([r.run_id for r in runs], [artifact.run_id])
         record = runs[0]
         self.assertEqual(record.source_filename, "示例数据.xlsx")
-        self.assertEqual(record.masked_filename, "示例数据_脱敏后.xlsx")
+        self.assertEqual(record.masked_filename, "示例数据_masked.xlsx")
         self.assertEqual(record.sheets, ["明细A", "明细B"])
         self.assertEqual(record.rows, 330)
         self.assertEqual(record.columns, 22)
-        self.assertEqual(record.restorable_count, 9)
-        self.assertEqual(record.irreversible, [("明细B", "证件号", "drop")])
+        self.assertEqual(record.restorable_count, 14)
 
         result = svc.restore_run(artifact.run_id)
         self.assertEqual(result.run_id, artifact.run_id)
-        self.assertEqual(result.suggested_output_name, "示例数据_还原后.xlsx")
+        self.assertEqual(result.suggested_output_name, "示例数据_restored.xlsx")
         self.assertEqual(result.unresolved_tokens, 0)
         self.assertFalse(result.failed_cells)
-        self.assertIn(("明细B", "证件号", "drop"), result.irreversible)
         self.assertTrue(result.total_restored_cells > 0)
 
         # Compare every restored cell with the original synthetic workbook.
@@ -441,7 +436,7 @@ class GuiServiceTests(unittest.TestCase):
                 list(restored_a[col].astype(str)),
                 msg=f"明细A.{col} did not restore exactly",
             )
-        for col in ("姓名", "手机号", "地址", "类别", "备注"):
+        for col in ("姓名", "手机号", "证件号", "地址", "类别", "备注"):
             self.assertEqual(
                 list(original_b[col].astype(str)),
                 list(restored_b[col].astype(str)),
@@ -464,28 +459,258 @@ class GuiServiceTests(unittest.TestCase):
             self.assertEqual(
                 list(orig["数量"].astype(int)), list(rest["数量"].astype(int))
             )
-        self.assertNotIn("证件号", restored_b.columns)
-        self.assertNotIn("证件号", list(restored_b.columns))
+        self.assertIn("证件号", restored_b.columns)
+        self.assertEqual(
+            list(original_b["证件号"].astype(str)),
+            list(restored_b["证件号"].astype(str)),
+        )
 
-    def test_bucket_columns_are_reported_as_irreversible(self) -> None:
-        self.states["明细A"]["数量"] = {
-            "kind": "bucket",
+    def test_restore_processed_workbook_by_token_map(self) -> None:
+        import openpyxl
+
+        artifact = self._generate()
+        # Take three masked name tokens from the saved masked copy.
+        wb = openpyxl.load_workbook(io.BytesIO(artifact.content), read_only=True)
+        ws = wb["明细A"]
+        rows = list(ws.iter_rows(values_only=True))
+        wb.close()
+        header = list(rows[0])
+        name_idx = header.index("姓名")
+        tokens = [str(r[name_idx]) for r in rows[1:4]]
+        self.assertTrue(all(t.startswith("⟦T:") for t in tokens))
+        originals = list(
+            pd.read_excel(io.BytesIO(self.demo), sheet_name="明细A")["姓名"]
+            .astype(str)
+            .iloc[:3]
+        )
+
+        summary = openpyxl.Workbook()
+        sheet = summary.active
+        sheet.title = "业务汇总"
+        sheet.append(["分组", "合计", "说明"])
+        sheet.append([tokens[0], 3, f"引用 {tokens[1]}"])
+        sheet.append([tokens[2], 5, "普通说明"])
+        sheet.append(["⟦T:deadbeefcafebabe⟧", 1, "未知 Token"])
+        buf = io.BytesIO()
+        summary.save(buf)
+        processed = buf.getvalue()
+
+        found = svc.scan_processed_workbook(processed, "业务汇总.xlsx")
+        self.assertEqual(found, set(tokens) | {"⟦T:deadbeefcafebabe⟧"})
+        matches = svc.match_runs_for_tokens(found)
+        self.assertEqual(matches[artifact.run_id], 3)
+        self.assertEqual(
+            matches,
+            {run.run_id: 3 for run in svc.list_runs()},
+        )
+
+        result = svc.restore_processed_workbook(
+            processed, "业务汇总.xlsx", artifact.run_id
+        )
+        self.assertEqual(result.replaced_tokens, 3)
+        self.assertEqual(result.unresolved_tokens, 1)
+        self.assertEqual(result.changed_cells, 3)
+        self.assertEqual(result.sheets, ["业务汇总"])
+        self.assertEqual(result.run_id, artifact.run_id)
+        self.assertEqual(result.input_filename, "业务汇总.xlsx")
+        self.assertEqual(result.suggested_output_name, "业务汇总_restored.xlsx")
+
+        out_wb = openpyxl.load_workbook(io.BytesIO(result.content))
+        out = out_wb["业务汇总"]
+        self.assertEqual(out["A2"].value, originals[0])
+        self.assertEqual(out["B2"].value, 3)
+        self.assertEqual(out["C2"].value, f"引用 {originals[1]}")
+        self.assertEqual(out["A3"].value, originals[2])
+        self.assertEqual(out["C4"].value, "未知 Token")
+        out_wb.close()
+
+        # All tokens already restored -> second pass has nothing to replace.
+        second = svc.restore_processed_workbook(
+            result.content, "业务汇总.xlsx", artifact.run_id
+        )
+        self.assertEqual(second.replaced_tokens, 0)
+        self.assertEqual(second.unresolved_tokens, 1)
+        self.assertEqual(second.changed_cells, 0)
+
+    def test_restore_processed_workbook_reverses_numeric_and_date_columns(self) -> None:
+        import openpyxl
+
+        self.states["明细A"]["日期"] = {
+            "kind": "date_shift",
+            "type": "generic",
+            "note": "",
+        }
+        self.states["明细A"]["数值A"] = {"kind": "scale", "type": "generic", "note": ""}
+        self.states["明细A"]["数值B"] = {
+            "kind": "affine",
+            "type": "generic",
+            "note": "",
+        }
+        self.states["明细B"]["日期"] = {
+            "kind": "date_shift",
+            "type": "generic",
+            "note": "",
+        }
+        self.states["明细B"]["数值A"] = {"kind": "scale", "type": "generic", "note": ""}
+        self.states["明细B"]["数值B"] = {
+            "kind": "affine",
             "type": "generic",
             "note": "",
         }
         artifact = self._generate(["明细A"])
-        self.assertIn(("明细A", "数量", "bucket"), artifact.irreversible_columns)
-        result = svc.restore_run(artifact.run_id)
-        self.assertIn(("明细A", "数量", "bucket"), result.irreversible)
-        restored_cols = {(c["sheet"], c["column"]) for c in result.restored_columns}
-        self.assertNotIn(("明细A", "数量"), restored_cols)
-        self.assertIn(("明细A", "姓名"), restored_cols)
-        # The bucket column keeps the masked bucket labels, not original counts.
-        original = pd.read_excel(io.BytesIO(self.demo), sheet_name="明细A")
-        restored = pd.read_excel(io.BytesIO(result.content), sheet_name="明细A")
-        self.assertNotEqual(
-            list(original["数量"].astype(str)), list(restored["数量"].astype(str))
+        wb = openpyxl.load_workbook(io.BytesIO(artifact.content), read_only=True)
+        rows = list(wb["明细A"].iter_rows(values_only=True))
+        wb.close()
+        header = [str(h) for h in rows[0]]
+        idx = {name: header.index(name) for name in ("姓名", "日期", "数值A", "数值B")}
+        masked_rows = [
+            [r[idx["姓名"]], r[idx["日期"]], r[idx["数值A"]], r[idx["数值B"]]]
+            for r in rows[1:4]
+        ]
+        original_a = pd.read_excel(io.BytesIO(self.demo), sheet_name="明细A")
+
+        # 1) Same-sheet-name processed workbook + a renamed summary sheet.
+        book = openpyxl.Workbook()
+        ws = book.active
+        ws.title = "明细A"
+        ws.append(["姓名", "日期", "数值A", "数值B"])
+        for row in masked_rows:
+            ws.append(row)
+        summary = book.create_sheet("汇总")
+        summary.append(["日期", "数值A"])
+        summary.append([masked_rows[0][1], masked_rows[0][2]])
+        summary.append([masked_rows[1][1], masked_rows[1][2]])
+        buf = io.BytesIO()
+        book.save(buf)
+
+        result = svc.restore_processed_workbook(
+            buf.getvalue(), "加工结果.xlsx", artifact.run_id
         )
+        self.assertEqual(result.replaced_tokens, 3)  # 明细A name column tokens
+        self.assertEqual(result.unresolved_tokens, 0)
+        self.assertEqual(result.ambiguous_columns, [])
+        # 明细A: 3 dates + 3 数值A + 3 数值B; 汇总: 2 dates + 2 数值A
+        self.assertEqual(result.restored_dates, 5)
+        self.assertEqual(result.restored_numbers, 8)
+        kinds = {(c["sheet"], c["column"]): c["kind"] for c in result.restored_columns}
+        self.assertEqual(kinds[("明细A", "日期")], "date_shift")
+        self.assertEqual(kinds[("明细A", "数值A")], "scale")
+        self.assertEqual(kinds[("明细A", "数值B")], "affine")
+        self.assertEqual(kinds[("汇总", "日期")], "date_shift")
+        self.assertEqual(kinds[("汇总", "数值A")], "scale")
+
+        out_wb = openpyxl.load_workbook(io.BytesIO(result.content))
+        out_ws = out_wb["明细A"]
+        for row_idx in range(2, 5):
+            orig_idx = row_idx - 2
+            self.assertEqual(
+                out_ws.cell(row=row_idx, column=1).value,
+                original_a["姓名"].iloc[orig_idx],
+            )
+            self.assertEqual(
+                pd.Timestamp(out_ws.cell(row=row_idx, column=2).value),
+                pd.Timestamp(original_a["日期"].iloc[orig_idx]),
+            )
+            self.assertAlmostEqual(
+                float(out_ws.cell(row=row_idx, column=3).value),
+                float(original_a["数值A"].iloc[orig_idx]),
+                places=3,
+            )
+            self.assertAlmostEqual(
+                float(out_ws.cell(row=row_idx, column=4).value),
+                float(original_a["数值B"].iloc[orig_idx]),
+                places=3,
+            )
+        out_summary = out_wb["汇总"]
+        self.assertEqual(
+            pd.Timestamp(out_summary["A2"].value),
+            pd.Timestamp(original_a["日期"].iloc[0]),
+        )
+        self.assertAlmostEqual(
+            float(out_summary["B3"].value),
+            float(original_a["数值A"].iloc[1]),
+            places=3,
+        )
+        out_wb.close()
+
+        # 2) Token-free processed table restores numeric/date columns via header matching.
+        no_token_book = openpyxl.Workbook()
+        nts = no_token_book.active
+        nts.title = "汇总"
+        nts.append(["日期", "数值A", "数值B"])
+        for row in masked_rows:
+            nts.append([row[1], row[2], row[3]])
+        buf3 = io.BytesIO()
+        no_token_book.save(buf3)
+        no_token_data = buf3.getvalue()
+        col_matches = svc.match_runs_for_workbook(no_token_data, "无Token汇总.xlsx")
+        self.assertEqual(col_matches[artifact.run_id]["tokens"], 0)
+        self.assertEqual(col_matches[artifact.run_id]["columns"], 3)
+        no_token_result = svc.restore_processed_workbook(
+            no_token_data, "无Token汇总.xlsx", artifact.run_id
+        )
+        self.assertEqual(no_token_result.replaced_tokens, 0)
+        self.assertEqual(no_token_result.restored_dates, 3)
+        self.assertEqual(no_token_result.restored_numbers, 6)
+
+        # 3) Ambiguous shared numeric column on a renamed sheet is skipped.
+        both = self._generate()
+        both_rows = []
+        wb = openpyxl.load_workbook(io.BytesIO(both.content), read_only=True)
+        b_header = list(next(wb["明细B"].iter_rows(values_only=True)))
+        b_row = list(
+            next(wb["明细B"].iter_rows(min_row=2, max_row=2, values_only=True))
+        )
+        wb.close()
+        b_val = b_row[b_header.index("数值B")]
+        ambiguous_book = openpyxl.Workbook()
+        s = ambiguous_book.active
+        s.title = "汇总"
+        s.append(["数值B"])
+        s.append([b_val])
+        buf2 = io.BytesIO()
+        ambiguous_book.save(buf2)
+        ambiguous = svc.restore_processed_workbook(
+            buf2.getvalue(), "汇总.xlsx", both.run_id
+        )
+        self.assertEqual(ambiguous.restored_numbers, 0)
+        self.assertEqual(ambiguous.ambiguous_columns, ["汇总.数值B"])
+
+    def test_restore_processed_workbook_rejects_bad_input_and_wrong_run(self) -> None:
+        import openpyxl
+
+        first = self._generate(["明细A"])
+        second = self._generate(["明细A"])
+        wb = openpyxl.load_workbook(io.BytesIO(first.content), read_only=True)
+        ws = wb["明细A"]
+        rows = list(ws.iter_rows(values_only=True))
+        wb.close()
+        token = str(rows[1][0])
+        out = openpyxl.Workbook()
+        s = out.active
+        s.append(["值"])
+        s.append([token])
+        buf = io.BytesIO()
+        out.save(buf)
+        processed = buf.getvalue()
+
+        # Wrong run: token remains and is reported unresolved.
+        wrong = svc.restore_processed_workbook(processed, "处理.xlsx", second.run_id)
+        self.assertEqual(wrong.replaced_tokens, 0)
+        self.assertEqual(wrong.unresolved_tokens, 1)
+        self.assertEqual(svc.match_runs_for_tokens({token})[first.run_id], 1)
+        self.assertEqual(svc.match_runs_for_tokens({token})[second.run_id], 0)
+
+        with self.assertRaises(svc.GuiError):
+            svc.restore_processed_workbook(
+                processed, "处理.xlsx", first.run_id, "处理.xlsx"
+            )
+        with self.assertRaises(svc.GuiError):
+            svc.scan_processed_workbook(b"not an xlsx", "处理.xlsx")
+        with self.assertRaises(svc.GuiError):
+            svc.scan_processed_workbook(processed, "处理.xlsm")
+        with self.assertRaises(svc.GuiError):
+            svc.restore_processed_workbook(b"not an xlsx", "处理.xlsx", first.run_id)
 
     def test_restore_rejects_bad_names_wrong_key_and_missing_run(self) -> None:
         artifact = self._generate(["明细A"])
@@ -545,7 +770,7 @@ class GuiServiceTests(unittest.TestCase):
 
     def test_export_then_import_round_trip(self) -> None:
         self.states["明细A"]["姓名"] = {"kind": "keep", "type": "generic", "note": ""}
-        self.states["明细A"]["日期"] = {"kind": "token", "type": "category", "note": ""}
+        self.states["明细A"]["日期"] = {"kind": "token", "type": "generic", "note": ""}
         raw = svc.export_policy_yaml(self.selected_infos, self.states)
         parsed = yaml.safe_load(raw.decode("utf-8"))
         self.assertIn("masking", parsed)
@@ -557,7 +782,7 @@ class GuiServiceTests(unittest.TestCase):
         self.assertEqual(result.applied, 22)
         self.assertEqual(result.states["明细A"]["姓名"]["kind"], "keep")
         self.assertEqual(result.states["明细A"]["日期"]["kind"], "token")
-        self.assertEqual(result.states["明细A"]["日期"]["type"], "category")
+        self.assertEqual(result.states["明细A"]["日期"]["type"], "generic")
         svc.validate_states(self.selected_infos, result.states)
 
     def test_import_matches_existing_columns_and_reports_skips(self) -> None:
@@ -567,8 +792,8 @@ class GuiServiceTests(unittest.TestCase):
                     "明细A": {
                         "columns": {
                             "姓名": {"kind": "keep"},
-                            "手机号": "drop",
-                            "不存在的列": {"kind": "drop"},
+                            "手机号": "token",
+                            "不存在的列": {"kind": "keep"},
                         }
                     },
                     "不存在的工作表": {"columns": {"姓名": {"kind": "keep"}}},
@@ -583,7 +808,7 @@ class GuiServiceTests(unittest.TestCase):
             set(result.skipped), {"明细A.不存在的列", "不存在的工作表.姓名"}
         )
         self.assertEqual(result.states["明细A"]["姓名"]["kind"], "keep")
-        self.assertEqual(result.states["明细A"]["手机号"]["kind"], "drop")
+        self.assertEqual(result.states["明细A"]["手机号"]["kind"], "token")
         self.assertEqual(result.states["明细A"]["证件号"], before["明细A"]["证件号"])
         # Never mutates the caller's state in place.
         self.assertEqual(self.states, before)
@@ -611,15 +836,6 @@ class GuiServiceTests(unittest.TestCase):
         self.assertEqual(self.states, before)
 
         cases = [
-            {
-                "masking": {
-                    "sheets": {
-                        "明细A": {
-                            "columns": {"姓名": {"kind": "token", "type": "nope"}}
-                        }
-                    }
-                }
-            },
             {"masking": {"sheets": {"明细A": {"columns": {"姓名": {"kind": "auto"}}}}}},
             {"masking": {}},
             {"something": {}},
@@ -639,6 +855,168 @@ class GuiServiceTests(unittest.TestCase):
         with self.assertRaises(svc.GuiError):
             svc.import_policy_yaml(b"\xff\xfe\x00", self.selected_infos, self.states)
 
+    # -- policy module and audit log -----------------------------------------
+
+    def test_policy_store_roundtrip_and_inspection_overrides(self) -> None:
+        default = svc.load_gui_policy(self.cfg)
+        self.assertEqual(
+            default["dtype_defaults"],
+            {"datetime": "date_shift", "numeric": "keep", "text": "token"},
+        )
+        self.assertEqual(default["columns"], {})
+        self.assertEqual(default["sheets"], {})
+
+        custom = {
+            "dtype_defaults": {
+                "datetime": "date_shift",
+                "numeric": "affine",
+                "text": "token",
+            },
+            "columns": {"手机号": "keep"},
+            "sheets": {"明细A": {"备注": "text_redact"}},
+        }
+        path = svc.save_gui_policy(custom, self.cfg)
+        self.assertTrue(path.is_file())
+        loaded = svc.load_gui_policy(self.cfg)
+        self.assertEqual(loaded["columns"], {"手机号": "keep"})
+        self.assertEqual(loaded["sheets"], {"明细A": {"备注": "text_redact"}})
+
+        infos = svc.inspect_workbook(self.demo, "示例数据.xlsx", self.cfg)
+        info_a = next(i for i in infos if i["sheet"] == "明细A")
+        cols_a = {c["name"]: c for c in info_a["columns"]}
+        self.assertEqual(cols_a["手机号"]["kind"], "keep")  # global column override
+        self.assertEqual(cols_a["备注"]["kind"], "text_redact")  # sheet override
+        self.assertEqual(cols_a["数值A"]["kind"], "affine")  # dtype default
+        self.assertEqual(cols_a["日期"]["kind"], "date_shift")
+        info_b = next(i for i in infos if i["sheet"] == "明细B")
+        cols_b = {c["name"]: c for c in info_b["columns"]}
+        self.assertEqual(cols_b["手机号"]["kind"], "keep")
+        self.assertEqual(cols_b["备注"]["kind"], "token")
+
+        raw = svc.export_gui_policy_yaml(loaded)
+        imported = svc.import_gui_policy_yaml(raw, self.cfg)
+        self.assertEqual(imported["columns"], {"手机号": "keep"})
+        self.assertEqual(imported["sheets"], {"明细A": {"备注": "text_redact"}})
+
+        with self.assertRaises(svc.GuiError):
+            svc.save_gui_policy({"columns": {"姓名": "encrypt"}}, self.cfg)
+        with self.assertRaises(svc.GuiError):
+            svc.import_gui_policy_yaml("columns: [broken", self.cfg)
+        with self.assertRaises(svc.GuiError):
+            svc.save_gui_policy(
+                {"dtype_defaults": {"datetime": "affine"}}, self.cfg
+            )
+
+    def test_gui_audit_events_record_metadata_without_raw_values(self) -> None:
+        artifact = self._generate(["明细A"])
+        restored = svc.restore_run(artifact.run_id, cfg=self.cfg)
+        self.assertGreater(restored.replaced_tokens, 0)
+        events = svc.load_audit_events(self.cfg)
+        actions = [e.get("event") for e in events]
+        self.assertIn("gui_mask", actions)
+        self.assertIn("gui_restore", actions)
+        mask_event = next(e for e in events if e.get("event") == "gui_mask")
+        self.assertEqual(mask_event["run_id"], artifact.run_id)
+        self.assertEqual(mask_event["rows"], 180)
+        self.assertEqual(mask_event["output_sha256"], hashlib.sha256(artifact.content).hexdigest())
+        restore_event = next(e for e in events if e.get("event") == "gui_restore")
+        self.assertEqual(restore_event["replaced_tokens"], restored.replaced_tokens)
+
+        raw_log = svc.read_audit_log(self.cfg).decode("utf-8")
+        original = pd.read_excel(io.BytesIO(self.demo), sheet_name="明细A")
+        for col in ("姓名", "手机号", "证件号"):
+            self.assertNotIn(str(original[col].iloc[0]), raw_log)
+        self.assertNotIn("王英", raw_log)
+        svc.delete_run(artifact.run_id, cfg=self.cfg)
+        events = svc.load_audit_events(self.cfg)
+        self.assertIn("gui_run_delete", [e.get("event") for e in events])
+        self.assertEqual(svc.load_audit_events(self.cfg, limit=1).__len__(), 1)
+
+    # -- document (Word/PDF) masking runs -------------------------------------
+
+    def test_document_run_generation_restore_and_audit(self) -> None:
+        from docx import Document
+
+        buffer = io.BytesIO()
+        doc = Document()
+        doc.add_paragraph("A公司与张三签订合作协议。")
+        doc.save(buffer)
+        data = buffer.getvalue()
+
+        artifact = svc.generate_masked_document(
+            data,
+            "合同.docx",
+            self.cfg,
+            [{"value": "A公司", "kind": "token"}],
+            svc.default_output_name("合同.docx"),
+        )
+        self.assertEqual(artifact.output_name, "合同_masked.docx")
+        self.assertEqual(artifact.total_replacements, 1)
+        self.assertEqual(artifact.token_count, 1)
+        self.assertTrue(artifact.restore_available)
+
+        runs = svc.list_runs()
+        self.assertEqual([r.run_id for r in runs], [artifact.run_id])
+        self.assertEqual(runs[0].masked_filename, "合同_masked.docx")
+        self.assertEqual(runs[0].restorable_count, 1)
+
+        restored = svc.restore_run(artifact.run_id, cfg=self.cfg)
+        self.assertEqual(restored.replaced_tokens, 1)
+        self.assertEqual(restored.unresolved_tokens, 0)
+        self.assertEqual(restored.suggested_output_name, "合同_restored.docx")
+        text = "\n".join(p.text for p in Document(io.BytesIO(restored.content)).paragraphs)
+        self.assertIn("A公司与张三签订合作协议。", text)
+
+        events = svc.load_audit_events(self.cfg)
+        mask_events = [e for e in events if e.get("event") == "gui_mask"]
+        self.assertTrue(any(e.get("file_type") == "word" for e in mask_events))
+        restore_events = [e for e in events if e.get("event") == "gui_restore"]
+        self.assertTrue(any(e.get("file_type") == "word" for e in restore_events))
+
+        # mask 字段不可还原，不注册 Token。
+        mask_artifact = svc.generate_masked_document(
+            data,
+            "合同.docx",
+            self.cfg,
+            [{"value": "A公司", "kind": "mask"}],
+            "合同2_masked.docx",
+        )
+        self.assertEqual(mask_artifact.token_count, 0)
+        self.assertEqual(mask_artifact.total_replacements, 1)
+
+        # 参数校验：空字段 / 重复字段。
+        with self.assertRaises(svc.GuiError):
+            svc.generate_masked_document(
+                data, "合同.docx", self.cfg, [], "合同3_masked.docx"
+            )
+        with self.assertRaises(svc.GuiError):
+            svc.generate_masked_document(
+                data,
+                "合同.docx",
+                self.cfg,
+                [
+                    {"value": "A公司", "kind": "token"},
+                    {"value": "A公司", "kind": "mask"},
+                ],
+                "合同4_masked.docx",
+            )
+        with self.assertRaises(svc.GuiError):
+            svc.generate_masked_document(
+                data, "合同.docx", self.cfg, [{"value": "A公司"}], "合同.xlsx"
+            )
+        # 字段在文档中完全未命中（0 处）时拒绝生成，不留空记录。
+        before_runs = len(svc.list_runs())
+        with self.assertRaises(svc.GuiError) as ctx:
+            svc.generate_masked_document(
+                data,
+                "合同.docx",
+                self.cfg,
+                [{"value": "不存在的字段"}],
+                "合同5_masked.docx",
+            )
+        self.assertIn("未在文档中匹配到", str(ctx.exception))
+        self.assertEqual(len(svc.list_runs()), before_runs)
+
     # -- misc -----------------------------------------------------------------
 
     def test_inspect_errors_are_friendly(self) -> None:
@@ -646,7 +1024,7 @@ class GuiServiceTests(unittest.TestCase):
             svc.inspect_workbook(b"not a zip", "坏文件.xlsx", self.cfg)
         self.assertIn("无法读取", str(ctx.exception))
         with self.assertRaises(svc.GuiError):
-            svc.inspect_workbook(self.demo, "旧格式.xls", self.cfg)
+            svc.inspect_workbook(self.demo, "旧格式.xlsm", self.cfg)
         with self.assertRaises(svc.GuiError):
             svc.inspect_workbook(b"", "空.xlsx", self.cfg)
 

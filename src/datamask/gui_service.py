@@ -16,6 +16,8 @@ starting a server.
 from __future__ import annotations
 
 import copy
+import hashlib
+import io
 import json
 import os
 import re
@@ -32,16 +34,27 @@ from typing import Any
 
 import pandas as pd
 import yaml
+from openpyxl import load_workbook
 
-from datamask.agent import list_sheets
-from datamask.gui_restore import RestoreError, restore_workbook
+from datamask import doc_mask, doc_ocr
+from datamask.agent import append_audit_log, list_sheets
+from datamask.gui_restore import (
+    RestoreError,
+    _is_integer_dtype,
+    _restore_date,
+    _restore_number,
+    restore_workbook,
+)
 from datamask.mask_flow import (
     KIND_ALIASES,
     VALID_KINDS,
+    convert_xls_to_xlsx,
     inspect_headers,
     mask_workbook,
     policy_overlay,
 )
+from datamask.masker import TOKEN_RE, load_or_create_key, load_vault, save_vault
+from datamask.vault_tool import token_map
 
 from datamask.paths import REPO_ROOT
 
@@ -54,97 +67,322 @@ DEFAULT_KEEP_RUNS = 30
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 RESTORABLE_KINDS = {"token", "text_redact", "affine", "scale", "date_shift"}
-IRREVERSIBLE_KINDS = {
-    "bucket",
-    "drop",
-    "redact",
-    "hash_nonreversible",
-    "format_token",
-}
 
-# Order used by select boxes: safer strategies first, "keep" last.
+# Order used by select boxes: masked strategies first, "keep" last.
 GUI_KIND_ORDER = (
     "token",
     "text_redact",
-    "bucket",
     "affine",
     "scale",
     "date_shift",
-    "drop",
     "keep",
 )
 
 GUI_KIND_LABELS: dict[str, str] = {
     "token": "一致性 Token",
     "text_redact": "文本内嵌替换",
-    "bucket": "分桶泛化",
     "affine": "数值仿射 a·x+b",
     "scale": "比例缩放 a·x",
     "date_shift": "日期平移",
-    "drop": "整列移除",
     "keep": "不脱敏（保留原值）",
 }
 
 GUI_SHORT_KIND_LABELS: dict[str, str] = {
     "token": "Token",
     "text_redact": "文本替换",
-    "bucket": "分桶",
     "affine": "数值仿射",
     "scale": "比例缩放",
     "date_shift": "日期平移",
-    "drop": "整列移除",
     "keep": "保留原值",
 }
 
 GUI_KIND_HELP: dict[str, str] = {
     "token": "同值映射为同一 Token，保留分组与计数",
     "text_redact": "只替换文本中的手机号、邮箱、证件号等",
-    "bucket": "把数值泛化为区间，适合年龄等准标识符",
     "affine": "a·x+b，保留顺序、和与差值关系",
     "scale": "a·x，保留比率、占比与乘积关系",
     "date_shift": "整体平移日期，保留先后与间隔",
-    "drop": "从输出中整列移除，不写入结果",
     "keep": "原样写入输出，请确认不含敏感信息",
 }
 
-# GUI 默认策略：数据类型列（日期/数值/分类等）默认不脱敏，只有敏感列才预选脱敏。
-GUI_DATA_KEEP_KINDS = {"date_shift", "affine", "scale", "bucket"}
-GUI_DATA_KEEP_TOKEN_TYPES = {"category", "generic"}
-
-
-def gui_default_policy(col_info: dict[str, Any]) -> tuple[str, str]:
-    """Return the GUI default ``(kind, type)`` for one column.
-
-    Data-type columns (dates, numbers, category values, buckets) are kept as-is
-    by default so business data is not altered unless the user opts in.  PII
-    token types, free-text redaction and explicit config overrides remain.
-    """
-    kind = str(col_info.get("kind") or "keep")
-    ptype = str(col_info.get("type") or "generic")
-    if kind in GUI_DATA_KEEP_KINDS:
-        return "keep", "generic"
-    if kind == "token" and ptype in GUI_DATA_KEEP_TOKEN_TYPES:
-        return "keep", "generic"
-    return kind, ptype
-
-
-GUI_TOKEN_TYPE_LABELS: dict[str, str] = {
-    "person": "姓名",
-    "phone": "手机号",
-    "email": "邮箱",
-    "id": "证件号",
-    "address": "地址",
-    "company": "公司",
-    "category": "类别",
-    "vehicle_plate": "车牌",
-    "passport": "护照",
-    "wxid": "微信",
-    "generic": "通用",
+DEFAULT_DTYPE_POLICIES: dict[str, str] = {
+    "datetime": "date_shift",
+    "numeric": "keep",
+    "text": "token",
 }
 
-GUI_TOKEN_TYPES = tuple(GUI_TOKEN_TYPE_LABELS.keys())
+DTYPE_ALLOWED_KINDS: dict[str, tuple[str, ...]] = {
+    "datetime": ("date_shift", "token", "keep"),
+    "numeric": ("keep", "affine", "scale", "token"),
+    "text": ("token", "text_redact", "keep"),
+}
+
+
+def policy_store_path(cfg: dict[str, Any] | None = None) -> Path:
+    """Where the GUI's default policy configuration is persisted."""
+    override = os.environ.get("DATAMASK_GUI_POLICY_FILE")
+    if override:
+        return Path(override).expanduser()
+    if cfg:
+        raw = (cfg.get("gui") or {}).get("policy_file")
+        if raw:
+            path = Path(str(raw)).expanduser()
+            return path if path.is_absolute() else PROJECT_ROOT / path
+    return PROJECT_ROOT / "output" / "gui_policy.yaml"
+
+
+def default_gui_policy() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "dtype_defaults": dict(DEFAULT_DTYPE_POLICIES),
+        "columns": {},
+        "sheets": {},
+    }
+
+
+def _validate_policy_kind(kind: Any, where: str) -> str:
+    value = str(kind or "").strip()
+    if value not in VALID_KINDS:
+        raise GuiError(f"{where}使用了不支持的策略：{value or '空'}。")
+    return value
+
+
+def _normalise_policy_columns(raw: Any, where: str) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise GuiError(f"{where}必须是“列名: 策略”的映射。")
+    result: dict[str, str] = {}
+    for name, spec in raw.items():
+        col = str(name).strip()
+        if not col:
+            raise GuiError(f"{where}存在空列名。")
+        if isinstance(spec, dict):
+            spec = spec.get("kind")
+        result[col] = _validate_policy_kind(spec, f"{where}的列「{col}」")
+    return result
+
+
+def load_gui_policy(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Load the GUI default-policy file, falling back to dtype defaults."""
+    path = policy_store_path(cfg)
+    policy = default_gui_policy()
+    if not path.exists():
+        return policy
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        raise GuiError(f"策略配置文件读取失败：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise GuiError("策略配置文件顶层必须是 YAML 映射。")
+
+    defaults = raw.get("dtype_defaults")
+    if defaults is not None:
+        if not isinstance(defaults, dict):
+            raise GuiError("策略配置中的 dtype_defaults 必须是映射。")
+        for family, allowed in DTYPE_ALLOWED_KINDS.items():
+            if family not in defaults:
+                continue
+            kind = _validate_policy_kind(
+                defaults[family], f"数据类型「{family}」"
+            )
+            if kind not in allowed:
+                raise GuiError(
+                    f"数据类型「{family}」不支持策略：{kind}（可选：{', '.join(allowed)}）。"
+                )
+            policy["dtype_defaults"][family] = kind
+
+    policy["columns"] = _normalise_policy_columns(
+        raw.get("columns"), "策略配置 columns "
+    )
+    sheets = raw.get("sheets")
+    if sheets is not None:
+        if not isinstance(sheets, dict):
+            raise GuiError("策略配置中的 sheets 必须是映射。")
+        for sheet_name, columns in sheets.items():
+            sheet = str(sheet_name).strip()
+            if not sheet:
+                raise GuiError("策略配置 sheets 中存在空工作表名。")
+            policy["sheets"][sheet] = _normalise_policy_columns(
+                columns, f"策略配置 sheets.{sheet} "
+            )
+    return policy
+
+
+def save_gui_policy(
+    policy: dict[str, Any],
+    cfg: dict[str, Any] | None = None,
+    path: str | Path | None = None,
+) -> Path:
+    """Validate and atomically persist the GUI default-policy file."""
+    defaults_raw = policy.get("dtype_defaults") or {}
+    if not isinstance(defaults_raw, dict):
+        raise GuiError("dtype_defaults 必须是映射。")
+    defaults = dict(DEFAULT_DTYPE_POLICIES)
+    for family, allowed in DTYPE_ALLOWED_KINDS.items():
+        if family not in defaults_raw:
+            continue
+        kind = _validate_policy_kind(
+            defaults_raw[family], f"数据类型「{family}」"
+        )
+        if kind not in allowed:
+            raise GuiError(
+                f"数据类型「{family}」不支持策略：{kind}（可选：{', '.join(allowed)}）。"
+            )
+        defaults[family] = kind
+
+    columns = _normalise_policy_columns(policy.get("columns"), "columns ")
+    sheets_raw = policy.get("sheets") or {}
+    if not isinstance(sheets_raw, dict):
+        raise GuiError("sheets 必须是映射。")
+    sheets: dict[str, dict[str, str]] = {}
+    for sheet_name, cols in sheets_raw.items():
+        sheet = str(sheet_name).strip()
+        if not sheet:
+            raise GuiError("sheets 中存在空工作表名。")
+        normalised = _normalise_policy_columns(cols, f"sheets.{sheet} ")
+        if normalised:
+            sheets[sheet] = normalised
+
+    target = Path(path).expanduser() if path is not None else policy_store_path(cfg)
+    data = {
+        "version": 1,
+        "dtype_defaults": defaults,
+        "columns": columns,
+        "sheets": sheets,
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        tmp.replace(target)
+    except OSError as exc:
+        raise GuiError(f"策略配置保存失败：{exc}") from exc
+    return target
+
+
+def export_gui_policy_yaml(policy: dict[str, Any]) -> bytes:
+    """Serialise the current GUI default-policy configuration."""
+    data = {
+        "version": 1,
+        "dtype_defaults": dict(policy.get("dtype_defaults") or DEFAULT_DTYPE_POLICIES),
+        "columns": dict(policy.get("columns") or {}),
+        "sheets": {
+            str(sheet): dict(cols)
+            for sheet, cols in (policy.get("sheets") or {}).items()
+            if isinstance(cols, dict)
+        },
+    }
+    return yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8")
+
+
+def import_gui_policy_yaml(
+    content: bytes | str, cfg: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Validate and persist an uploaded GUI policy YAML."""
+    try:
+        text = content.decode("utf-8-sig") if isinstance(content, bytes) else content
+        raw = yaml.safe_load(text) or {}
+    except UnicodeDecodeError as exc:
+        raise GuiError("策略配置文件不是 UTF-8 编码的 YAML。") from exc
+    except yaml.YAMLError as exc:
+        raise GuiError(f"策略配置文件不是有效的 YAML：{exc}") from exc
+    if not isinstance(raw, dict):
+        raise GuiError("策略配置文件顶层必须是 YAML 映射。")
+    save_gui_policy(raw, cfg)
+    return load_gui_policy(cfg)
+
+
+def gui_default_policy(
+    col_info: dict[str, Any],
+    policy: dict[str, Any] | None = None,
+    sheet: str | None = None,
+) -> str:
+    """系统建议按数据类型生成，并支持策略模块中的列名/工作表覆盖。"""
+    data = policy if isinstance(policy, dict) else default_gui_policy()
+    family = _dtype_family(col_info.get("dtype", ""))
+    base_family = "text" if family not in DEFAULT_DTYPE_POLICIES else family
+    name = str(col_info.get("name") or "")
+    if name:
+        sheet_columns = (data.get("sheets") or {}).get(str(sheet or ""))
+        if isinstance(sheet_columns, dict) and name in sheet_columns:
+            return str(sheet_columns[name])
+        columns = data.get("columns") or {}
+        if isinstance(columns, dict) and name in columns:
+            return str(columns[name])
+    defaults = data.get("dtype_defaults") or DEFAULT_DTYPE_POLICIES
+    return str(defaults.get(base_family) or DEFAULT_DTYPE_POLICIES[base_family])
+
+
+def audit_log_path(cfg: dict[str, Any] | None = None) -> Path:
+    override = os.environ.get("DATAMASK_GUI_AUDIT_LOG")
+    if override:
+        return Path(override).expanduser()
+    if cfg:
+        audit_cfg = cfg.get("audit") or {}
+        raw = audit_cfg.get("log_file")
+        if raw:
+            path = Path(str(raw)).expanduser()
+            return path if path.is_absolute() else PROJECT_ROOT / path
+    return PROJECT_ROOT / "output" / "audit.jsonl"
+
+
+def record_gui_audit(
+    cfg: dict[str, Any] | None, action: str, **fields: Any
+) -> None:
+    """Append one metadata-only GUI event to the local audit JSONL."""
+    if cfg is not None and not bool((cfg.get("audit") or {}).get("enabled", True)):
+        return
+    event: dict[str, Any] = {
+        "event": action,
+        "source": "gui",
+        "timestamp": datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005
+        "user": os.environ.get("USER") or os.environ.get("USERNAME", ""),
+    }
+    event.update(fields)
+    try:
+        append_audit_log(audit_log_path(cfg), event)
+    except OSError:
+        pass
+
+
+def load_audit_events(
+    cfg: dict[str, Any] | None = None, limit: int = 500
+) -> list[dict[str, Any]]:
+    """Read the newest audit JSONL events (corrupt lines are skipped)."""
+    path = audit_log_path(cfg)
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    events: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            events.append(item)
+        if len(events) >= max(1, int(limit)):
+            break
+    return events
+
+
+def read_audit_log(cfg: dict[str, Any] | None = None) -> bytes:
+    try:
+        return audit_log_path(cfg).read_bytes()
+    except OSError:
+        return b""
+
+
 GUI_KIND_CHOICES = tuple(GUI_KIND_LABELS[k] for k in GUI_KIND_ORDER)
-GUI_TOKEN_TYPE_CHOICES = tuple(GUI_TOKEN_TYPE_LABELS[t] for t in GUI_TOKEN_TYPES)
 
 
 class GuiError(Exception):
@@ -178,13 +416,11 @@ class MaskArtifact:
     column_stats: dict[str, list[dict[str, Any]]]
     summary: dict[str, int]
     kept_columns: list[tuple[str, str]]
-    dropped_columns: list[tuple[str, str]]
     sheet_rows: dict[str, int]
     preview_row_counts: dict[str, int]
     policy_rows: list[dict[str, Any]]
     run_id: str | None = None
     restore_available: bool = False
-    irreversible_columns: list[tuple[str, str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -199,7 +435,6 @@ class RunRecord:
     rows: int
     columns: int
     restorable_count: int
-    irreversible: list[tuple[str, str, str]]
 
 
 @dataclass
@@ -212,13 +447,56 @@ class RestoredArtifact:
     suggested_output_name: str
     content: bytes
     restored_columns: list[dict[str, Any]]
-    irreversible: list[tuple[str, str, str]]
     unresolved_tokens: int
     failed_cells: list[dict[str, str]]
     total_restored_cells: int
     restored_numbers: int
     restored_dates: int
     replaced_tokens: int
+
+
+@dataclass
+class ProcessedRestoreResult:
+    """Result of token-map restoring an arbitrary processed workbook."""
+
+    result_id: str
+    run_id: str
+    run_created_at: str
+    run_source_filename: str
+    input_filename: str
+    suggested_output_name: str
+    content: bytes
+    replaced_tokens: int
+    unresolved_tokens: int
+    changed_cells: int
+    sheets: list[str]
+    restored_numbers: int = 0
+    restored_dates: int = 0
+    restored_columns: list[dict[str, Any]] = field(default_factory=list)
+    ambiguous_columns: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DocumentField:
+    """One user-specified masking field for Word/PDF documents."""
+
+    value: str
+    kind: str = "token"  # "token" (reversible) or "mask" (irreversible)
+
+
+@dataclass
+class DocumentArtifact:
+    """A Word/PDF masking run: output bytes plus per-field statistics."""
+
+    source_filename: str
+    output_name: str
+    file_type: str
+    content: bytes
+    field_stats: list[dict[str, Any]]
+    total_replacements: int
+    token_count: int
+    run_id: str | None = None
+    restore_available: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -238,21 +516,10 @@ def kind_help(kind: str) -> str:
     return GUI_KIND_HELP.get(kind, "")
 
 
-def token_type_label(ptype: str) -> str:
-    return GUI_TOKEN_TYPE_LABELS.get(ptype, GUI_TOKEN_TYPE_LABELS["generic"])
-
-
-def token_type_from_label(label: str) -> str:
-    for key, text in GUI_TOKEN_TYPE_LABELS.items():
-        if text == label:
-            return key
-    raise GuiError(f"未知的 Token 类型：{label}")
-
-
-def policy_label(kind: str, ptype: str = "generic") -> str:
-    """Short human-readable policy label, e.g. ``Token · 姓名``."""
+def policy_label(kind: str) -> str:
+    """Short human-readable policy label (Token types are not distinguished)."""
     if kind == "token":
-        return f"Token · {token_type_label(ptype)}"
+        return "一致性 Token"
     return kind_short_label(kind)
 
 
@@ -300,23 +567,49 @@ def _clean_basename(raw: str) -> str:
     return "".join(ch for ch in base if ord(ch) >= 32 and ord(ch) != 127).strip()
 
 
+UPLOAD_SUFFIXES = (".xlsx", ".xls", ".docx", ".pdf")
+
+
+def source_kind(filename: str) -> str:
+    """Classify an upload by suffix: ``excel`` / ``word`` / ``pdf`` / ``other``."""
+    suffix = Path(str(filename)).suffix.lower()
+    if suffix in {".xlsx", ".xls"}:
+        return "excel"
+    if suffix == ".docx":
+        return "word"
+    if suffix == ".pdf":
+        return "pdf"
+    return "other"
+
+
 def validate_source_filename(filename: str) -> str:
     base = _clean_basename(filename)
     if not base:
-        raise GuiError("请选择一个 Excel 文件。")
-    if not base.lower().endswith(".xlsx"):
+        raise GuiError("请选择一个文件。")
+    low = base.lower()
+    if low.endswith(".doc"):
+        raise GuiError("暂不支持 .doc 旧格式：请先用 Word 打开并另存为 .docx。")
+    if low.endswith(".xlsm"):
+        raise GuiError(".xlsm 可能包含宏且兼容性差：请先另存为 .xlsx。")
+    if not low.endswith(UPLOAD_SUFFIXES):
         raise GuiError(
-            "仅支持 .xlsx 格式的 Excel 工作簿；"
-            ".xls、.xlsm 可能不兼容或丢失宏，请先另存为 .xlsx。"
+            "仅支持 .xlsx / .xls / .docx / .pdf 文件；其他格式请先转换后再上传。"
         )
-    if base.lower() == ".xlsx":
+    if not Path(base).stem.strip():
         raise GuiError("文件名不能为空。")
     return base
 
 
+def expected_output_suffix(source_filename: str) -> str:
+    """The output suffix for a source: ``.xls`` input is processed as ``.xlsx``."""
+    suffix = Path(str(source_filename)).suffix.lower()
+    return ".xlsx" if suffix == ".xls" else suffix
+
+
 def default_output_name(source_filename: str) -> str:
-    stem = Path(validate_source_filename(source_filename)).stem.strip() or "数据"
-    return f"{stem}_脱敏后.xlsx"
+    base = validate_source_filename(source_filename)
+    stem = Path(base).stem.strip() or "data"
+    return f"{stem}_masked{expected_output_suffix(base)}"
 
 
 def validate_output_name(output_name: str, source_filename: str) -> str:
@@ -328,8 +621,9 @@ def validate_output_name(output_name: str, source_filename: str) -> str:
     base = _clean_basename(text)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         raise GuiError("输出文件名包含不可见控制字符。")
-    if not base.lower().endswith(".xlsx") or base.lower() == ".xlsx":
-        raise GuiError("输出文件名必须以 .xlsx 结尾，且不能为空。")
+    expected = expected_output_suffix(source_filename)
+    if not base.lower().endswith(expected) or base.lower() == expected:
+        raise GuiError(f"输出文件名必须以 {expected} 结尾，且不能为空。")
     stem = Path(base).stem.strip()
     if not stem:
         raise GuiError("输出文件名不能为空。")
@@ -346,15 +640,18 @@ def validate_output_name(output_name: str, source_filename: str) -> str:
 
 
 def default_policy_name(output_name: str) -> str:
-    stem = Path(output_name).stem.strip() or "脱敏策略"
-    return f"{stem}_策略.yaml"
+    stem = Path(output_name).stem.strip() or "data_masked"
+    return f"{stem}_policy.yaml"
 
 
 def default_restore_name(source_filename: str) -> str:
-    stem = Path(validate_source_filename(source_filename)).stem.strip() or "数据"
-    if stem.endswith("_脱敏后"):
-        stem = stem[: -len("_脱敏后")] or "数据"
-    return f"{stem}_还原后.xlsx"
+    base = validate_source_filename(source_filename)
+    stem = Path(base).stem.strip() or "data"
+    for suffix in ("_脱敏后", "_masked"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)] or "data"
+            break
+    return f"{stem}_restored{expected_output_suffix(base)}"
 
 
 def runs_dir() -> Path:
@@ -423,11 +720,8 @@ def column_policy_problem(
     kind = str(policy.get("kind", "")).strip()
     if kind not in VALID_KINDS:
         return f"不支持的脱敏策略：{kind or '空'}"
-    ptype = str(policy.get("type", "generic"))
-    if kind == "token" and ptype not in GUI_TOKEN_TYPES:
-        return f"未知的 Token 类型：{ptype}"
     family = _dtype_family(col_info.get("dtype", ""))
-    if kind in {"affine", "scale", "bucket"}:
+    if kind in {"affine", "scale"}:
         if family == "datetime":
             return f"{kind_label(kind)} 不适用于日期列"
         if family != "numeric":
@@ -439,19 +733,12 @@ def column_policy_problem(
 
 def is_policy_modified(col_info: dict[str, Any], policy: dict[str, Any]) -> bool:
     """Whether the current choice differs from the auto suggestion."""
-    suggested_kind = col_info.get("kind")
-    if policy.get("kind") != suggested_kind:
-        return True
-    if suggested_kind == "token":
-        return policy.get("type", "generic") != col_info.get("type", "generic")
-    return False
+    return policy.get("kind") != col_info.get("kind")
 
 
 def validate_states(
     selected_infos: list[dict[str, Any]],
     states: dict[str, dict[str, dict]],
-    *,
-    require_non_drop: bool = True,
 ) -> None:
     """Validate the selected sheets' policies and raise one combined error."""
     if not selected_infos:
@@ -463,7 +750,6 @@ def validate_states(
         if not isinstance(per_column, dict):
             problems.append(f"工作表「{sheet}」缺少策略配置。")
             continue
-        remaining = 0
         for col in info["columns"]:
             name = col["name"]
             policy = per_column.get(name)
@@ -473,13 +759,6 @@ def validate_states(
             problem = column_policy_problem(col, policy)
             if problem:
                 problems.append(f"[{sheet}] {name}：{problem}。")
-                continue
-            if policy.get("kind") != "drop":
-                remaining += 1
-        if require_non_drop and remaining == 0 and info["columns"]:
-            problems.append(
-                f"工作表「{sheet}」的所有列都被设为整列移除，请至少保留一列。"
-            )
     if problems:
         raise PolicyValidationError(problems)
 
@@ -498,12 +777,11 @@ def count_policies(
     return {kind: int(counts[kind]) for kind in GUI_KIND_ORDER}
 
 
-def kept_and_dropped(
+def kept_columns(
     selected_infos: list[dict[str, Any]],
     states: dict[str, dict[str, dict]],
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+) -> list[tuple[str, str]]:
     kept: list[tuple[str, str]] = []
-    dropped: list[tuple[str, str]] = []
     for info in selected_infos:
         sheet = info["sheet"]
         per_column = states.get(sheet, {})
@@ -511,9 +789,7 @@ def kept_and_dropped(
             kind = (per_column.get(col["name"]) or {}).get("kind")
             if kind == "keep":
                 kept.append((sheet, col["name"]))
-            elif kind == "drop":
-                dropped.append((sheet, col["name"]))
-    return kept, dropped
+    return kept
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +814,10 @@ def load_app_config(path: str | Path | None = None) -> dict[str, Any]:
     if module and not Path(module).is_absolute():
         rules_cfg["module"] = str(cfg_path.parent / module)
         cfg["rules"] = rules_cfg
+    audit_cfg = cfg.get("audit") or {}
+    log_file = audit_cfg.get("log_file") if isinstance(audit_cfg, dict) else None
+    if log_file and not Path(str(log_file)).is_absolute():
+        audit_cfg["log_file"] = str(cfg_path.parent / str(log_file))
     return cfg
 
 
@@ -587,12 +867,54 @@ def inspect_workbook(
         ) from exc
     if not infos:
         raise GuiError("该工作簿中没有可用的工作表。")
-    # GUI 默认：数据类型列不脱敏（日期/数值/分类等），保留 PII 与文本脱敏建议。
+    # GUI 系统建议：默认按数据类型（日期→日期平移，文本→一致性 Token，数值→保留原值），
+    # 并允许“策略”模块保存的列名/工作表规则覆盖默认建议。
+    policy = load_gui_policy(cfg)
     for info in infos:
         for col in info.get("columns", []):
-            kind, ptype = gui_default_policy(col)
-            col["kind"], col["type"] = kind, ptype
+            col["kind"] = gui_default_policy(col, policy, info["sheet"])
+            col["type"] = "generic"
     return infos
+
+
+def convert_xls_bytes(data: bytes, source_filename: str) -> tuple[bytes, str]:
+    """Convert an uploaded ``.xls`` to ``.xlsx`` bytes; return ``(data, name)``."""
+    try:
+        return convert_xls_to_xlsx(data), Path(source_filename).stem + ".xlsx"
+    except Exception as exc:
+        raise GuiError(f"无法读取 .xls 工作簿：{exc}") from exc
+
+
+def inspect_document(data: bytes, filename: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Parse a Word/PDF upload into preview segments, full text and candidates."""
+    base = validate_source_filename(filename)
+    kind = source_kind(base)
+    try:
+        info = doc_mask.inspect_document(data, kind)
+    except RuntimeError as exc:
+        raise GuiError(str(exc)) from exc
+    except Exception as exc:
+        raise GuiError(f"无法读取该文档：{exc}") from exc
+    # 扫描版 PDF：没有文本层时自动用 PP-OCRv6 识别文字（结果按内容哈希缓存）。
+    if kind == "pdf" and not str(info.get("text") or "").strip():
+        if doc_ocr.ocr_available():
+            try:
+                ocr_info = doc_ocr.build_pdf_info(doc_ocr.ocr_pdf_cached(data))
+                if ocr_info.get("ocr_applied"):
+                    info = ocr_info
+                else:
+                    info["ocr_error"] = (
+                        "已使用 PP-OCRv6 自动 OCR，但未识别到任何文字；"
+                        "请检查文件是否为空白页或扫描是否过于模糊。"
+                    )
+            except Exception as exc:  # noqa: BLE001 - 已尝试 OCR，错误回显给页面
+                info["ocr_error"] = str(exc)
+        else:
+            info["ocr_error"] = (
+                "未找到 OCR worker（.ocr-venv）。"
+                "请按 README 安装 RapidOCR PP-OCRv6 后重试。"
+            )
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -600,7 +922,7 @@ def inspect_workbook(
 # ---------------------------------------------------------------------------
 
 
-def _normalise_imported_policy(spec: Any) -> tuple[str, str]:
+def _normalise_imported_policy(spec: Any) -> str:
     if isinstance(spec, str):
         spec = {"kind": spec}
     if not isinstance(spec, dict):
@@ -613,15 +935,7 @@ def _normalise_imported_policy(spec: Any) -> tuple[str, str]:
                 "策略文件中的 auto 是自动识别，不是可执行策略；请改为具体策略。"
             )
         raise GuiError(f"策略文件中使用了不支持的策略：{raw_kind or '空'}。")
-    if kind == "token":
-        ptype = str(spec.get("type", "generic")).strip().lower()
-        if ptype not in GUI_TOKEN_TYPES:
-            raise GuiError(f"策略文件中使用了未知的 Token 类型：{ptype}。")
-    elif kind == "text_redact":
-        ptype = "text"
-    else:
-        ptype = "generic"
-    return kind, ptype
+    return kind
 
 
 def import_policy_yaml(
@@ -676,12 +990,12 @@ def import_policy_yaml(
                 skipped.append(f"{sheet_name}.{col}")
                 continue
             try:
-                kind, ptype = _normalise_imported_policy(spec)
+                kind = _normalise_imported_policy(spec)
             except GuiError as exc:
                 raise GuiError(f"策略文件中的 {sheet_name}.{col}：{exc}") from exc
             result_states.setdefault(sheet_name, {})[col] = {
                 "kind": kind,
-                "type": ptype,
+                "type": "generic",
                 "note": "",
             }
             applied += 1
@@ -723,7 +1037,6 @@ def _build_run_meta(
     content: bytes,
 ) -> dict[str, Any]:
     restorable: list[dict[str, str]] = []
-    irreversible: list[dict[str, str]] = []
     column_dtypes: dict[str, dict[str, str]] = {}
     for info in selected_infos:
         sheet = info["sheet"]
@@ -735,8 +1048,6 @@ def _build_run_meta(
             kind = str((per_column.get(name) or {}).get("kind", "keep"))
             if kind in RESTORABLE_KINDS:
                 restorable.append({"sheet": sheet, "column": name, "kind": kind})
-            elif kind in IRREVERSIBLE_KINDS:
-                irreversible.append({"sheet": sheet, "column": name, "kind": kind})
         column_dtypes[sheet] = per_sheet_dtypes
     return {
         "version": 1,
@@ -749,7 +1060,6 @@ def _build_run_meta(
         "rows": sum(int(info["rows"]) for info in selected_infos),
         "columns": sum(len(info["columns"]) for info in selected_infos),
         "restorable": restorable,
-        "irreversible": irreversible,
         "column_dtypes": column_dtypes,
         "masked_file": "masked.xlsx",
         "vault_file": "vault.enc",
@@ -861,25 +1171,21 @@ def generate_masked_workbook(
                 name = col["name"]
                 policy = per_column.get(name, {})
                 kind = policy.get("kind", "keep")
-                removed = kind == "drop"
                 original_series = original[name]
-                entry: dict[str, Any] = {
-                    "name": name,
-                    "policy": policy_label(kind, policy.get("type", "generic")),
-                    "removed": removed,
-                    "original_non_null": int(original_series.notna().sum()),
-                    "original_unique": int(original_series.nunique(dropna=True)),
-                    "masked_non_null": None,
-                    "masked_unique": None,
-                }
-                if not removed:
-                    masked_series = preview[name]
-                    entry["masked_non_null"] = int(masked_series.notna().sum())
-                    entry["masked_unique"] = int(masked_series.nunique(dropna=True))
-                stats.append(entry)
+                masked_series = preview[name]
+                stats.append(
+                    {
+                        "name": name,
+                        "policy": policy_label(kind),
+                        "original_non_null": int(original_series.notna().sum()),
+                        "original_unique": int(original_series.nunique(dropna=True)),
+                        "masked_non_null": int(masked_series.notna().sum()),
+                        "masked_unique": int(masked_series.nunique(dropna=True)),
+                    }
+                )
             column_stats[sheet] = stats
 
-        kept, dropped = kept_and_dropped(selected_infos, states)
+        kept = kept_columns(selected_infos, states)
         sheet_map = result.get("sheet_map") or {
             info["sheet"]: info["sheet"] for info in selected_infos
         }
@@ -905,10 +1211,7 @@ def generate_masked_workbook(
         shutil.rmtree(run_path, ignore_errors=True)
         raise GuiError(f"生成脱敏文件失败：{exc}") from exc
 
-    irreversible = [
-        (item["sheet"], item["column"], item["kind"]) for item in meta["irreversible"]
-    ]
-    return MaskArtifact(
+    artifact = MaskArtifact(
         source_filename=source_base,
         output_name=output_base,
         content=content,
@@ -917,14 +1220,27 @@ def generate_masked_workbook(
         column_stats=column_stats,
         summary=count_policies(selected_infos, states),
         kept_columns=kept,
-        dropped_columns=dropped,
         sheet_rows=sheet_rows,
         preview_row_counts=preview_row_counts,
         policy_rows=list(result.get("policies", []) or []),
         run_id=run_id,
         restore_available=True,
-        irreversible_columns=irreversible,
     )
+    record_gui_audit(
+        cfg,
+        "gui_mask",
+        run_id=run_id,
+        source_filename=source_base,
+        masked_filename=output_base,
+        sheets=[info["sheet"] for info in selected_infos],
+        rows=sum(sheet_rows.values()),
+        columns=sum(len(info["columns"]) for info in selected_infos),
+        restorable_columns=len(meta.get("restorable") or []),
+        kept_columns=len(kept),
+        policy_version=int((cfg.get("policy") or {}).get("version", 1)),
+        output_sha256=hashlib.sha256(content).hexdigest(),
+    )
+    return artifact
 
 
 def build_example_workbook() -> bytes:
@@ -934,6 +1250,150 @@ def build_example_workbook() -> bytes:
     with tempfile.TemporaryDirectory(prefix="datamask-gui-demo-") as tmp:
         path = build_demo(Path(tmp) / "示例数据.xlsx")
         return Path(path).read_bytes()
+
+
+
+def generate_masked_document(
+    data: bytes,
+    source_filename: str,
+    cfg: dict[str, Any],
+    fields: list[dict[str, Any]],
+    output_name: str,
+) -> DocumentArtifact:
+    """Mask user-specified fields in a Word/PDF upload and save a restorable run.
+
+    ``token`` fields get consistent ``⟦T:…``/``[T:…]`` tokens written to the
+    local encrypted vault; ``mask`` fields are overwritten with ``▇`` and are
+    not recoverable.  The original upload is never modified.
+    """
+    source_base = validate_source_filename(source_filename)
+    output_base = validate_output_name(output_name, source_base)
+    kind = source_kind(source_base)
+    if kind not in {"word", "pdf"}:
+        raise GuiError("该文件不是 Word/PDF 文档，请使用表格脱敏流程。")
+    clean_fields: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for field in fields or []:
+        value = str(field.get("value", "")).strip()
+        if not value:
+            continue
+        field_kind = str(field.get("kind", "token"))
+        if field_kind not in doc_mask.FIELD_KINDS:
+            raise GuiError(f"不支持的字段处理方式：{field_kind}。")
+        if value in seen:
+            raise GuiError(f"字段重复：{value}。请删除重复项后再生成。")
+        seen.add(value)
+        clean_fields.append({"value": value, "kind": field_kind})
+    if not clean_fields:
+        raise GuiError("请至少添加一个要脱敏的字段。")
+
+    ocr_result: dict[str, Any] | None = None
+    ocr_used = False
+    if kind == "pdf" and not doc_ocr.pdf_has_text(data):
+        if not doc_ocr.ocr_available():
+            raise GuiError(
+                "该 PDF 没有文本层（扫描版），需要先用 OCR 识别。"
+                + doc_ocr.SETUP_HINT
+            )
+        try:
+            ocr_result = doc_ocr.ocr_pdf_cached(data)
+            ocr_used = True
+        except Exception as exc:  # noqa: BLE001
+            raise GuiError(f"扫描版 PDF 自动 OCR 失败：{exc}") from exc
+
+    run_id = _new_run_id()
+    run_path = runs_dir() / run_id
+    key_path = master_key_path()
+    masked_path = run_path / ("masked.docx" if kind == "word" else "masked.pdf")
+    vault_path = run_path / "vault.enc"
+    meta_path = run_path / "meta.json"
+
+    try:
+        run_path.mkdir(parents=True, exist_ok=False)
+        with suppress(OSError):
+            os.chmod(run_path, 0o700)
+        salt = secrets.token_hex(32)
+        try:
+            result = doc_mask.mask_document(
+                data, kind, clean_fields, salt, ocr_result=ocr_result
+            )
+        except RuntimeError as exc:
+            raise GuiError(str(exc)) from exc
+        if int(result["total"]) <= 0:
+            raise GuiError(
+                "未在文档中匹配到任何已添加字段（0 处）；请确认字段内容与原文完全一致"
+                "（区分大小写）。若为扫描版 PDF，请核对 OCR 识别出的文字是否准确。"
+            )
+        content = result["content"]
+        tokens = result["tokens"]
+        vault: dict[str, Any] = {
+            "version": 2,
+            "created_at": datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005
+            "tool": "datamask",
+            "file_type": kind,
+            "tokens": tokens,
+        }
+        save_vault(vault, vault_path, load_or_create_key(key_path))
+        meta = {
+            "version": 1,
+            "run_id": run_id,
+            "created_at": datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005
+            "file_type": kind,
+            "source_filename": source_base,
+            "masked_filename": output_base,
+            "sheets": [],
+            "sheet_map": {},
+            "rows": 0,
+            "columns": len(clean_fields),
+            "restorable": [],
+            "token_count": len(tokens),
+            "column_dtypes": {},
+            "masked_file": masked_path.name,
+            "vault_file": "vault.enc",
+            "masked_size": len(content),
+            "fields": [dict(item) for item in clean_fields],
+            "ocr_used": ocr_used,
+            "ocr_engine": doc_ocr.OCR_ENGINE_LABEL if ocr_used else None,
+        }
+        _write_private(masked_path, content)
+        _write_private(
+            meta_path,
+            json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+        _prune_runs(_keep_runs_count(), keep_id=run_id)
+    except GuiError:
+        shutil.rmtree(run_path, ignore_errors=True)
+        raise
+    except Exception as exc:
+        shutil.rmtree(run_path, ignore_errors=True)
+        raise GuiError(f"生成脱敏文档失败：{exc}") from exc
+
+    artifact = DocumentArtifact(
+        source_filename=source_base,
+        output_name=output_base,
+        file_type=kind,
+        content=content,
+        field_stats=list(result["stats"]),
+        total_replacements=int(result["total"]),
+        token_count=len(tokens),
+        run_id=run_id,
+        restore_available=True,
+    )
+    record_gui_audit(
+        cfg,
+        "gui_mask",
+        run_id=run_id,
+        file_type=kind,
+        source_filename=source_base,
+        masked_filename=output_base,
+        fields=len(clean_fields),
+        replacements=artifact.total_replacements,
+        token_count=artifact.token_count,
+        ocr_used=ocr_used,
+        ocr_engine=doc_ocr.OCR_ENGINE_LABEL if ocr_used else None,
+        output_sha256=hashlib.sha256(content).hexdigest(),
+    )
+    return artifact
 
 
 # ---------------------------------------------------------------------------
@@ -959,22 +1419,6 @@ def _load_run_meta(run_dir: Path) -> dict[str, Any] | None:
     return meta if isinstance(meta, dict) else None
 
 
-def _triples(value: Any) -> list[tuple[str, str, str]]:
-    result: list[tuple[str, str, str]] = []
-    if not isinstance(value, list):
-        return result
-    for item in value:
-        if isinstance(item, dict):
-            result.append(
-                (
-                    str(item.get("sheet", "")),
-                    str(item.get("column", "")),
-                    str(item.get("kind", "")),
-                )
-            )
-    return result
-
-
 def list_runs() -> list[RunRecord]:
     """List complete saved runs, newest first."""
     base = runs_dir()
@@ -991,10 +1435,14 @@ def list_runs() -> list[RunRecord]:
         meta = _load_run_meta(entry)
         if not meta:
             continue
-        if not (entry / "masked.xlsx").is_file() or not (entry / "vault.enc").is_file():
+        masked_name = str(meta.get("masked_file") or "masked.xlsx")
+        if not (entry / masked_name).is_file() or not (entry / "vault.enc").is_file():
             continue
         restorable = meta.get("restorable")
-        restorable_count = len(restorable) if isinstance(restorable, list) else 0
+        if isinstance(restorable, list) and restorable:
+            restorable_count = len(restorable)
+        else:
+            restorable_count = int(meta.get("token_count") or 0)
         try:
             records.append(
                 RunRecord(
@@ -1002,13 +1450,12 @@ def list_runs() -> list[RunRecord]:
                     created_at=str(meta.get("created_at") or ""),
                     source_filename=str(meta.get("source_filename") or "脱敏数据.xlsx"),
                     masked_filename=str(
-                        meta.get("masked_filename") or "脱敏数据_脱敏后.xlsx"
+                        meta.get("masked_filename") or "data_masked.xlsx"
                     ),
                     sheets=[str(s) for s in (meta.get("sheets") or [])],
                     rows=int(meta.get("rows") or 0),
                     columns=int(meta.get("columns") or 0),
                     restorable_count=restorable_count,
-                    irreversible=_triples(meta.get("irreversible")),
                 )
             )
         except (TypeError, ValueError):
@@ -1017,7 +1464,7 @@ def list_runs() -> list[RunRecord]:
     return records
 
 
-def delete_run(run_id: str) -> None:
+def delete_run(run_id: str, cfg: dict[str, Any] | None = None) -> None:
     """Delete a saved run (masked copy, vault and metadata)."""
     target = _run_dir(run_id)
     if not target.is_dir():
@@ -1026,21 +1473,26 @@ def delete_run(run_id: str) -> None:
         shutil.rmtree(target)
     except OSError as exc:
         raise GuiError(f"删除记录失败：{exc}") from exc
+    record_gui_audit(cfg, "gui_run_delete", run_id=run_id)
 
 
-def restore_run(run_id: str, output_name: str | None = None) -> RestoredArtifact:
+def restore_run(
+    run_id: str,
+    output_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> RestoredArtifact:
     """Restore one saved run using its local vault and master key."""
     run_dir = _run_dir(run_id)
     meta = _load_run_meta(run_dir)
     if not meta:
         raise GuiError("该脱敏记录的元数据损坏，无法还原。")
-    masked_path = run_dir / "masked.xlsx"
+    masked_path = run_dir / str(meta.get("masked_file") or "masked.xlsx")
     vault_path = run_dir / "vault.enc"
     if not masked_path.is_file() or not vault_path.is_file():
         raise GuiError("该脱敏记录缺少脱敏副本或 vault 文件，无法还原。")
 
     source_filename = str(meta.get("source_filename") or "脱敏数据.xlsx")
-    masked_filename = str(meta.get("masked_filename") or "脱敏数据_脱敏后.xlsx")
+    masked_filename = str(meta.get("masked_filename") or "data_masked.xlsx")
     suggested = default_restore_name(source_filename)
     output_base = validate_output_name(output_name or suggested, source_filename)
     if output_base.casefold() == masked_filename.casefold():
@@ -1053,6 +1505,47 @@ def restore_run(run_id: str, output_name: str | None = None) -> RestoredArtifact
     if not isinstance(column_dtypes, dict):
         column_dtypes = None
 
+    file_type = str(meta.get("file_type") or "excel")
+    if file_type in {"word", "pdf"}:
+        _meta, vault = _load_run_vault(run_id)
+        mapping = token_map(vault)
+        try:
+            outcome = doc_mask.restore_document(masked_path.read_bytes(), file_type, mapping)
+        except RuntimeError as exc:
+            raise GuiError(str(exc)) from exc
+        except Exception as exc:
+            raise GuiError(f"还原该文档失败：{exc}") from exc
+        artifact = RestoredArtifact(
+            run_id=run_id,
+            source_filename=source_filename,
+            masked_filename=masked_filename,
+            suggested_output_name=suggested,
+            content=outcome["content"],
+            restored_columns=[],
+            unresolved_tokens=int(outcome["unresolved"]),
+            failed_cells=[],
+            total_restored_cells=int(outcome["replaced"]),
+            restored_numbers=0,
+            restored_dates=0,
+            replaced_tokens=int(outcome["replaced"]),
+        )
+        record_gui_audit(
+            cfg,
+            "gui_restore",
+            run_id=run_id,
+            file_type=file_type,
+            source_filename=source_filename,
+            masked_filename=masked_filename,
+            output_name=output_base,
+            replaced_tokens=artifact.replaced_tokens,
+            unresolved_tokens=artifact.unresolved_tokens,
+            restored_columns=0,
+            restored_numbers=0,
+            restored_dates=0,
+            changed_cells=artifact.total_restored_cells,
+        )
+        return artifact
+
     try:
         outcome = restore_workbook(
             masked_path,
@@ -1064,14 +1557,13 @@ def restore_run(run_id: str, output_name: str | None = None) -> RestoredArtifact
     except RestoreError as exc:
         raise GuiError(str(exc)) from exc
 
-    return RestoredArtifact(
+    artifact = RestoredArtifact(
         run_id=run_id,
         source_filename=source_filename,
         masked_filename=masked_filename,
         suggested_output_name=suggested,
         content=outcome.content,
         restored_columns=outcome.restored_columns,
-        irreversible=_triples(meta.get("irreversible")),
         unresolved_tokens=outcome.unresolved_tokens,
         failed_cells=outcome.failed_cells,
         total_restored_cells=outcome.total_restored_cells,
@@ -1079,3 +1571,427 @@ def restore_run(run_id: str, output_name: str | None = None) -> RestoredArtifact
         restored_dates=outcome.restored_dates,
         replaced_tokens=outcome.replaced_tokens,
     )
+    record_gui_audit(
+        cfg,
+        "gui_restore",
+        run_id=run_id,
+        file_type="excel",
+        source_filename=source_filename,
+        masked_filename=masked_filename,
+        output_name=output_base,
+        replaced_tokens=outcome.replaced_tokens,
+        unresolved_tokens=outcome.unresolved_tokens,
+        restored_columns=len(outcome.restored_columns),
+        restored_numbers=outcome.restored_numbers,
+        restored_dates=outcome.restored_dates,
+        changed_cells=outcome.total_restored_cells,
+    )
+    return artifact
+
+
+# ---------------------------------------------------------------------------
+# Token-map restore for arbitrary processed workbooks
+# ---------------------------------------------------------------------------
+
+
+def _scan_processed_workbook(data: bytes) -> tuple[set[str], set[str]]:
+    """Return ``(tokens, header_strings)`` from an uploaded workbook.
+
+    ``header_strings`` are distinct non-empty strings found in the first 10
+    rows of every sheet, used only to rank candidate saved runs by matching
+    transformable column names.
+    """
+    if not data:
+        raise GuiError("上传文件为空。")
+    try:
+        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=False)
+    except Exception as exc:
+        raise GuiError(
+            "无法读取上传的处理后表格，请确认它是有效的 .xlsx 文件（未加密、未损坏）。"
+        ) from exc
+    tokens: set[str] = set()
+    headers: set[str] = set()
+    try:
+        for ws in wb.worksheets:
+            for row_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                for value in row:
+                    if not isinstance(value, str):
+                        continue
+                    if "⟦T:" in value:
+                        tokens.update(TOKEN_RE.findall(value))
+                    if row_idx <= 10:
+                        text = value.strip()
+                        if text and len(text) <= 120:
+                            headers.add(text)
+    except Exception as exc:
+        raise GuiError(f"读取上传的处理后表格失败：{exc}") from exc
+    finally:
+        wb.close()
+    return tokens, headers
+
+
+def scan_processed_workbook(data: bytes, filename: str) -> set[str]:
+    """Return distinct ``⟦T:...⟧`` tokens found in an uploaded workbook."""
+    validate_source_filename(filename)
+    tokens, _headers = _scan_processed_workbook(data)
+    return tokens
+
+
+def _load_run_vault(run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    run_dir = _run_dir(run_id)
+    meta = _load_run_meta(run_dir)
+    if not meta:
+        raise GuiError("该脱敏记录的元数据损坏，无法还原。")
+    vault_path = run_dir / "vault.enc"
+    if not vault_path.is_file():
+        raise GuiError("该脱敏记录缺少 vault 文件，无法还原。")
+    key_path = master_key_path()
+    try:
+        key = key_path.read_bytes()
+    except OSError as exc:
+        raise GuiError("无法读取还原密钥文件。") from exc
+    if len(key) != 32:
+        raise GuiError("还原密钥长度不正确（应为 32 字节）。")
+    try:
+        vault = load_vault(vault_path, key)
+    except Exception as exc:
+        raise GuiError("vault 解密失败：密钥不匹配或文件损坏。") from exc
+    if not isinstance(vault, dict):
+        raise GuiError("vault 内容不完整，无法还原。")
+    return meta, vault
+
+
+def match_runs_for_tokens(tokens: set[str]) -> dict[str, int]:
+    """Return ``{run_id: matched_token_count}`` for all saved runs."""
+    matches: dict[str, int] = {}
+    if not tokens:
+        return {run.run_id: 0 for run in list_runs()}
+    for run in list_runs():
+        try:
+            _meta, vault = _load_run_vault(run.run_id)
+            mapping = token_map(vault)
+        except GuiError:
+            matches[run.run_id] = 0
+            continue
+        matches[run.run_id] = len(tokens & set(mapping))
+    return matches
+
+
+_TRANSFORM_KINDS = {"affine", "scale", "date_shift"}
+
+
+def _same_transform(policy_a: dict[str, Any], policy_b: dict[str, Any]) -> bool:
+    kind_a = str(policy_a.get("kind") or "")
+    kind_b = str(policy_b.get("kind") or "")
+    if kind_a != kind_b or kind_a not in _TRANSFORM_KINDS:
+        return False
+    params_a = policy_a.get("params") or {}
+    params_b = policy_b.get("params") or {}
+    if not isinstance(params_a, dict) or not isinstance(params_b, dict):
+        return False
+    try:
+        if kind_a == "affine":
+            return float(params_a.get("a")) == float(params_b.get("a")) and float(
+                params_a.get("b", 0.0) or 0.0
+            ) == float(params_b.get("b", 0.0) or 0.0)
+        if kind_a == "scale":
+            return float(params_a.get("a")) == float(params_b.get("a"))
+        if kind_a == "date_shift":
+            return int(params_a.get("delta_days")) == int(params_b.get("delta_days"))
+    except (TypeError, ValueError):
+        return False
+    return False
+
+
+def _column_restore_plan(
+    ws: Any,
+    vault: dict[str, Any],
+    meta: dict[str, Any],
+) -> tuple[list[tuple[int, str, str, dict[str, Any], bool]], set[int], list[str]]:
+    """Resolve numeric/date columns in a processed worksheet via vault metadata.
+
+    Matching rules (in order):
+    1. Worksheet title equals an original/written sheet name from the run, and
+       the header exists in that sheet's vault columns -> use that sheet's
+       column policy (unambiguous even when sheets share a column name);
+    2. Otherwise (a renamed/summary sheet, or a new column name not present on
+       a known sheet) match the header across all sheets of the run; use it
+       only when all candidate sheets carry the same transform parameters,
+       e.g. the run-wide ``date_shift`` delta. Differing candidates are
+       reported as ambiguous and left untouched.
+    """
+    sheets = vault.get("sheets")
+    if not isinstance(sheets, dict):
+        return [], None, []
+    all_columns: dict[str, dict[str, Any]] = {}
+    for sheet_name, sheet_info in sheets.items():
+        if isinstance(sheet_info, dict) and isinstance(sheet_info.get("columns"), dict):
+            all_columns[str(sheet_name)] = sheet_info["columns"]
+
+    sheet_map = meta.get("sheet_map")
+    if not isinstance(sheet_map, dict):
+        sheet_map = {}
+    dtypes_all = meta.get("column_dtypes")
+    if not isinstance(dtypes_all, dict):
+        dtypes_all = {}
+
+    global_candidates: dict[str, list[tuple[str, dict[str, Any], str]]] = {}
+    for sheet_name, columns in all_columns.items():
+        sheet_dtypes = dtypes_all.get(sheet_name) or {}
+        for name, policy in columns.items():
+            if not isinstance(policy, dict):
+                continue
+            if str(policy.get("kind") or "") not in _TRANSFORM_KINDS:
+                continue
+            global_candidates.setdefault(str(name), []).append(
+                (sheet_name, policy, str(sheet_dtypes.get(name, "")))
+            )
+
+    orig_sheet = ws.title if ws.title in all_columns else sheet_map.get(ws.title)
+    if orig_sheet not in all_columns:
+        orig_sheet = None
+
+    if orig_sheet is not None:
+        candidate_names = {
+            name
+            for name, pol in all_columns[orig_sheet].items()
+            if isinstance(pol, dict) and str(pol.get("kind") or "") in _TRANSFORM_KINDS
+        }
+    else:
+        candidate_names = set(global_candidates)
+    if not candidate_names:
+        return [], None, []
+
+    header_row: int | None = None
+    header_cells: list[tuple[int, str]] = []
+    max_scan = min(int(getattr(ws, "max_row", 0) or 0), 10)
+    for row_idx in range(1, max_scan + 1):
+        found: list[tuple[int, str]] = []
+        for cell in ws[row_idx]:
+            value = cell.value
+            if isinstance(value, str) and value.strip() in candidate_names:
+                found.append((int(cell.column), value.strip()))
+        if len(found) > len(header_cells):
+            header_cells = found
+            header_row = row_idx
+    if header_row is None or not header_cells:
+        return [], None, []
+
+    specs: list[tuple[int, str, str, dict[str, Any], bool]] = []
+    ambiguous: list[str] = []
+    for col_idx, header in header_cells:
+        policy: dict[str, Any] | None = None
+        dtype = ""
+        if orig_sheet is not None:
+            candidate = all_columns[orig_sheet].get(header)
+            if (
+                isinstance(candidate, dict)
+                and str(candidate.get("kind") or "") in _TRANSFORM_KINDS
+            ):
+                policy = candidate
+                dtype = str((dtypes_all.get(orig_sheet) or {}).get(header, ""))
+        else:
+            candidates = global_candidates.get(header, [])
+            if candidates and all(
+                _same_transform(candidates[0][1], item[1]) for item in candidates[1:]
+            ):
+                policy = candidates[0][1]
+                integer_flags = [_is_integer_dtype(item[2]) for item in candidates]
+                dtype = "int" if all(integer_flags) else ""
+            elif candidates:
+                ambiguous.append(f"{ws.title}.{header}")
+        if policy is None:
+            continue
+        kind = str(policy.get("kind") or "")
+        params = policy.get("params") or {}
+        if not isinstance(params, dict):
+            params = {}
+        specs.append((col_idx, header, kind, params, _is_integer_dtype(dtype)))
+    return specs, header_row, ambiguous
+
+
+def match_runs_for_workbook(data: bytes, filename: str) -> dict[str, dict[str, int]]:
+    """Rank saved runs for a processed workbook by token and column hits."""
+    validate_source_filename(filename)
+    tokens, headers = _scan_processed_workbook(data)
+    result: dict[str, dict[str, int]] = {}
+    for run in list_runs():
+        try:
+            _meta, vault = _load_run_vault(run.run_id)
+        except GuiError:
+            result[run.run_id] = {"tokens": 0, "columns": 0}
+            continue
+        token_hits = len(tokens & set(token_map(vault))) if tokens else 0
+        column_hits = 0
+        sheets = vault.get("sheets")
+        if isinstance(sheets, dict):
+            for sheet_info in sheets.values():
+                if not isinstance(sheet_info, dict):
+                    continue
+                columns = sheet_info.get("columns")
+                if not isinstance(columns, dict):
+                    continue
+                for name, policy in columns.items():
+                    if (
+                        isinstance(policy, dict)
+                        and str(policy.get("kind") or "") in _TRANSFORM_KINDS
+                        and str(name) in headers
+                    ):
+                        column_hits += 1
+        result[run.run_id] = {"tokens": token_hits, "columns": column_hits}
+    return result
+
+
+def restore_processed_workbook(
+    data: bytes,
+    filename: str,
+    run_id: str,
+    output_name: str | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> ProcessedRestoreResult:
+    """Restore masked tokens and reversible numeric/date columns in a processed workbook.
+
+    * ``token`` / ``text_redact``: replace ``⟦T:...⟧`` tokens anywhere via the
+      vault token map (works after filtering, pivoting, aggregation, copying);
+    * ``affine`` / ``scale`` / ``date_shift``: detect matching header columns
+      and invert each cell using the vault parameters.  Renamed worksheets
+      match columns by header across the run when parameters are identical;
+      conflicting candidates are skipped and reported as ambiguous.
+
+    Irreversible strategies do not exist in current versions; unmatched
+    tokens remain untouched.  The uploaded workbook structure is preserved.
+    """
+    source_base = validate_source_filename(filename)
+    meta, vault = _load_run_vault(run_id)
+    mapping = token_map(vault)
+
+    suggested = default_restore_name(source_base)
+    output_base = validate_output_name(output_name or suggested, source_base)
+
+    if not data:
+        raise GuiError("上传文件为空。")
+    try:
+        wb = load_workbook(io.BytesIO(data))
+    except Exception as exc:
+        raise GuiError(
+            "无法读取上传的处理后表格，请确认它是有效的 .xlsx 文件（未加密、未损坏）。"
+        ) from exc
+
+    replaced = 0
+    unresolved = 0
+    changed_cells = 0
+    restored_numbers = 0
+    restored_dates = 0
+    changed_sheets: list[str] = []
+    restored_counts: dict[tuple[str, str, str], int] = {}
+    ambiguous_columns: list[str] = []
+    try:
+        for ws in wb.worksheets:
+            sheet_changed = False
+
+            # 1) Token replacement anywhere in the sheet (including text cells).
+            for row in ws.iter_rows():
+                for cell in row:
+                    value = cell.value
+                    if not isinstance(value, str) or "⟦T:" not in value:
+                        continue
+
+                    def repl(match: re.Match[str]) -> str:
+                        nonlocal replaced, unresolved
+                        token = match.group(0)
+                        original = mapping.get(token)
+                        if original is None:
+                            unresolved += 1
+                            return token
+                        replaced += 1
+                        return original
+
+                    new_value = TOKEN_RE.sub(repl, value)
+                    if new_value != value:
+                        cell.value = new_value
+                        changed_cells += 1
+                        sheet_changed = True
+
+            # 2) Numeric/date column inversion using vault parameters.
+            specs, header_row, ambiguous = _column_restore_plan(ws, vault, meta)
+            ambiguous_columns.extend(ambiguous)
+            if specs and header_row:
+                for row in ws.iter_rows(min_row=header_row + 1):
+                    for col_idx, header, kind, params, is_integer in specs:
+                        if col_idx - 1 >= len(row):
+                            continue
+                        cell = row[col_idx - 1]
+                        value = cell.value
+                        if value is None:
+                            continue
+                        if kind in {"affine", "scale"}:
+                            restored, error = _restore_number(
+                                value, kind, params, is_integer
+                            )
+                            if error is not None:
+                                continue
+                            restored_numbers += 1
+                            if restored != value:
+                                cell.value = restored
+                                changed_cells += 1
+                                sheet_changed = True
+                            key = (ws.title, header, kind)
+                            restored_counts[key] = restored_counts.get(key, 0) + 1
+                        elif kind == "date_shift":
+                            restored_date, error = _restore_date(value, params)
+                            if error is not None:
+                                continue
+                            restored_dates += 1
+                            if restored_date != value:
+                                cell.value = restored_date
+                                changed_cells += 1
+                                sheet_changed = True
+                            key = (ws.title, header, kind)
+                            restored_counts[key] = restored_counts.get(key, 0) + 1
+
+            if sheet_changed:
+                changed_sheets.append(ws.title)
+        buffer = io.BytesIO()
+        wb.save(buffer)
+        content = buffer.getvalue()
+    except Exception as exc:
+        raise GuiError(f"还原处理后表格失败：{exc}") from exc
+    finally:
+        wb.close()
+
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    result = ProcessedRestoreResult(
+        result_id=f"{run_id}_{digest}",
+        run_id=run_id,
+        run_created_at=str(meta.get("created_at") or ""),
+        run_source_filename=str(meta.get("source_filename") or ""),
+        input_filename=source_base,
+        suggested_output_name=output_base,
+        content=content,
+        replaced_tokens=replaced,
+        unresolved_tokens=unresolved,
+        changed_cells=changed_cells,
+        sheets=changed_sheets,
+        restored_numbers=restored_numbers,
+        restored_dates=restored_dates,
+        restored_columns=[
+            {"sheet": sheet, "column": col, "kind": kind, "cells": count}
+            for (sheet, col, kind), count in restored_counts.items()
+        ],
+        ambiguous_columns=sorted(set(ambiguous_columns)),
+    )
+    record_gui_audit(
+        cfg,
+        "gui_restore_processed",
+        run_id=run_id,
+        input_filename=source_base,
+        output_name=output_base,
+        sheets=changed_sheets,
+        replaced_tokens=replaced,
+        unresolved_tokens=unresolved,
+        changed_cells=changed_cells,
+        restored_numbers=restored_numbers,
+        restored_dates=restored_dates,
+        ambiguous_columns=len(set(ambiguous_columns)),
+    )
+    return result

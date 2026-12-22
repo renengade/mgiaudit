@@ -87,11 +87,13 @@ masking:
     entities: [PERSON, EMAIL_ADDRESS, PHONE_NUMBER, CREDIT_CARD, IBAN_CODE, LOCATION]
     # columns: ["备注"]
 
-  # 额外可用策略：
-  #   redact              —— 整列打码，保留列结构（不可逆）
-  #   hash_nonreversible  —— 一致性 HMAC Token，不写 vault（不可逆）
-  #   format_token        —— 保留前后缀的格式 Token（不可逆，高风险）
-  #   bucket              —— 支持 bins / step / quantiles 三种配置
+  # 可用列策略（全部可逆）：
+  #   token       一致性 Token（可逆）
+  #   text_redact 自由文本内嵌 PII 替换为 Token（可逆）
+  #   affine      数值仿射 a*x+b（仅预览脱敏，本地计算用真值）
+  #   scale       比例缩放 a*x（仅预览脱敏，本地计算用真值）
+  #   date_shift  日期整体平移（仅预览脱敏，本地计算用真值）
+  #   keep        不脱敏（保留原值）
   columns:
     姓名: {kind: token, type: person}
     手机号: {kind: token, type: phone}
@@ -110,11 +112,10 @@ masking:
       columns:
         数值A: {kind: scale}
 
-    # 示例：B 表不需要证件号，整列移除；地址列单独做 Token 化。
+    # 示例：B 表地址列单独做 Token 化。
     明细B:
       sample_rows: 30
       columns:
-        证件号: {kind: drop}
         地址: {kind: token, type: address}
 
 # ---------------------------------------------------------------------------

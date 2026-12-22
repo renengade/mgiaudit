@@ -187,6 +187,11 @@ def _install_hint() -> None:
     print(f"  cd {PROJECT_ROOT} && uv sync", file=sys.stderr)
 
 
+def _bind_address() -> str:
+    value = os.environ.get("DATAMASK_WEB_ADDRESS", "").strip()
+    return value or "127.0.0.1"
+
+
 def _streamlit_cmd(port: int, *, headless: bool) -> list[str]:
     return [
         sys.executable,
@@ -195,7 +200,7 @@ def _streamlit_cmd(port: int, *, headless: bool) -> list[str]:
         "run",
         str(APP_FILE),
         "--server.address",
-        "127.0.0.1",
+        _bind_address(),
         "--server.port",
         str(port),
         "--server.headless",
@@ -434,6 +439,16 @@ def run_foreground(port: int | None, *, open_browser: bool) -> int:
         return 1
 
     opened = False
+    terminated = {"flag": False}
+    previous_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+        def _handle_sigterm(signum: int, frame: object) -> None:
+            terminated["flag"] = True
+            raise KeyboardInterrupt
+
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         while proc.poll() is None:
             if not opened and open_browser and _is_healthy(actual_port):
@@ -448,7 +463,10 @@ def run_foreground(port: int | None, *, open_browser: bool) -> int:
         except subprocess.TimeoutExpired:
             _terminate_process(proc.pid, force=True)
         print("\n已停止 datamask web。")
-        return 130
+        return 0 if terminated["flag"] else 130
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
     return int(proc.returncode or 0)
 
 

@@ -208,24 +208,16 @@ AGE_HINTS = ("年龄",)
 
 KIND_DESC = {
     "token": "一致性 Token（可逆，保留分组/计数）",
-    "hash_nonreversible": "一致性 HMAC Token（不可逆，不写 vault）",
-    "format_token": "格式保留 Token（不可逆，保留前后缀）",
-    "redact": "整列打码（不可逆，保留列结构）",
     "affine": "仿射缩放 a·x+b（仅预览脱敏；本地计算用真值）",
     "scale": "比例缩放 a·x（仅预览脱敏；本地计算用真值）",
     "date_shift": "日期整体平移（仅预览脱敏；本地计算用真值）",
-    "bucket": "分桶泛化（不可逆）",
     "text_redact": "自由文本内嵌 PII 替换为 Token",
     "keep": "保持原样",
-    "drop": "整列移除",
 }
 
 
 def infer_risk_level(kind: str, ptype: str = "generic") -> str:
     """Map a masking strategy to a coarse data-classification level."""
-    # format_token 保留前后缀、泄漏格式信息，固定按 L4 处理。
-    if kind in {"redact", "format_token"}:
-        return "L4"
     if kind == "token" and ptype in {
         "person",
         "phone",
@@ -238,7 +230,7 @@ def infer_risk_level(kind: str, ptype: str = "generic") -> str:
         "wxid",
     }:
         return "L4"
-    if kind in {"text_redact", "date_shift", "bucket", "hash_nonreversible"}:
+    if kind in {"text_redact", "date_shift"}:
         return "L3"
     if kind == "token" and ptype in {"address", "company"}:
         return "L3"
@@ -551,109 +543,21 @@ class Masker:
                 self._tokenize_series(df[col], policy.ptype, str(col))
 
     def _auto_policy(self, name: str, s: pd.Series, stats: dict[str, Any]) -> Policy:
-        low = name.lower()
+        """系统建议只看数据类型：日期→日期平移，文本→一致性 Token，数值→保留原值。"""
         non_null = s.dropna()
         if non_null.empty:
             return Policy("keep", note="空列", confidence=0.5, evidence=["empty"])
-
-        # 1) value-based PII (strongest signal)
-        if is_text_series(s):
-            vals = non_null.astype(str).head(300)
-            for ptype, pattern in PII_PATTERNS:
-                if _fullmatch_ratio(vals, pattern) >= 0.8:
-                    return Policy(
-                        "token",
-                        ptype,
-                        confidence=0.95,
-                        evidence=["value_regex"],
-                    )
-
-        # 2) header hints
-        if any(h in name for h in PHONE_HINTS) or "phone" in low or "mobile" in low:
-            return Policy("token", "phone", confidence=0.8, evidence=["column_name"])
-        if any(h in name for h in EMAIL_HINTS) or "email" in low:
-            return Policy("token", "email", confidence=0.8, evidence=["column_name"])
-        if any(h in name for h in ID_HINTS) or low in {"id", "uid", "uuid"}:
-            return Policy("token", "id", confidence=0.8, evidence=["column_name"])
-        if any(h in name for h in ADDRESS_HINTS):
-            return Policy("token", "address", confidence=0.8, evidence=["column_name"])
-        if any(h in name for h in PERSON_HINTS):
-            return Policy("token", "person", confidence=0.8, evidence=["column_name"])
-        if any(h in name for h in COMPANY_HINTS):
-            return Policy("token", "company", confidence=0.8, evidence=["column_name"])
-        if any(h in name for h in DATE_HINTS):
-            if pd.api.types.is_datetime64_any_dtype(s) or (
-                not pd.api.types.is_numeric_dtype(s)
-                and _parse_dates(non_null, sample=5000) is not None
-            ):
-                return Policy(
-                    "date_shift",
-                    confidence=0.85,
-                    evidence=["column_name", "date_parse"],
-                )
-
-        # 3) dtype based
         if pd.api.types.is_datetime64_any_dtype(s):
             return Policy("date_shift", confidence=0.9, evidence=["dtype_datetime"])
-        if pd.api.types.is_numeric_dtype(s):
-            if any(h in name for h in RATE_HINTS):
-                return Policy(
-                    "scale",
-                    confidence=0.75,
-                    evidence=["column_name", "dtype_numeric"],
-                )
-            if any(h in name for h in AGE_HINTS):
-                return Policy(
-                    "bucket",
-                    "age",
-                    {"bins": [0, 18, 25, 35, 45, 55, 65, 200]},
-                    confidence=0.8,
-                    evidence=["column_name", "dtype_numeric"],
-                )
-            # long integer-like values are usually phone / ID / card numbers
-            try:
-                numeric = pd.to_numeric(non_null, errors="coerce").dropna()
-                if len(numeric) and float((numeric % 1 == 0).mean()) > 0.95:
-                    if int(numeric.abs().max()) >= 10**10:
-                        return Policy(
-                            "token",
-                            "id",
-                            confidence=0.75,
-                            evidence=["dtype_numeric", "value_range"],
-                        )
-            except Exception:
-                pass
-            return Policy("affine", confidence=0.7, evidence=["dtype_numeric"])
-
-        # 4) text based
+        if pd.api.types.is_numeric_dtype(s) or pd.api.types.is_bool_dtype(s):
+            return Policy("keep", confidence=0.8, evidence=["dtype_numeric"])
         if is_text_series(s):
-            nunique = int(stats.get("nunique", 0) or s.nunique(dropna=True))
-            ratio = nunique / max(len(s), 1)
-            avg_len = float(stats.get("avg_len", 0.0) or 0.0)
-            # Short, repeated values are categories; long repeated values are
-            # free text and should keep their semantics with embedded PII
-            # redacted instead of being turned into opaque tokens.
-            if nunique <= 60 and ratio < 0.6 and avg_len <= 20:
-                return Policy(
-                    "token",
-                    "category",
-                    confidence=0.75,
-                    evidence=["value_cardinality"],
-                )
-            if _looks_like_name(non_null, stats):
-                return Policy(
-                    "token",
-                    "person",
-                    confidence=0.7,
-                    evidence=["value_pattern"],
-                )
             return Policy(
-                "text_redact",
-                "text",
-                confidence=0.6,
-                evidence=["text_heuristic"],
+                "token",
+                "generic",
+                confidence=0.7,
+                evidence=["dtype_text"],
             )
-
         return Policy("keep", confidence=0.5, evidence=["fallback"])
 
     # ---- token generation ----------------------------------------------
@@ -694,53 +598,6 @@ class Masker:
         if not bool(notna.all()):
             out.loc[~notna] = s[~notna]
         return out
-
-    def _hash_token(self, value: Any, ptype: str, field_name: str) -> str:
-        """Consistent, non-reversible HMAC token (never stored in the vault)."""
-        original = str(value)
-        digest = hmac.new(
-            self.salt.encode("utf-8"),
-            ("H|" + ptype + "|" + original).encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()[:12]
-        return f"⟦H:{digest}⟧"
-
-    def _hash_series(self, s: pd.Series, ptype: str, field_name: str) -> pd.Series:
-        if s.empty:
-            return s
-        notna = s.notna()
-        uniques = s[notna].unique()
-        if not len(uniques):
-            return s
-        mapping = {v: self._hash_token(v, ptype, field_name) for v in uniques}
-        out = s.map(mapping)
-        if not bool(notna.all()):
-            out.loc[~notna] = s[~notna]
-        return out
-
-    def _format_token(self, value: Any, policy: Policy) -> Any:
-        """Format-preserving but irreversible token.
-
-        Keeps the configured prefix/suffix and replaces the middle with stable
-        HMAC-derived digits, so grouping still works without storing the value.
-        """
-        if value is None or (isinstance(value, float) and pd.isna(value)):
-            return value
-        text = str(value)
-        prefix = int(policy.params.get("keep_prefix", 0))
-        suffix = int(policy.params.get("keep_suffix", 0))
-        if len(text) <= prefix + suffix:
-            return "***"
-        middle_len = len(text) - prefix - suffix
-        digest = hmac.new(
-            self.salt.encode("utf-8"),
-            ("F|" + policy.ptype + "|" + text).encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()
-        digits = "".join(
-            str(int(digest[i % len(digest)], 16) % 10) for i in range(middle_len)
-        )
-        return text[:prefix] + digits + (text[len(text) - suffix :] if suffix else "")
 
     def _ner_enabled(self, field_name: str) -> bool:
         """NER runs only for columns listed in masking.ner.columns (if set)."""
@@ -1000,19 +857,13 @@ class Masker:
                 precomputed[str(col)] = self._tokenize_series(
                     df[col], policy.ptype, str(col)
                 )
-            elif policy.kind == "hash_nonreversible":
-                precomputed[str(col)] = self._hash_series(
-                    df[col], policy.ptype, str(col)
-                )
 
         # Token registry is now stable for the text-redaction pass.
         self._refresh_known_values()
 
         for col in df.columns:
             policy = self.policies[col]
-            if policy.kind == "drop":
-                continue
-            if policy.kind in {"token", "hash_nonreversible"}:
+            if policy.kind == "token":
                 tokenized = precomputed[str(col)]
                 preview[col], exec_df[col] = tokenized, tokenized
             else:
@@ -1046,19 +897,6 @@ class Masker:
         if kind == "token":
             tokenized = self._tokenize_series(s, policy.ptype, col)
             return tokenized, tokenized
-
-        if kind == "hash_nonreversible":
-            hashed = self._hash_series(s, policy.ptype, col)
-            return hashed, hashed
-
-        if kind == "format_token":
-            formatted = s.map(lambda v: self._format_token(v, policy))
-            return formatted, formatted
-
-        if kind == "redact":
-            mask = str(policy.params.get("mask", "***"))
-            redacted = s.map(lambda v: None if pd.isna(v) else mask)
-            return redacted, redacted
 
         if kind == "text_redact":
             redacted = self._redact_series(s, col)
@@ -1134,40 +972,6 @@ class Masker:
             policy.params.update({"delta_days": self.date_delta})
             shifted = parsed + pd.Timedelta(days=self.date_delta)
             return shifted, parsed
-
-        if kind == "bucket":
-            numeric = pd.to_numeric(s, errors="coerce")
-            bins = policy.params.get("bins")
-            quantiles = policy.params.get("quantiles") or policy.params.get("q")
-            step = policy.params.get("step")
-            if bins is None and quantiles:
-                q = int(quantiles)
-                bucketed, computed = pd.qcut(
-                    numeric, q=q, retbins=True, duplicates="drop"
-                )
-                policy.params["bins"] = [float(x) for x in computed]
-                out = bucketed.astype(object).where(bucketed.notna(), None)
-                return out, out
-            if bins is None and step:
-                step_val = float(step)
-                if step_val <= 0:
-                    raise ValueError("bucket.step 必须大于 0")
-                vals = numeric.dropna()
-                if vals.empty:
-                    return numeric, numeric
-                start = math.floor(float(vals.min()) / step_val) * step_val
-                end = math.ceil(float(vals.max()) / step_val) * step_val + step_val
-                bins = [
-                    start + i * step_val
-                    for i in range(int(round((end - start) / step_val)) + 1)
-                ]
-                policy.params["bins"] = bins
-            if bins is None:
-                bins = [0, 18, 25, 35, 45, 55, 65, 200]
-            labels = [f"{bins[i]}-{bins[i + 1] - 1}" for i in range(len(bins) - 1)]
-            bucketed = pd.cut(numeric, bins=bins, labels=labels, right=False)
-            out = bucketed.astype(object).where(bucketed.notna(), None)
-            return out, out
 
         return s, s
 
@@ -1259,8 +1063,7 @@ class Masker:
         rows = []
         for col in df.columns:
             policy = self.policies.get(col)
-            if not policy or policy.kind == "drop":
-                # Dropped columns must not leak even their names/metadata.
+            if not policy:
                 continue
             rows.append(
                 {
