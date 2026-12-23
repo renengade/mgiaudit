@@ -29,7 +29,11 @@ from mgiaudit.direct_mode import (
     restore_direct_result,
 )
 from mgiaudit.executor import CodeRejected, normalize_result, run_code
-from mgiaudit.harness import build_file_harness_instructions, normalise_harness
+from mgiaudit.harness import (
+    build_file_harness_instructions,
+    normalise_harness,
+    validate_citations,
+)
 from mgiaudit.llm_client import BaseLLM
 from mgiaudit.risk import assess_sheet, overall_risk, profile_sheet
 from mgiaudit.masker import (
@@ -55,7 +59,7 @@ SYSTEM_PLAN = """\
 1. 分类/文本列的值是稳定 Token（形如 ⟦T:...⟧，可逆）。可以原样用于筛选、分组、去重、计数、连接；不要臆造 Token，也不要把它们当成人名/地名解释。
 2. 数值列在样例中经过缩放脱敏，仅用于了解分布形态。真实计算时不要依赖样例中的数值量级，禁止硬编码任何业务阈值、费率、日期边界。
 3. 所有业务参数从 params[键名] 读取；所有业务规则通过 rules[函数名] 调用。真实值和实现都在本地，不会发给你。
-4. 只输出一个 ```python 代码块。执行环境已预置 df、pd、np、params、rules、math、json、re、datetime、timedelta、statistics。
+4. 按 Harness 约束在代码块外给出必要说明，并输出一个 ```python 代码块；不得输出其他语言的代码块。执行环境已预置 df、pd、np、params、rules、math、json、re、datetime、timedelta、statistics。
 5. 代码必须把最终结果赋值给变量 result，类型可以是 DataFrame / Series / dict / 标量。
 6. 禁止读写文件、访问网络、使用 os/sys/subprocess/pickle 等；禁止调用 to_csv/to_excel 等写出方法。
 7. 聚合结果必须包含一个名为“记录数”的计数字段（本地依赖该列做小样本抑制；缺失时会触发警告，疑似计数的整型列会被启发式抑制）。
@@ -70,7 +74,7 @@ SYSTEM_PLAN = """\
     - `date_shift` 列：绝对日期/年月没有意义；只有顺序和间隔有意义；所有 sheet 使用同一平移量。
 14. 禁止在分析/建议中引用脱敏域的绝对数值、倍数或基于它们的分箱边界；用 p95/p5/median/rank 等相对表达。
 15. 脱敏后的分布只能作为线索；最终结论必须注明“需在本地用原始数据复核”，不要写成审计定性。
-16. 先给 1-3 句思路，然后给代码块。代码块外不要长篇解释。
+16. 代码块外的说明文字遵守 Harness 的回复语言与风格约束；必须保持仅输出一个 Python 代码块的输出契约，不得把代码放进解释性文本中省略。
 17. token/text_redact 列在本地执行帧中已经是 Token/脱敏文本；不要对这些列的文本做长度、子串、正则或“原文含义”推断，只能用于分组、计数、匹配和排序。
 """
 
@@ -96,7 +100,7 @@ SYSTEM_DIRECT = """\
 
 输出要求（只输出一个 JSON 对象，可放在 ```json 代码块内；不要输出 Python 代码或额外解释）：
 {
-  "narrative": "中文分析结论，分点、简洁，不要引用脱敏数值的绝对值",
+  "narrative": "分析结论（语言、风格、依据引用遵循 Harness 约束；不要引用脱敏数值的绝对值）",
   "columns": [
     {"name": "输出列名", "source": "输入列名或 null", "agg": "none|sum|mean|min|max|median|count|count_distinct|other"}
   ],
@@ -169,8 +173,16 @@ SYSTEM_INTERPRET = """\
 - 不要根据脱敏数值的绝对范围、是否大于 1、倍数关系推断业务口径；这些量没有业务含义。
 - 不要编造表中不存在的数据；不要反推脱敏前的原值。
 - 明确说明结论基于脱敏数据/缩放聚合，属于线索，需在本地用原始数据复核；不要写成审计定性。
-- 用中文输出，分点，先结论后建议，控制在 350 字以内。
+- 输出语言、风格、篇幅与依据引用遵守下方 Harness 约束；先结论后依据/建议，事实与推测分开。
 """
+
+
+def _harness_extras(cfg: dict) -> tuple[str, list[dict]]:
+    extra = cfg.get("harness_extra")
+    extra = extra if isinstance(extra, dict) else {}
+    workspace_instructions = str(extra.get("workspace_instructions") or "")
+    skills = extra.get("skills")
+    return workspace_instructions, skills if isinstance(skills, list) else []
 
 
 # ---------------------------------------------------------------------------
@@ -981,7 +993,13 @@ def _analyze_direct_sheet(
     """Direct mode: send all masked rows to the LLM and restore its JSON."""
     llm_cfg = cfg.get("llm", {}) or {}
     harness = normalise_harness(cfg.get("harness"))
-    direct_harness = "\n\n" + build_file_harness_instructions(harness, "direct")
+    workspace_instructions, skills = _harness_extras(cfg)
+    direct_harness = "\n\n" + build_file_harness_instructions(
+        harness,
+        "direct",
+        workspace_instructions=workspace_instructions,
+        skills=skills,
+    )
     direct_max_rows = int(llm_cfg.get("direct_max_rows", 5000) or 0)
     if direct_max_rows > 0 and len(preview) > direct_max_rows:
         raise ValueError(
@@ -1039,6 +1057,18 @@ def _analyze_direct_sheet(
         outcome.llm_result, max_result_rows, max_result_cols
     )
     warnings = list(outcome.warnings) + list(cap_warnings)
+    citation_warnings = validate_citations(
+        outcome.narrative,
+        harness,
+        sheet_name=sheet_name,
+        columns=[
+            *[str(c) for c in preview.columns],
+            *[str(c) for c in result_df.columns],
+            *[str(c) for c in shared_df.columns],
+        ],
+    )
+    if citation_warnings:
+        warnings.extend(citation_warnings)
 
     notes = [
         f"LLM 直出模式：向云端发送全部 {len(preview)} 行脱敏数据（不含原值），"
@@ -1145,9 +1175,18 @@ def _analyze_sheet(
     llm_mode: str = "code",
 ) -> dict[str, Any]:
     harness = normalise_harness(cfg.get("harness"))
-    plan_harness = "\n\n" + build_file_harness_instructions(harness, "plan")
+    workspace_instructions, skills = _harness_extras(cfg)
+    plan_harness = "\n\n" + build_file_harness_instructions(
+        harness,
+        "plan",
+        workspace_instructions=workspace_instructions,
+        skills=skills,
+    )
     interpret_harness = "\n\n" + build_file_harness_instructions(
-        harness, "interpret"
+        harness,
+        "interpret",
+        workspace_instructions=workspace_instructions,
+        skills=skills,
     )
     # The orchestrator may pass a cached frame so each sheet is read from disk
     # only once (the preload pass already read it).
@@ -1288,6 +1327,19 @@ def _analyze_sheet(
                 + ", ".join(sorted(set(residual)))
             ]
 
+    citation_warnings = validate_citations(
+        narrative,
+        harness,
+        sheet_name=sheet_name,
+        columns=[
+            *[str(c) for c in df.columns],
+            *[str(c) for c in result_df.columns],
+            *[str(c) for c in shared.columns],
+        ],
+    )
+    if citation_warnings:
+        warnings = list(warnings) + citation_warnings
+
     return {
         "sheet": sheet_name,
         "rows": len(df),
@@ -1343,9 +1395,18 @@ def analyze(
         raise ValueError("非 dry-run 模式需要传入 llm")
     llm_mode = _llm_mode(cfg)
     harness = normalise_harness(cfg.get("harness"))
-    plan_harness = "\n\n" + build_file_harness_instructions(harness, "plan")
+    workspace_instructions, skills = _harness_extras(cfg)
+    plan_harness = "\n\n" + build_file_harness_instructions(
+        harness,
+        "plan",
+        workspace_instructions=workspace_instructions,
+        skills=skills,
+    )
     interpret_harness = "\n\n" + build_file_harness_instructions(
-        harness, "interpret"
+        harness,
+        "interpret",
+        workspace_instructions=workspace_instructions,
+        skills=skills,
     )
 
     source_sha256 = sha256_file(excel_path)

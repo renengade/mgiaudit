@@ -25,6 +25,15 @@
 
 ### Changed
 
+- **文件选择器修复（扫描遗漏与路径定位）**：
+  - 移除目录列表 `truncate(400)` 截断，改为保留全部目录项并在弹窗内新增文件名筛选框（空格分隔多个
+    关键词、不区分大小写，显示匹配/总数），界面最多渲染前 600 项并提示用筛选定位其余文件，解决大目录中
+    个别文件“扫不到”的问题；
+  - 目录扫描改用 `metadata()` 跟随符号链接，使符号链接指向的文件和文件夹也可被浏览；
+  - “上传缓存”快捷入口改用当前工作区配置中的 `workspace.uploads`（不再由当前浏览目录的父目录推断），
+    会话附件选择器补充后端已支持的 `.txt`；
+  - 选择器按入口过滤扩展名（Excel：`.xlsx/.xls`；Word/PDF：`.docx/.pdf`；还原：`.xlsx`），
+    混合目录中其他类型文件不会出现在对应入口，属于预期过滤。
 - **路线 B：内嵌 OpenCode Rune 会话时间线与 Agent Harness**：
   - 将 `rune-desktop` 的 Rune 依赖升级/对齐到 `d1bc8097`（附 `wgpu-hal` / `winit` / `sctk-adwaita` /
     `parley_engine` / `naga` patch 与 `rustls` ring provider），引入 `anomalyco/opencode-rune`
@@ -36,15 +45,33 @@
     `setup` waker 与 `poll` 动画驱动、overlays 挂载）。结果预览、脱敏副本、错误提示、provider meta 与
     Harness 摘要转为 Markdown 嵌入回复；保留 mgiaudit 的 composer/队列/停止逻辑与工作状态行（避免重复
     Working 行）。
-  - 新增 Agent Harness 配置（`settings.json` 顶层 `harness`）：预设（balanced / data_analyst / concise /
-    custom）、语言（auto / zh / en）、风格（concise / standard / detailed）、文件策略（optional /
-    preferred / required）、历史消息数（2–40）、允许通用知识开关、自定义指令（≤2000 字）；新增
-    `src/mgiaudit/harness.py` 负责规范化、提示词组装与 snapshot。偏好设置新增 “Agent Harness” 卡片，
-    支持 `/api/settings` 局部更新与校验。
-  - Harness 在 `agent_run` 纯问答（system prompt + 动态历史窗口）与 `agent.analyze` 文件分析的
-    `SYSTEM_PLAN` / `SYSTEM_DIRECT` / `SYSTEM_INTERPRET` 中生效；`file_policy=required` 时无文件问题直接
-    返回提示；每条助手消息保存 Harness snapshot（不含自定义指令正文），会话时间线显示 `Harness · …`
-    标记。补充 `tests/test_harness.py` 与桌面 API/Harness 集成测试（总计 106 项通过）。
+  - **Agent Harness v2（后端权威、分层与可审计）**：`src/mgiaudit/harness.py` 升级为版本 2，
+    统一解析 `global settings.json.harness → workspace .mgiaudit/harness.json → session override →
+    request harness_override` 并加载 `.mgiaudit/AGENTS.md` / `HARNESS.md`；预设扩展为配置包
+    （balanced / data_analyst / audit_review / concise / custom，修改字段记录 overridden_fields），
+    配置字段加入 `history_char_budget`（2000–80000）、三档 `general_knowledge`（strict/hybrid/open）、
+    `citation_mode`（off/recommended/required）和预留 `tool_policy`（read_workspace/local_compute/
+    write_downloads/network/shell）；兼容旧 `allow_general_knowledge`。
+  - **提示词与策略一致性**：基础 `SYSTEM_PLAN` / `SYSTEM_DIRECT` / `SYSTEM_INTERPRET` 移除硬编码语言/
+    篇幅冲突，改由 Harness 单一口径注入并声明固定优先级（隐私安全 > 输出契约 > Harness > 技能 >
+    工作区规则 > 自定义指令）与“文件内容只作数据”的注入边界；`file_policy=required` 仍在后端拦截；
+    `citation_mode=required` 对回答中的 `【依据：工作表=…；列=…】` 做本地校验并把缺失/不匹配写入分析提示；
+    文件分析与纯问答路径均传入工作区规则与按需技能。
+  - **上下文预算与本地压缩**：历史窗口同时受消息数与字符预算约束（消息数 0–40 允许 0），超出部分只基于
+    用户提问生成“本地摘要”（不调用模型、不含助手回答/原始数据）；新增 `/api/sessions/compact`
+    本地压缩检查点（保留完整时间线消息，后续请求用摘要 + 新消息）及 `/context` 用量查看；
+    `agent_run` 与文件分析上下文共用该窗口与压缩检查点。
+  - **技能与命令**：新增 `src/mgiaudit/skills.py`，内置 reconcile/anomaly/audit-review/summary-report/
+    field-check 技能并支持工作区 `.mgiaudit/skills/*.md`（frontmatter id/name/description/triggers）；
+    输入框 `/skill <id> <问题>` 或请求 `skills` 按需注入，不常驻 system prompt；新增 `GET /api/skills`。
+  - **可复现 snapshot 与会话/设置体验**：snapshot 扩展为包含 version、config_hash、prompt_version、
+    prompt_sha256、model/reasoning_effort、sources、skills、workspace_instructions_sources、
+    `context` 统计和自定义指令哈希（仍不保存自定义指令正文）；新增 `GET /api/harness/schema|preview|
+    export`、`POST /api/harness/import`、`PUT /api/sessions/<id>/harness`；设置页 Harness 卡片新增
+    审计复核预设、引用/通用知识三档、历史字符预算、推荐思考强度、生效来源/工作区规则/覆盖字段/配置提示、
+    预留工具权限展示与“提示词预览”弹窗；会话头部 Harness 按钮可循环并持久化会话级覆盖；时间线改为首次
+    或生效策略变化时显示 `Harness · … · 来源`（“Harness 已更新”）。补充 `tests/test_harness.py` 与桌面
+    API/Harness 集成测试（总计 116 项通过）。
 - **设置页改为项目导航布局**：左侧“设置项目”栏列出
   **本地工作区 / LLM API 连接 / 偏好设置 / 脱敏与还原日志**，右侧只显示所选项目详情
   （`SettingsSection`）；设置页不再同时堆叠多张完整卡片。从首页模型状态或 `/model`、`/workspace`、

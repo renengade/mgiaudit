@@ -107,7 +107,7 @@ impl PickerPurpose {
             .unwrap_or("")
             .to_ascii_lowercase();
         match self {
-            Self::Task => matches!(ext.as_str(), "xlsx" | "xls" | "csv"),
+            Self::Task => matches!(ext.as_str(), "xlsx" | "xls" | "csv" | "txt"),
             Self::Excel => matches!(ext.as_str(), "xlsx" | "xls"),
             Self::Doc => matches!(ext.as_str(), "docx" | "pdf"),
             Self::Folder => false,
@@ -128,6 +128,7 @@ struct PickerState {
     purpose: PickerPurpose,
     cwd: PathBuf,
     path_edit: TextEdit,
+    filter: TextEdit,
     entries: Vec<PickerEntry>,
     error: Option<String>,
 }
@@ -211,6 +212,8 @@ struct State {
     recent_dir: PathBuf,
     pipeline_modal: bool,
     help_modal: bool,
+    harness_preview_open: bool,
+    harness_preview_text: String,
     task_popup_index: usize,
     task_popup_dismissed: String,
     api_base_url: TextEdit,
@@ -239,8 +242,12 @@ struct State {
     harness_style: String,
     harness_file_policy: String,
     harness_history: usize,
-    harness_allow_general: bool,
+    harness_history_budget: usize,
+    harness_general: String,
+    harness_citation: String,
     harness_custom: TextEdit,
+    session_harness_override: Option<Value>,
+    last_harness_context: Option<Value>,
     sv_knobs: rune_knobs::Knobs,
     sv_view: session_view::ViewState,
     sv_clock: f64,
@@ -314,6 +321,8 @@ impl State {
             recent_dir: default_picker_dir(),
             pipeline_modal: false,
             help_modal: false,
+            harness_preview_open: false,
+            harness_preview_text: String::new(),
             task_popup_index: 0,
             task_popup_dismissed: String::new(),
             api_base_url: TextEdit::default(),
@@ -342,8 +351,12 @@ impl State {
             harness_style: "standard".to_owned(),
             harness_file_policy: "optional".to_owned(),
             harness_history: 20,
-            harness_allow_general: true,
+            harness_history_budget: 16000,
+            harness_general: "hybrid".to_owned(),
+            harness_citation: "off".to_owned(),
             harness_custom: TextEdit::default(),
+            session_harness_override: None,
+            last_harness_context: None,
             sv_knobs: rune_knobs::Knobs::default(),
             sv_view: session_view::ViewState::default(),
             sv_clock: 0.0,
@@ -560,6 +573,8 @@ impl State {
         self.task_popup_index = 0;
         self.task_popup_dismissed.clear();
         self.task_history.reset();
+        self.session_harness_override = None;
+        self.last_harness_context = None;
         self.sync_session_transcript();
     }
 
@@ -696,6 +711,14 @@ impl State {
                     }
                 }
                 s.session_messages = messages;
+                s.session_harness_override = session["harness_override"]
+                    .as_object()
+                    .map(|_| session["harness_override"].clone());
+                s.last_harness_context = s.session_messages.iter().rev().find_map(|msg| {
+                    msg.get("harness")
+                        .and_then(|harness| harness.get("context"))
+                        .cloned()
+                });
                 s.sync_session_transcript();
                 let fallback_files = session["files"]
                     .as_array()
@@ -940,6 +963,17 @@ impl State {
         {
             self.session_messages.pop();
         }
+        if let Some(ctx) = value.get("harness").and_then(|h| h.get("context")) {
+            self.last_harness_context = Some(ctx.clone());
+        }
+        if let Some(override_value) = value
+            .get("session")
+            .and_then(|session| session.get("harness_override"))
+        {
+            self.session_harness_override = override_value
+                .as_object()
+                .map(|_| override_value.clone());
+        }
         self.sync_session_transcript();
         self.task_pending = None;
         self.task_phase = RunPhase::Idle;
@@ -1105,6 +1139,7 @@ impl State {
             purpose,
             cwd: dir.clone(),
             path_edit: TextEdit::new(dir.to_string_lossy().as_ref()),
+            filter: TextEdit::new(""),
             entries: Vec::new(),
             error: None,
         };
@@ -1128,6 +1163,7 @@ impl State {
             Ok(entries) => {
                 picker.cwd = dir.clone();
                 picker.path_edit.replace_text(dir.to_string_lossy().as_ref());
+                picker.filter.replace_text("");
                 picker.entries = entries;
                 picker.error = None;
             }
@@ -1373,10 +1409,19 @@ impl State {
         self.harness_history = harness["history_messages"]
             .as_u64()
             .unwrap_or(20)
-            .clamp(2, 40) as usize;
-        self.harness_allow_general = harness["allow_general_knowledge"]
-            .as_bool()
-            .unwrap_or(true);
+            .clamp(0, 40) as usize;
+        self.harness_history_budget = harness["history_char_budget"]
+            .as_u64()
+            .unwrap_or(16000)
+            .clamp(2000, 80000) as usize;
+        self.harness_general = harness["general_knowledge"]
+            .as_str()
+            .unwrap_or("hybrid")
+            .to_owned();
+        self.harness_citation = harness["citation_mode"]
+            .as_str()
+            .unwrap_or("off")
+            .to_owned();
         self.harness_custom.replace_text(
             harness["custom_instructions"]
                 .as_str()
@@ -1446,7 +1491,9 @@ impl State {
                 "style": self.harness_style,
                 "file_policy": self.harness_file_policy,
                 "history_messages": self.harness_history,
-                "allow_general_knowledge": self.harness_allow_general,
+                "history_char_budget": self.harness_history_budget,
+                "general_knowledge": self.harness_general,
+                "citation_mode": self.harness_citation,
                 "custom_instructions": self.harness_custom.text.clone(),
             }
         });
@@ -1479,8 +1526,59 @@ impl State {
         self.harness_style = "standard".to_owned();
         self.harness_file_policy = "optional".to_owned();
         self.harness_history = 20;
-        self.harness_allow_general = true;
+        self.harness_history_budget = 16000;
+        self.harness_general = "hybrid".to_owned();
+        self.harness_citation = "off".to_owned();
         self.harness_custom.replace_text("");
+        self.session_harness_override = None;
+        self.last_harness_context = None;
+    }
+
+    fn apply_harness_preset(&mut self, preset: &str) {
+        self.harness_preset = preset.to_owned();
+        if preset != "custom" {
+            let (style, policy, general, citation) = harness_preset_defaults(preset);
+            self.harness_style = style.to_owned();
+            self.harness_file_policy = policy.to_owned();
+            self.harness_general = general.to_owned();
+            self.harness_citation = citation.to_owned();
+        }
+    }
+
+    fn cycle_session_harness(&mut self) {
+        let Some(sid) = self.current_session_id.clone() else {
+            return;
+        };
+        if self.busy || self.task_phase.active() {
+            return;
+        }
+        const OPTIONS: [&str; 5] = ["", "balanced", "data_analyst", "audit_review", "concise"];
+        let current = self
+            .session_harness_override
+            .as_ref()
+            .and_then(|value| value["preset"].as_str())
+            .unwrap_or("");
+        let pos = OPTIONS.iter().position(|item| *item == current).unwrap_or(0);
+        let next = OPTIONS[(pos + 1) % OPTIONS.len()];
+        let payload = if next.is_empty() {
+            json!({"harness_override": Value::Null})
+        } else {
+            json!({"harness_override": {"preset": next}})
+        };
+        let path = format!("/api/sessions/{sid}/harness");
+        self.spawn_job_with(
+            tr("正在更新会话 Harness…", "Updating session harness…"),
+            false,
+            move |base| put_json(&base, &path, &payload),
+            |s, value| {
+                s.session_harness_override = value["session"]["harness_override"]
+                    .as_object()
+                    .map(|_| value["session"]["harness_override"].clone());
+                if let Some(effective) = value.get("effective") {
+                    s.settings["harness_effective"] = effective.clone();
+                }
+            },
+        );
     }
 
     fn toggle_sidebar(&mut self) {
@@ -1500,6 +1598,66 @@ impl State {
 
     fn close_pipeline_modal(&mut self, tx: &mut Tx) {
         self.pipeline_modal = false;
+        tx.instant();
+    }
+
+    fn open_harness_preview(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.spawn_job_with(
+            tr("正在生成系统提示词预览…", "Building system prompt preview…"),
+            false,
+            |base| get_json(&base, "/api/harness/preview"),
+            |s, value| {
+                let mut text = String::new();
+                for (label, key) in [
+                    ("QA", "qa"),
+                    ("Plan", "plan"),
+                    ("Direct", "direct"),
+                    ("Interpret", "interpret"),
+                ] {
+                    if let Some(prompt) = value["prompts"][key].as_str() {
+                        text.push_str(&format!("===== {label} =====\n{prompt}\n\n"));
+                    }
+                }
+                if let Some(effective) = value.get("effective") {
+                    let mut header = String::new();
+                    if let Some(layers) = effective["layers"].as_array() {
+                        let names: Vec<&str> = layers
+                            .iter()
+                            .filter_map(|layer| layer["name"].as_str())
+                            .collect();
+                        header.push_str(&format!("layers: {}\n", names.join(" -> ")));
+                    }
+                    if let Some(overridden) = effective["overridden_fields"].as_array() {
+                        let fields: Vec<&str> = overridden
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect();
+                        if !fields.is_empty() {
+                            header.push_str(&format!(
+                                "overridden: {}\n",
+                                fields.join(", ")
+                            ));
+                        }
+                    }
+                    if !header.is_empty() {
+                        text.insert_str(0, &header);
+                    }
+                }
+                s.harness_preview_text = if text.trim().is_empty() {
+                    tr("暂无提示词预览。", "No prompt preview available.").to_owned()
+                } else {
+                    text
+                };
+                s.harness_preview_open = true;
+            },
+        );
+    }
+
+    fn close_harness_preview(&mut self, tx: &mut Tx) {
+        self.harness_preview_open = false;
         tx.instant();
     }
 
@@ -2099,7 +2257,7 @@ fn is_suggestion_file(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(ext.as_str(), "xlsx" | "xls" | "csv" | "docx" | "pdf")
+    matches!(ext.as_str(), "xlsx" | "xls" | "csv" | "txt" | "docx" | "pdf")
 }
 
 fn format_file_size(bytes: u64) -> String {
@@ -2112,19 +2270,29 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
+fn picker_name_matches(name: &str, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    let name = name.to_lowercase();
+    query.split_whitespace().all(|token| name.contains(token))
+}
+
 fn read_picker_entries(dir: &Path, purpose: PickerPurpose) -> Result<Vec<PickerEntry>, String> {
     let read = std::fs::read_dir(dir).map_err(|err| format!("无法读取目录：{err}"))?;
     let mut entries = Vec::new();
     for item in read.flatten() {
         let path = item.path();
-        let Ok(file_type) = item.file_type() else {
-            continue;
-        };
         let name = item.file_name().to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
-        let is_dir = file_type.is_dir();
+        // Follow symlinks so linked folders/files are browsable just like local entries.
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
         if purpose == PickerPurpose::Folder {
             if !is_dir {
                 continue;
@@ -2132,11 +2300,7 @@ fn read_picker_entries(dir: &Path, purpose: PickerPurpose) -> Result<Vec<PickerE
         } else if !is_dir && !purpose.accepts(&path) {
             continue;
         }
-        let size = if is_dir {
-            0
-        } else {
-            item.metadata().map(|m| m.len()).unwrap_or(0)
-        };
+        let size = if is_dir { 0 } else { meta.len() };
         entries.push(PickerEntry {
             name,
             path,
@@ -2149,7 +2313,6 @@ fn read_picker_entries(dir: &Path, purpose: PickerPurpose) -> Result<Vec<PickerE
             .cmp(&a.is_dir)
             .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
     });
-    entries.truncate(400);
     Ok(entries)
 }
 
@@ -2167,6 +2330,9 @@ const TASK_COMMANDS: &[(&str, &str)] = &[
     ("/model", "打开设置配置模型 API 连接"),
     ("/workspace", "打开设置中的本地工作区"),
     ("/prefs", "打开偏好设置：语言、主题、缩放与会话输入"),
+    ("/skill", "使用技能：/skill <id> <问题>（reconcile/anomaly/audit-review/summary-report/field-check）"),
+    ("/compact", "压缩当前会话上下文（本地摘要，仅保留用户主题）"),
+    ("/context", "查看上一轮上下文用量（历史条数/字符预算/压缩）"),
     ("/clear", "清空当前输入与已添加文件"),
     ("/help", "查看 @ 与 / 使用帮助"),
 ];
@@ -2187,6 +2353,18 @@ fn task_command_desc(cmd: &'static str) -> &'static str {
         "/prefs" => tr(
             "打开偏好设置：语言、主题、缩放与会话输入",
             "Open Preferences: language, theme, zoom and composer options",
+        ),
+        "/skill" => tr(
+            "使用技能：/skill <id> <问题>（reconcile/anomaly/audit-review/summary-report/field-check）",
+            "Use a skill: /skill <id> <question> (reconcile/anomaly/audit-review/summary-report/field-check)",
+        ),
+        "/compact" => tr(
+            "压缩当前会话上下文（本地摘要，仅保留用户主题）",
+            "Compact the current session context (local user-topic summary)",
+        ),
+        "/context" => tr(
+            "查看上一轮上下文用量（历史条数/字符预算/压缩）",
+            "Show the last turn's context usage (history, budget, compaction)",
         ),
         "/clear" => tr("清空当前输入与已添加文件", "Start a new session"),
         "/help" => tr("查看 @ 与 / 使用帮助", "Show @ file and / command help"),
@@ -2482,6 +2660,50 @@ impl State {
                 } else {
                     self.begin_agent();
                 }
+            }
+            "/skill" => {
+                self.task_question.replace_text("/skill ");
+                self.task_question.focus = "/skill ".len();
+                self.task_question.anchor = "/skill ".len();
+                self.notice = Some(
+                    tr(
+                        "输入技能 ID 与问题，例如 /skill reconcile 核对两张表；可用技能：reconcile / anomaly / audit-review / summary-report / field-check。",
+                        "Type a skill id and question, e.g. /skill reconcile compare two tables. Skills: reconcile / anomaly / audit-review / summary-report / field-check.",
+                    )
+                    .into(),
+                );
+            }
+            "/compact" => {
+                if let Some(sid) = self.current_session_id.clone() {
+                    let payload = json!({"id": sid});
+                    self.spawn_job(
+                        tr("正在压缩当前会话上下文…", "Compacting session context…"),
+                        move |base| post_json(&base, "/api/sessions/compact", &payload),
+                        |s, value| {
+                            let topics = value["compacted"]["topics"].as_u64().unwrap_or(0);
+                            s.notice = Some(if ui_language_en() {
+                                format!(
+                                    "Context compacted locally ({topics} user topics retained in summary)."
+                                )
+                            } else {
+                                format!(
+                                    "已压缩当前上下文（本地摘要，保留 {topics} 个用户主题）。"
+                                )
+                            });
+                        },
+                    );
+                } else {
+                    self.notice = Some(
+                        tr(
+                            "当前没有可压缩的会话。",
+                            "There is no session context to compact yet.",
+                        )
+                        .into(),
+                    );
+                }
+            }
+            "/context" => {
+                self.notice = Some(harness_context_notice(self.last_harness_context.as_ref()));
             }
             "/clear" => {
                 self.start_new_session(tx);
@@ -3071,8 +3293,27 @@ fn harness_preset_label(value: &str) -> &'static str {
     match value {
         "data_analyst" => tr("数据分析", "Data analyst"),
         "concise" => tr("简洁", "Concise"),
+        "audit_review" => tr("审计复核", "Audit review"),
         "custom" => tr("自定义", "Custom"),
         _ => tr("标准", "Balanced"),
+    }
+}
+
+fn harness_preset_defaults(value: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    match value {
+        "data_analyst" => ("standard", "preferred", "hybrid", "recommended"),
+        "concise" => ("concise", "optional", "hybrid", "off"),
+        "audit_review" => ("detailed", "preferred", "strict", "required"),
+        "custom" => ("standard", "optional", "hybrid", "off"),
+        _ => ("standard", "optional", "hybrid", "off"),
+    }
+}
+
+fn harness_effort_hint(value: &str) -> &'static str {
+    match value {
+        "data_analyst" | "audit_review" => tr("高", "High"),
+        "concise" => tr("低", "Low"),
+        _ => tr("中", "Medium"),
     }
 }
 
@@ -3092,16 +3333,147 @@ fn harness_policy_label(value: &str) -> &'static str {
     }
 }
 
+fn harness_general_label(value: &str) -> &'static str {
+    match value {
+        "strict" => tr("通用知识·严谨", "General·Strict"),
+        "open" => tr("通用知识·开放", "General·Open"),
+        _ => tr("通用知识·混合", "General·Hybrid"),
+    }
+}
+
+fn harness_citation_label(value: &str) -> &'static str {
+    match value {
+        "required" => tr("引用·必须", "Citations·Required"),
+        "recommended" => tr("引用·建议", "Citations·Recommended"),
+        _ => tr("引用·关闭", "Citations·Off"),
+    }
+}
+
+fn harness_tool_effect_label(value: &str) -> &'static str {
+    match value {
+        "allow" => tr("允许", "Allow"),
+        "ask" => tr("需确认", "Ask"),
+        _ => tr("禁止", "Deny"),
+    }
+}
+
 fn harness_summary_value(value: &Value) -> String {
     let preset = value["preset"].as_str().unwrap_or("balanced");
     let style = value["style"].as_str().unwrap_or("standard");
     let policy = value["file_policy"].as_str().unwrap_or("optional");
-    format!(
+    let general = value["general_knowledge"].as_str().unwrap_or("hybrid");
+    let citation = value["citation_mode"].as_str().unwrap_or("off");
+    let mut out = format!(
         "{} · {} · {}",
         harness_preset_label(preset),
         harness_style_label(style),
         harness_policy_label(policy)
+    );
+    if citation != "off" {
+        out.push_str(" · ");
+        out.push_str(harness_citation_label(citation));
+    }
+    if general != "hybrid" {
+        out.push_str(" · ");
+        out.push_str(harness_general_label(general));
+    }
+    out
+}
+
+fn harness_policy_key(value: &Value) -> String {
+    let source = value["sources"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let skills = value["skills"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let ws = value["workspace_instructions_sources"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let config_hash = value["config_hash"].as_str().unwrap_or("");
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        config_hash,
+        value["preset"].as_str().unwrap_or(""),
+        value["style"].as_str().unwrap_or(""),
+        value["file_policy"].as_str().unwrap_or(""),
+        value["general_knowledge"].as_str().unwrap_or(""),
+        value["citation_mode"].as_str().unwrap_or(""),
+        skills,
+        format!("{source}|{ws}")
     )
+}
+
+fn harness_context_notice(ctx: Option<&Value>) -> String {
+    let Some(ctx) = ctx else {
+        return tr(
+            "暂无上下文用量；发送一条消息后可查看上一轮统计。",
+            "No context usage yet; send a message to inspect the last turn.",
+        )
+        .to_owned();
+    };
+    let used_msgs = ctx["used_messages"].as_u64().unwrap_or(0);
+    let limit = ctx["limit"].as_u64().unwrap_or(0);
+    let used_chars = ctx["used_chars"].as_u64().unwrap_or(0);
+    let budget = ctx["budget_chars"].as_u64().unwrap_or(0);
+    let truncated = ctx["truncated"].as_bool().unwrap_or(false);
+    let compacted = ctx["compacted"].as_bool().unwrap_or(false);
+    let summarized = ctx["summary_included"].as_bool().unwrap_or(false);
+    let skills = ctx["skills"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let mut out = if ui_language_en() {
+        format!(
+            "Last context: history {used_msgs}/{limit} messages · {used_chars}/{budget} chars · {} · {} · {}",
+            if truncated { "truncated" } else { "complete" },
+            if compacted { "compacted" } else { "not compacted" },
+            if summarized { "local summary included" } else { "no summary" }
+        )
+    } else {
+        format!(
+            "上一轮上下文：历史 {used_msgs}/{limit} 条 · {used_chars}/{budget} 字 · {} · {} · {}",
+            if truncated { "已截断" } else { "完整" },
+            if compacted { "已压缩" } else { "未压缩" },
+            if summarized { "含本地摘要" } else { "无摘要" }
+        )
+    };
+    if !skills.is_empty() {
+        let suffix = if ui_language_en() {
+            format!(" · skills: {skills}")
+        } else {
+            format!(" · 技能：{skills}")
+        };
+        out.push_str(&suffix);
+    }
+    out
 }
 
 fn ui_zoom() -> f32 {
@@ -4343,36 +4715,70 @@ fn page_task(s: &State, o: Pal) -> El {
         .min_h(0.0)
         .items_center()
         .gap(0.0);
-    root = root.child(
-        row()
-            .key("session-header")
-            .w_full()
-            .h(46.0)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(icon(&ic::COMMENT, 16.0).color(o.muted))
-            .child(
-                text(current_title)
-                    .font(f_title())
-                    .color(o.text)
-                    .grow(1.0)
-                    .truncate(),
+    let mut session_header = row()
+        .key("session-header")
+        .w_full()
+        .h(46.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&ic::COMMENT, 16.0).color(o.muted))
+        .child(
+            text(current_title)
+                .font(f_title())
+                .color(o.text)
+                .grow(1.0)
+                .truncate(),
+        );
+    if s.current_session_id.is_some() {
+        let override_preset = s
+            .session_harness_override
+            .as_ref()
+            .and_then(|value| value["preset"].as_str());
+        let harness_label = if let Some(preset) = override_preset {
+            format!(
+                "Harness · {} ({})",
+                harness_preset_label(preset),
+                tr("会话", "session")
             )
-            .child(
-                ui_button(
-                    "new-session-top",
-                    tr("新会话", "New session"),
-                    Some(&ic::PLUS),
-                    false,
-                    s.busy,
-                    o,
-                )
-                    .h(30.0)
-                    .px(10.0)
-                    .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
-            ),
+        } else {
+            let global_preset = s.settings["harness_effective"]["harness"]["preset"]
+                .as_str()
+                .unwrap_or(&s.harness_preset);
+            format!(
+                "Harness · {} ({})",
+                harness_preset_label(global_preset),
+                tr("全局", "global")
+            )
+        };
+        session_header = session_header.child(
+            ui_button(
+                "session-harness-cycle",
+                harness_label,
+                None,
+                false,
+                s.busy || s.task_phase.active(),
+                o,
+            )
+            .h(30.0)
+            .px(10.0)
+            .on_press(|s: &mut State| s.cycle_session_harness()),
+        );
+    }
+    session_header = session_header.child(
+        ui_button(
+            "new-session-top",
+            tr("新会话", "New session"),
+            Some(&ic::PLUS),
+            false,
+            s.busy,
+            o,
+        )
+            .h(30.0)
+            .px(10.0)
+            .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
     );
+    root = root.child(session_header);
     root = root.child(
         col()
             .key("session-messages")
@@ -4539,6 +4945,7 @@ fn preview_markdown(preview: &Value) -> Option<String> {
 
 fn build_session_transcript(messages: &[Value], session_id: &str, base_ms: i64) -> Transcript {
     let mut data: Vec<Value> = Vec::new();
+    let mut last_harness_key = String::new();
     for (idx, msg) in messages.iter().enumerate() {
         let role = as_str(msg, "role");
         let raw_id = as_str(msg, "id");
@@ -4651,9 +5058,34 @@ fn build_session_transcript(messages: &[Value], session_id: &str, base_ms: i64) 
                     ));
                 }
             }
-            if msg.get("harness").is_some() {
-                text.push_str("\n\n> **Harness** · ");
-                text.push_str(&harness_summary_value(&msg["harness"]));
+            if let Some(harness) = msg.get("harness") {
+                let key = harness_policy_key(harness);
+                if key != last_harness_key {
+                    let label = if last_harness_key.is_empty() {
+                        tr("**Harness**", "**Harness**")
+                    } else {
+                        tr("**Harness 已更新**", "**Harness updated**")
+                    };
+                    let sources = harness["sources"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" → ")
+                        })
+                        .unwrap_or_default();
+                    text.push_str("\n\n> ");
+                    text.push_str(label);
+                    text.push_str(" · ");
+                    text.push_str(&harness_summary_value(harness));
+                    if !sources.is_empty() {
+                        text.push_str(" · ");
+                        text.push_str(&sources);
+                    }
+                    last_harness_key = key;
+                }
             }
             if text.trim().is_empty() {
                 text = tr("（无内容）", "(empty)").to_owned();
@@ -7076,11 +7508,105 @@ fn page_settings(s: &State, o: Pal) -> El {
                 ),
         );
     let harness_card = {
-        let harness_summary = format!(
-            "{} · {} · {}",
-            harness_preset_label(&s.harness_preset),
-            harness_style_label(&s.harness_style),
-            harness_policy_label(&s.harness_file_policy)
+        let harness_summary = harness_summary_value(&json!({
+            "preset": s.harness_preset.as_str(),
+            "style": s.harness_style.as_str(),
+            "file_policy": s.harness_file_policy.as_str(),
+            "general_knowledge": s.harness_general.as_str(),
+            "citation_mode": s.harness_citation.as_str(),
+        }));
+        let effective = &s.settings["harness_effective"];
+        let field_label = |field: &str| -> String {
+            match field {
+                "style" => tr("回答风格", "Style").to_owned(),
+                "file_policy" => tr("文件策略", "File policy").to_owned(),
+                "general_knowledge" => tr("通用知识", "General knowledge").to_owned(),
+                "citation_mode" => tr("引用依据", "Citations").to_owned(),
+                other => other.to_owned(),
+            }
+        };
+        let sources_text = effective["sources"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            })
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "global".to_owned());
+        let mut effective_parts = vec![format!(
+            "{}{}",
+            tr("生效来源：", "Sources: "),
+            sources_text
+        )];
+        let ws_rules = effective["workspace_instructions_sources"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if !ws_rules.is_empty() {
+            effective_parts.push(format!(
+                "{}{}",
+                tr("工作区规则：", "Workspace rules: "),
+                ws_rules
+            ));
+        }
+        let overridden_text = effective["overridden_fields"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(field_label)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            })
+            .unwrap_or_default();
+        if !overridden_text.is_empty() {
+            effective_parts.push(format!(
+                "{}{}",
+                tr("已覆盖预设字段：", "Overridden preset fields: "),
+                overridden_text
+            ));
+        }
+        let warnings_text = effective["warnings"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("；")
+            })
+            .unwrap_or_default();
+        if !warnings_text.is_empty() {
+            effective_parts.push(format!(
+                "{}{}",
+                tr("配置提示：", "Config notices: "),
+                warnings_text
+            ));
+        }
+        let effective_line = effective_parts.join(" · ");
+        let tool_policy = &effective["harness"]["tool_policy"];
+        let tool_effect = |key: &str, fallback: &str| {
+            harness_tool_effect_label(tool_policy[key].as_str().unwrap_or(fallback))
+        };
+        let tool_policy_text = format!(
+            "{}{} · {} · {} · {} · {} {}",
+            tr("工具权限（预留）：", "Tool policy (reserved): "),
+            format!("{} {}", tr("读取工作区", "read workspace"), tool_effect("read_workspace", "allow")),
+            format!("{} {}", tr("本地计算", "local compute"), tool_effect("local_compute", "allow")),
+            format!("{} {}", tr("下载写入", "write downloads"), tool_effect("write_downloads", "ask")),
+            format!("{} {}", tr("网络", "network"), tool_effect("network", "deny")),
+            tr("Shell", "Shell"),
+            tool_effect("shell", "deny")
         );
         let custom_input = auto_grow(
             text_input(&s.harness_custom, f_body())
@@ -7088,8 +7614,8 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .label(tr("自定义 Harness 指令", "Custom harness instructions"))
                 .placeholder(
                     tr(
-                        "可选：追加到系统提示词的回复约束，例如“先给结论，再列依据；引用工作表和列名”。",
-                        "Optional instructions appended to the system prompt, e.g. “Lead with the conclusion, then evidence; cite sheets and columns”.",
+                        "可选：较低优先级的回复约束，例如“先给结论，再列依据；引用工作表和列名”。",
+                        "Optional lower-priority instructions, e.g. “Lead with the conclusion, then evidence; cite sheets and columns”.",
                     ),
                     o.faint,
                 )
@@ -7131,8 +7657,8 @@ fn page_settings(s: &State, o: Pal) -> El {
             )
             .child(
                 text(tr(
-                    "约束对话与文件回答的系统提示词、回复语言、风格、文件策略、历史窗口、通用知识与自定义指令；保存后对新请求生效。",
-                    "Controls the system prompt, reply language/style, file policy, history window, general knowledge and custom instructions; applied to new requests after saving.",
+                    "由 Python 后端统一解析优先级（隐私安全 > 输出契约 > Harness > 技能 > 工作区规则 > 自定义指令）；预设是配置包，保存后对新请求生效。",
+                    "Resolved by the Python backend with fixed precedence (privacy > output contract > harness > skills > workspace rules > custom instructions); presets are bundles applied to new requests after saving.",
                 ))
                 .font(f_body())
                 .color(o.muted)
@@ -7161,9 +7687,7 @@ fn page_settings(s: &State, o: Pal) -> El {
                         )
                         .h(30.0)
                         .px(10.0)
-                        .on_press(|s: &mut State| {
-                            s.harness_preset = "balanced".to_owned();
-                        }),
+                        .on_press(|s: &mut State| s.apply_harness_preset("balanced")),
                     )
                     .child(
                         ui_button(
@@ -7176,9 +7700,20 @@ fn page_settings(s: &State, o: Pal) -> El {
                         )
                         .h(30.0)
                         .px(10.0)
-                        .on_press(|s: &mut State| {
-                            s.harness_preset = "data_analyst".to_owned();
-                        }),
+                        .on_press(|s: &mut State| s.apply_harness_preset("data_analyst")),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-preset-audit-review",
+                            tr("审计复核", "Audit review"),
+                            None,
+                            s.harness_preset == "audit_review",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| s.apply_harness_preset("audit_review")),
                     )
                     .child(
                         ui_button(
@@ -7191,9 +7726,7 @@ fn page_settings(s: &State, o: Pal) -> El {
                         )
                         .h(30.0)
                         .px(10.0)
-                        .on_press(|s: &mut State| {
-                            s.harness_preset = "concise".to_owned();
-                        }),
+                        .on_press(|s: &mut State| s.apply_harness_preset("concise")),
                     )
                     .child(
                         ui_button(
@@ -7206,10 +7739,22 @@ fn page_settings(s: &State, o: Pal) -> El {
                         )
                         .h(30.0)
                         .px(10.0)
-                        .on_press(|s: &mut State| {
-                            s.harness_preset = "custom".to_owned();
-                        }),
+                        .on_press(|s: &mut State| s.apply_harness_preset("custom")),
                     ),
+            )
+            .child(
+                text(format!(
+                    "{} {} · {}",
+                    tr("推荐思考强度：", "Suggested thinking effort: "),
+                    harness_effort_hint(&s.harness_preset),
+                    tr(
+                        "预设提供配置包的默认值，单独修改字段会标记为“已覆盖预设”。",
+                        "Presets set bundle defaults; changing a field marks it as overridden."
+                    )
+                ))
+                .font(f_small())
+                .color(o.faint)
+                .wrap(),
             )
             .child(
                 row()
@@ -7390,6 +7935,142 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .w_full()
                     .center_y()
                     .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        text(tr("引用依据", "Citations"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-citation-off",
+                            tr("关闭", "Off"),
+                            None,
+                            s.harness_citation == "off",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_citation = "off".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-citation-recommended",
+                            tr("建议", "Recommended"),
+                            None,
+                            s.harness_citation == "recommended",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_citation = "recommended".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-citation-required",
+                            tr("必须引用", "Required"),
+                            None,
+                            s.harness_citation == "required",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_citation = "required".to_owned();
+                        }),
+                    )
+                    .child(
+                        text(tr(
+                            "引用格式：`【依据：工作表=…；列=…；筛选/范围=…】`，后端会校验并在缺失时给出提示",
+                            "Citation format: `【依据：工作表=…；列=…】`; backend validates and warns when missing",
+                        ))
+                        .font(f_small())
+                        .color(o.faint)
+                        .grow(1.0)
+                        .wrap(),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        text(tr("通用知识", "General knowledge"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-general-strict",
+                            tr("严谨", "Strict"),
+                            None,
+                            s.harness_general == "strict",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_general = "strict".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-general-hybrid",
+                            tr("混合", "Hybrid"),
+                            None,
+                            s.harness_general == "hybrid",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_general = "hybrid".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-general-open",
+                            tr("开放", "Open"),
+                            None,
+                            s.harness_general == "open",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_general = "open".to_owned();
+                        }),
+                    )
+                    .child(
+                        text(tr(
+                            "严谨=仅文件与本地结果；混合=文件优先，可解释通用概念；开放=可补充通用背景",
+                            "Strict=files/local results only; Hybrid=file-first with general concepts; Open=general background allowed",
+                        ))
+                        .font(f_small())
+                        .color(o.faint)
+                        .grow(1.0)
+                        .wrap(),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
                     .child(
                         text(tr("历史消息数", "History messages"))
                             .font(f_label())
@@ -7401,7 +8082,7 @@ fn page_settings(s: &State, o: Pal) -> El {
                             .h(30.0)
                             .px(11.0)
                             .on_press(|s: &mut State| {
-                                s.harness_history = s.harness_history.saturating_sub(1).max(2);
+                                s.harness_history = s.harness_history.saturating_sub(1);
                             }),
                     )
                     .child(
@@ -7420,8 +8101,8 @@ fn page_settings(s: &State, o: Pal) -> El {
                     )
                     .child(
                         text(tr(
-                            "带入模型的历史消息条数（2–40）",
-                            "Prior messages included for context (2–40)",
+                            "带入模型的历史消息上限（0–40，0=不带历史）",
+                            "Prior messages included for context (0–40; 0=none)",
                         ))
                         .font(f_small())
                         .color(o.faint)
@@ -7433,36 +8114,41 @@ fn page_settings(s: &State, o: Pal) -> El {
                 row()
                     .w_full()
                     .center_y()
-                    .gap(8.0)
+                    .gap(6.0)
                     .child(
-                        text(tr("允许通用知识", "Allow general knowledge"))
+                        text(tr("历史字符预算", "History char budget"))
                             .font(f_label())
                             .color(o.muted)
                             .w(170.0),
                     )
                     .child(
-                        ui_button(
-                            "pref-harness-general-toggle",
-                            if s.harness_allow_general {
-                                tr("开", "On")
-                            } else {
-                                tr("关", "Off")
-                            },
-                            None,
-                            s.harness_allow_general,
-                            s.busy,
-                            o,
-                        )
-                        .h(30.0)
-                        .px(12.0)
-                        .on_press(|s: &mut State| {
-                            s.harness_allow_general = !s.harness_allow_general;
-                        }),
+                        ui_button("pref-harness-budget-dec", "−", None, false, s.busy, o)
+                            .h(30.0)
+                            .px(11.0)
+                            .on_press(|s: &mut State| {
+                                s.harness_history_budget =
+                                    s.harness_history_budget.saturating_sub(1000).max(2000);
+                            }),
+                    )
+                    .child(
+                        text(format!("{}", s.harness_history_budget))
+                            .font(f_label())
+                            .color(o.text)
+                            .w(64.0),
+                    )
+                    .child(
+                        ui_button("pref-harness-budget-inc", "+", None, false, s.busy, o)
+                            .h(30.0)
+                            .px(11.0)
+                            .on_press(|s: &mut State| {
+                                s.harness_history_budget =
+                                    (s.harness_history_budget + 1000).min(80000);
+                            }),
                     )
                     .child(
                         text(tr(
-                            "关闭后仅依据已提供文件、结果预览与会话上下文回答",
-                            "When off, answer only from attached files, previews and conversation context",
+                            "按字符预算截断较早历史（2000–80000）；省略部分只生成用户主题的本地摘要",
+                            "Older messages are bounded by chars (2000–80000); omitted parts use a local user-topic summary only",
                         ))
                         .font(f_small())
                         .color(o.faint)
@@ -7475,20 +8161,71 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .w_full()
                     .gap(4.0)
                     .child(
-                        text(tr("自定义指令", "Custom instructions"))
-                            .font(f_label())
-                            .color(o.muted),
+                        row()
+                            .w_full()
+                            .center_y()
+                            .child(
+                                text(tr("自定义指令", "Custom instructions"))
+                                    .font(f_label())
+                                    .color(o.muted)
+                                    .grow(1.0),
+                            )
+                            .child(
+                                text(format!(
+                                    "{}/2000",
+                                    s.harness_custom.text.chars().count()
+                                ))
+                                .font(f_small())
+                                .color(o.faint),
+                            ),
                     )
                     .child(custom_input),
             )
             .child(
-                text(tr(
-                    "Harness 仅约束本地提示词、历史窗口、文件策略与回复风格；当前不启用外部工具调用。",
-                    "The harness constrains prompts, history, file policy and reply style locally; external tool calls are not enabled yet.",
-                ))
-                .font(f_small())
-                .color(o.faint)
-                .wrap(),
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(effective_line.clone())
+                            .font(f_small())
+                            .color(o.muted)
+                            .grow(1.0)
+                            .wrap(),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-preview",
+                            tr("提示词预览", "Prompt preview"),
+                            Some(&ic::CODE),
+                            false,
+                            s.busy,
+                            o,
+                        )
+                        .h(28.0)
+                        .px(9.0)
+                        .on_press(|s: &mut State| s.open_harness_preview()),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(3.0)
+                    .child(
+                        text(tool_policy_text)
+                            .font(f_small())
+                            .color(o.faint)
+                            .wrap(),
+                    )
+                    .child(
+                        text(tr(
+                            "工作区可放置 `.mgiaudit/harness.json`、`.mgiaudit/AGENTS.md` 或 `HARNESS.md`，以及 `.mgiaudit/skills/*.md`；会话头部可覆盖当前会话 Harness，`/skill`、`/compact`、`/context` 在输入框中使用。",
+                            "Workspace layers: `.mgiaudit/harness.json`, `.mgiaudit/AGENTS.md`/`HARNESS.md`, `.mgiaudit/skills/*.md`; the session header can override harness for one session, and `/skill`, `/compact`, `/context` work in the composer.",
+                        ))
+                        .font(f_small())
+                        .color(o.faint)
+                        .wrap(),
+                    ),
             )
     };
     let preference_panel = col()
@@ -7590,7 +8327,20 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
     let picker = s.picker.as_ref()?;
     let purpose = picker.purpose;
     let cwd = picker.cwd.clone();
-    let entries = picker.entries.clone();
+    let filter_query = picker.filter.text.clone();
+    let all_entries = picker.entries.clone();
+    let total_in_dir = all_entries.len();
+    let matched_count = all_entries
+        .iter()
+        .filter(|entry| picker_name_matches(&entry.name, &filter_query))
+        .count();
+    const PICKER_VISIBLE_LIMIT: usize = 600;
+    let visible_len = matched_count.min(PICKER_VISIBLE_LIMIT);
+    let entries: Vec<PickerEntry> = all_entries
+        .into_iter()
+        .filter(|entry| picker_name_matches(&entry.name, &filter_query))
+        .take(PICKER_VISIBLE_LIMIT)
+        .collect();
     let error = picker.error.clone();
 
     let path_row = row()
@@ -7643,10 +8393,48 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
             }),
         );
 
-    let workspace_uploads = cwd.parent().map(Path::to_path_buf).and_then(|parent| {
-        let candidate = parent.join("uploads");
-        candidate.is_dir().then_some(candidate)
-    });
+    let filter_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text_input(&picker.filter, f_body())
+                .key("picker-filter")
+                .label(tr("筛选文件", "Filter files"))
+                .placeholder(
+                    tr("按文件名筛选，空格分隔多个关键词", "Filter by name; space-separated keywords"),
+                    o.faint,
+                )
+                .color(o.text)
+                .grow(1.0)
+                .h(32.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(o.input)
+                .border(1.0, o.border_weak)
+                .focus_border(o.accent)
+                .on_edit(|s: &mut State| &mut s.picker.as_mut().unwrap().filter),
+        )
+        .child(
+            text(if filter_query.trim().is_empty() {
+                format!("{total_in_dir}")
+            } else {
+                format!("{matched_count} / {total_in_dir}")
+            })
+            .font(f_small())
+            .color(o.faint),
+        );
+
+    let workspace_uploads = s.settings["workspace"]["uploads"]
+        .as_str()
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .or_else(|| {
+            cwd.parent()
+                .map(Path::to_path_buf)
+                .map(|parent| parent.join("uploads"))
+                .filter(|path| path.is_dir())
+        });
     let workspace_root = s.settings["workspace"]["root"]
         .as_str()
         .map(PathBuf::from)
@@ -7705,20 +8493,19 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
 
     let mut list = col().w_full().grow(1.0).min_h(0.0).gap(2.0);
     if entries.is_empty() {
+        let empty_label = if !filter_query.trim().is_empty() {
+            tr("没有符合筛选条件的文件", "No files match the filter")
+        } else if purpose == PickerPurpose::Folder {
+            tr("此目录没有子文件夹", "No subfolders here")
+        } else {
+            tr("此目录没有匹配的文件", "No matching files here")
+        };
         list = list.child(
             col()
                 .w_full()
                 .padding(24.0)
                 .center()
-                .child(
-                    text(if purpose == PickerPurpose::Folder {
-                        tr("此目录没有子文件夹", "No subfolders here")
-                    } else {
-                        tr("此目录没有匹配的文件", "No matching files here")
-                    })
-                    .font(f_label())
-                    .color(o.muted),
-                ),
+                .child(text(empty_label).font(f_label()).color(o.muted)),
         );
     } else {
         for (idx, entry) in entries.into_iter().enumerate() {
@@ -7858,9 +8645,22 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
                 ),
         )
         .child(path_row)
+        .child(filter_row)
         .child(shortcuts)
         .child(hairline("picker-rule", o.border_weak))
         .child(scroll);
+    if matched_count > visible_len {
+        let note = if ui_language_en() {
+            format!(
+                "{matched_count} items; showing the first {visible_len} — type a filter keyword to find the rest."
+            )
+        } else {
+            format!(
+                "共 {matched_count} 项，仅显示前 {visible_len} 项；输入筛选关键词可定位其余文件。"
+            )
+        };
+        dialog = dialog.child(text(note).font(f_small()).color(o.faint));
+    }
     if let Some(err) = error {
         dialog = dialog.child(
             row()
@@ -8171,6 +8971,81 @@ fn help_modal(o: Pal) -> El {
                 .child(
                     ui_button("help-ok", tr("知道了", "Got it"), None, true, false, o)
                         .on_press(|s: &mut State, tx: &mut Tx| s.close_help_modal(tx)),
+                ),
+        );
+    modal_backdrop(dialog)
+}
+
+fn harness_preview_modal(s: &State, o: Pal) -> El {
+    let dialog = col()
+        .key("harness-preview-dialog")
+        .role("dialog")
+        .label(tr("系统提示词预览", "System prompt preview"))
+        .w(760.0)
+        .h(620.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(20.0, 42.0, Color::BLACK.alpha(0.32))
+        .modal_tx(true, State::close_harness_preview)
+        .on_escape(State::close_harness_preview)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::CODE, 18.0).color(o.accent))
+                .child(
+                    text(tr("系统提示词预览", "System prompt preview"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    ui_icon_button(
+                        "harness-preview-close",
+                        &ic::CLOSE,
+                        tr("关闭提示词预览", "Close prompt preview"),
+                        false,
+                        o.muted,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| s.close_harness_preview(tx)),
+                ),
+        )
+        .child(
+            text(tr(
+                "以下为当前全局与工作区生效配置组装出的系统提示词（不含会话消息、附件与表格数据）；修改并保存或调整工作区配置后可重新打开查看。",
+                "System prompts assembled from the effective global/workspace harness (no session messages, attachments or table data). Reopen after saving or changing workspace config.",
+            ))
+            .font(f_small())
+            .color(o.muted)
+            .wrap(),
+        )
+        .child(
+            col()
+                .key("harness-preview-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    text(s.harness_preview_text.clone())
+                        .font(f_mono())
+                        .color(o.text)
+                        .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(spacer())
+                .child(
+                    ui_button("harness-preview-ok", tr("关闭", "Close"), None, true, false, o)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_harness_preview(tx)),
                 ),
         );
     modal_backdrop(dialog)
@@ -8753,6 +9628,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.help_modal {
         root = root.child(help_modal(o));
     }
+    if s.harness_preview_open {
+        root = root.child(harness_preview_modal(s, o));
+    }
     if let Some(modal) = picker_modal(s, o) {
         root = root.child(modal);
     }
@@ -8827,6 +9705,7 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let modal_open = s.pipeline_modal
         || s.help_modal
+        || s.harness_preview_open
         || s.picker.is_some()
         || s.file_menu.is_some()
         || s.rename_target.is_some()
@@ -8883,4 +9762,36 @@ fn main() {
         state
     })
     .run();
+}
+
+#[cfg(test)]
+mod picker_tests {
+    use super::*;
+
+    #[test]
+    fn picker_filter_matches_case_insensitive_tokens() {
+        assert!(picker_name_matches("账号名单_合并.xlsx", ""));
+        assert!(picker_name_matches("账号名单_合并.xlsx", "合并"));
+        assert!(picker_name_matches("Sales_Order.XLSX", "sales xlsx"));
+        assert!(!picker_name_matches("Sales_Order.XLSX", "invoice"));
+    }
+
+    #[test]
+    fn picker_purpose_accepts_expected_extensions() {
+        assert!(PickerPurpose::Task.accepts(Path::new("a.xlsx")));
+        assert!(PickerPurpose::Task.accepts(Path::new("a.XLS")));
+        assert!(PickerPurpose::Task.accepts(Path::new("a.csv")));
+        assert!(PickerPurpose::Task.accepts(Path::new("a.txt")));
+        assert!(!PickerPurpose::Task.accepts(Path::new("a.docx")));
+        assert!(!PickerPurpose::Task.accepts(Path::new("a.pdf")));
+        assert!(PickerPurpose::Excel.accepts(Path::new("a.xlsx")));
+        assert!(PickerPurpose::Excel.accepts(Path::new("a.xls")));
+        assert!(!PickerPurpose::Excel.accepts(Path::new("a.pdf")));
+        assert!(PickerPurpose::Doc.accepts(Path::new("a.docx")));
+        assert!(PickerPurpose::Doc.accepts(Path::new("a.pdf")));
+        assert!(!PickerPurpose::Doc.accepts(Path::new("a.xlsx")));
+        assert!(PickerPurpose::Processed.accepts(Path::new("a.xlsx")));
+        assert!(!PickerPurpose::Processed.accepts(Path::new("a.xls")));
+        assert!(!PickerPurpose::Folder.accepts(Path::new("a.xlsx")));
+    }
 }

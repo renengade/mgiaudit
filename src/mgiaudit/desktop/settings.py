@@ -66,7 +66,7 @@ def default_settings() -> dict[str, Any]:
         "close_behavior": "background",  # background | quit
         "ui": dict(DEFAULT_UI),
         "preferences": dict(DEFAULT_PREFERENCES),
-        "harness": dict(DEFAULT_HARNESS),
+        "harness": normalise_harness(DEFAULT_HARNESS),
         "llm": dict(DEFAULT_LLM),
     }
 

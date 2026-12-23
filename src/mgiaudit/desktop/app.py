@@ -315,6 +315,13 @@ def load_desktop_state(config_path: str | Path | None = None) -> DesktopState:
 
 
 def _settings_payload(state: DesktopState) -> dict[str, Any]:
+    from mgiaudit.harness import (
+        harness_schema,
+        load_workspace_harness,
+        resolve_harness,
+    )
+    from mgiaudit.skills import list_skills
+
     data = desktop_settings.public_settings(state.settings)
     data["workspace"] = {
         "root": str(state.layout["root"]),
@@ -322,8 +329,100 @@ def _settings_payload(state: DesktopState) -> dict[str, Any]:
         "downloads": str(state.layout["downloads"]),
         "runs": str(state.layout["runs"]),
     }
+    root = state.layout["root"]
+    workspace_raw, ws_warnings = load_workspace_harness(root)
+    resolved = resolve_harness(
+        (state.settings or {}).get("harness"),
+        workspace_raw,
+        None,
+        None,
+        workspace_root=root,
+        warnings=ws_warnings,
+    )
+    data["harness_effective"] = _resolved_harness_payload(resolved)
+    data["harness_schema"] = harness_schema()
+    data["skills"] = list_skills(root)
     data["daemon"] = dict(state.daemon_info)
     return data
+
+
+def _resolved_harness_payload(resolved: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "harness": resolved.get("harness") or {},
+        "layers": resolved.get("layers") or [],
+        "sources": [
+            str(layer.get("name") or "")
+            for layer in (resolved.get("layers") or [])
+            if isinstance(layer, dict) and layer.get("name")
+        ],
+        "overridden_fields": list(resolved.get("overridden_fields") or []),
+        "warnings": list(resolved.get("warnings") or []),
+        "workspace_instructions_sources": list(
+            resolved.get("workspace_instructions_sources") or []
+        ),
+        "workspace_instructions_loaded": bool(
+            resolved.get("workspace_instructions")
+        ),
+    }
+
+
+def resolve_state_harness(
+    state: DesktopState,
+    *,
+    session: dict[str, Any] | None = None,
+    request_override: Any = None,
+) -> dict[str, Any]:
+    """Resolve layered harness for one request (backend authority)."""
+    from mgiaudit.harness import load_workspace_harness, resolve_harness
+
+    root = state.layout["root"]
+    workspace_raw, ws_warnings = load_workspace_harness(root)
+    return resolve_harness(
+        (state.settings or {}).get("harness"),
+        workspace_raw,
+        (session or {}).get("harness_override"),
+        request_override if isinstance(request_override, dict) else None,
+        workspace_root=root,
+        warnings=ws_warnings,
+    )
+
+
+def harness_preview_payload(state: DesktopState) -> dict[str, Any]:
+    """Return effective harness layers and the assembled prompts (local view)."""
+    from mgiaudit.agent import SYSTEM_DIRECT, SYSTEM_INTERPRET, SYSTEM_PLAN
+    from mgiaudit.harness import (
+        build_file_harness_instructions,
+        build_qa_system_prompt,
+        harness_schema,
+    )
+    from mgiaudit.skills import list_skills
+
+    resolved = resolve_state_harness(state)
+    harness = resolved["harness"]
+    workspace = resolved["workspace_instructions"]
+    return {
+        "effective": _resolved_harness_payload(resolved),
+        "schema": harness_schema(),
+        "skills": list_skills(state.layout["root"]),
+        "prompts": {
+            "qa": build_qa_system_prompt(harness, workspace_instructions=workspace),
+            "plan": SYSTEM_PLAN
+            + "\n\n"
+            + build_file_harness_instructions(
+                harness, "plan", workspace_instructions=workspace
+            ),
+            "direct": SYSTEM_DIRECT
+            + "\n\n"
+            + build_file_harness_instructions(
+                harness, "direct", workspace_instructions=workspace
+            ),
+            "interpret": SYSTEM_INTERPRET
+            + "\n\n"
+            + build_file_harness_instructions(
+                harness, "interpret", workspace_instructions=workspace
+            ),
+        },
+    }
 
 
 def bootstrap_payload(state: DesktopState) -> dict[str, Any]:
@@ -1115,20 +1214,19 @@ def update_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
         settings["preferences"] = desktop_settings._normalise_preferences(prefs)
     harness_patch = payload.get("harness")
     if isinstance(harness_patch, dict):
-        harness = dict(settings.get("harness") or {})
-        for key in (
-            "preset",
-            "language",
-            "style",
-            "file_policy",
-            "history_messages",
-            "allow_general_knowledge",
-            "custom_instructions",
-        ):
-            if key in harness_patch:
-                harness[key] = harness_patch[key]
-        from mgiaudit.harness import normalise_harness
+        from mgiaudit.harness import (
+            normalise_harness,
+            normalise_harness_override,
+        )
 
+        harness = dict(settings.get("harness") or {})
+        patch = normalise_harness_override(harness_patch)
+        if isinstance(patch.get("tool_policy"), dict):
+            patch["tool_policy"] = {
+                **(harness.get("tool_policy") or {}),
+                **patch["tool_policy"],
+            }
+        harness.update(patch)
         settings["harness"] = normalise_harness(harness)
     llm_patch = payload.get("llm")
     if isinstance(llm_patch, dict):
@@ -1284,32 +1382,62 @@ def _to_xlsx_for_agent(
     )
 
 
-def _conversation_context(messages: list[dict[str, Any]], limit: int = 8) -> str:
-    """Compact plain-text transcript used as extra context for file analysis."""
+def _conversation_context(
+    messages: list[dict[str, Any]],
+    *,
+    limit: int = 8,
+    char_budget: int = 8000,
+    compacted_text: str = "",
+) -> tuple[str, dict[str, Any]]:
+    """Compact transcript used as extra context for file analysis."""
+    from mgiaudit.harness import select_history, summarise_omitted_topics
+
+    selected, stats = select_history(
+        messages,
+        max_messages=limit,
+        max_chars=char_budget,
+        per_message_chars=1200,
+    )
     lines: list[str] = []
-    for msg in messages[-limit:]:
-        role = str(msg.get("role") or "")
-        if role not in {"user", "assistant"}:
-            continue
-        content = str(msg.get("content") or "").strip()
-        if not content:
-            continue
-        label = "用户" if role == "user" else "助手"
-        lines.append(f"{label}：{content[:1200]}")
-    return "\n\n".join(lines)
+    for msg in selected:
+        label = "用户" if msg["role"] == "user" else "助手"
+        lines.append(f"{label}：{msg['content']}")
+    parts: list[str] = []
+    if compacted_text:
+        parts.append("压缩前会话摘要（本地生成）：\n" + compacted_text)
+    if stats.get("truncated") and stats.get("used_messages", 0) > 0:
+        auto_summary = summarise_omitted_topics(
+            messages, selected_count=int(stats["used_messages"])
+        )
+        if auto_summary:
+            parts.append(auto_summary)
+            stats["summary_included"] = True
+    body = "\n\n".join(lines)
+    if body:
+        parts.append(body)
+    stats["compacted"] = bool(compacted_text)
+    return "\n\n".join(parts), stats
 
 
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
+    import hashlib
+
     from mgiaudit.agent import analyze as agent_analyze
     from mgiaudit.harness import (
+        QA_ANALYSIS_PLACEHOLDER,
+        build_file_harness_instructions,
         build_qa_system_prompt,
-        normalise_harness,
+        load_workspace_harness,
+        resolve_harness,
+        select_history,
         snapshot as harness_snapshot,
+        summarise_omitted_topics,
     )
     from mgiaudit.llm_client import LLMError
+    from mgiaudit.skills import resolve_skills
 
-    question = str(payload.get("question") or "").strip()
-    if not question:
+    raw_question = str(payload.get("question") or "").strip()
+    if not raw_question:
         raise svc.GuiError("请输入你的问题或分析需求。")
     raw_paths = payload.get("paths")
     if raw_paths is None:
@@ -1319,20 +1447,9 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_paths, list):
         raise svc.GuiError("paths 参数格式无效。")
     paths = [str(item).strip() for item in raw_paths if str(item).strip()]
-    harness = normalise_harness((state.settings or {}).get("harness"))
-    harness_snap = harness_snapshot(harness)
-    if not paths and harness["file_policy"] == "required":
-        raise svc.GuiError(
-            "当前 Agent Harness 要求必须添加文件；请通过 + 或 @ 添加文件后再发送，"
-            "或在偏好设置中调整 Harness 的文件策略。"
-        )
-    file_entries: list[dict[str, str]] = []
-    upload: Path | None = None
-    for rel in paths:
-        target = workspace_file_payload(state, rel)
-        if upload is None:
-            upload = target
-        file_entries.append({"path": rel, "name": target.name})
+    request_override = payload.get("harness_override")
+    if request_override is not None and not isinstance(request_override, dict):
+        raise svc.GuiError("harness_override 参数格式无效。")
     session_id = str(payload.get("session_id") or "").strip()
     with state.lock:
         if session_id:
@@ -1342,6 +1459,91 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
         else:
             session = desktop_sessions.new_session()
         history = list(session.get("messages") or [])
+
+    root = state.layout["root"]
+    workspace_raw, ws_warnings = load_workspace_harness(root)
+    resolved = resolve_harness(
+        (state.settings or {}).get("harness"),
+        workspace_raw,
+        session.get("harness_override"),
+        request_override,
+        workspace_root=root,
+        warnings=ws_warnings,
+    )
+    harness = resolved["harness"]
+    workspace_instructions = resolved["workspace_instructions"]
+    try:
+        question, selected_skills, skill_warnings = resolve_skills(
+            root, payload.get("skills"), raw_question
+        )
+    except ValueError as exc:
+        raise svc.GuiError(str(exc)) from exc
+    if not question:
+        raise svc.GuiError("请输入你的问题或分析需求。")
+    harness_warnings = [*resolved["warnings"], *skill_warnings]
+    if not paths and harness["file_policy"] == "required":
+        raise svc.GuiError(
+            "当前 Agent Harness 要求必须添加文件；请通过 + 或 @ 添加文件后再发送，"
+            "或在偏好设置中调整 Harness 的文件策略。"
+        )
+
+    file_entries: list[dict[str, str]] = []
+    upload: Path | None = None
+    for rel in paths:
+        target = workspace_file_payload(state, rel)
+        if upload is None:
+            upload = target
+        file_entries.append({"path": rel, "name": target.name})
+
+    compacted_text = ""
+    active_history = history
+    compacted = session.get("compacted_summary")
+    if isinstance(compacted, dict):
+        text = str(compacted.get("text") or "").strip()
+        try:
+            cut = int(compacted.get("message_count") or 0)
+        except (TypeError, ValueError):
+            cut = 0
+        if text and 0 < cut <= len(history):
+            compacted_text = text
+            active_history = history[cut:]
+
+    skill_ids = [str(skill.get("id") or "") for skill in selected_skills]
+    layers = resolved.get("layers") or []
+    sources = [
+        str(layer.get("name") or "")
+        for layer in layers
+        if isinstance(layer, dict) and layer.get("name")
+    ]
+    llm_settings = state.settings.get("llm") or {}
+    effort = str(llm_settings.get("reasoning_effort") or "")
+    ws_sources = list(resolved.get("workspace_instructions_sources") or [])
+    overridden = list(resolved.get("overridden_fields") or [])
+
+    def _snapshot(
+        model_name: str,
+        *,
+        context: dict[str, Any],
+        prompt_sha256: str,
+    ) -> dict[str, Any]:
+        snap = harness_snapshot(
+            harness,
+            model=model_name,
+            reasoning_effort=effort,
+            sources=sources,
+            warnings=harness_warnings,
+            overridden=overridden,
+            skills=skill_ids,
+            workspace_instructions_sources=ws_sources,
+            context=context,
+        )
+        snap["prompt_sha256"] = prompt_sha256
+        snap["workspace_instructions_sha256"] = (
+            hashlib.sha256(workspace_instructions.encode("utf-8")).hexdigest()[:16]
+            if workspace_instructions
+            else ""
+        )
+        return snap
 
     def _save_turn(assistant_message: dict[str, Any]) -> dict[str, Any]:
         now = datetime.now().isoformat(timespec="seconds")  # noqa: DTZ005
@@ -1375,31 +1577,53 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
         cfg = _agent_cfg(state, "code")
         llm, mode, provider = _build_agent_llm(state, payload)
         cfg["llm"]["mode"] = mode
+        model_name = str(
+            llm_settings.get("model")
+            or ("MockLLM" if provider == "mock" else "")
+        )
+        selected_messages, history_stats = select_history(
+            active_history,
+            max_messages=int(harness["history_messages"]),
+            max_chars=int(harness["history_char_budget"]),
+            analysis_placeholder=QA_ANALYSIS_PLACEHOLDER,
+        )
+        system_parts = [
+            build_qa_system_prompt(
+                harness,
+                workspace_instructions=workspace_instructions,
+                skills=selected_skills,
+            )
+        ]
+        if compacted_text:
+            system_parts.append("压缩前会话摘要（本地生成）：\n" + compacted_text)
+        auto_summary = ""
+        if history_stats.get("truncated") and history_stats.get("used_messages", 0) > 0:
+            auto_summary = summarise_omitted_topics(
+                active_history,
+                selected_count=int(history_stats["used_messages"]),
+            )
+            if auto_summary:
+                system_parts.append(auto_summary)
+        system_content = "\n\n".join(part for part in system_parts if part)
+        context_stats = {
+            **history_stats,
+            "compacted": bool(compacted_text),
+            "summary_included": bool(compacted_text or auto_summary),
+            "skills": skill_ids,
+            "warnings": harness_warnings,
+        }
+        harness_snap = _snapshot(
+            model_name,
+            context=context_stats,
+            prompt_sha256=hashlib.sha256(system_content.encode("utf-8")).hexdigest()[:16],
+        )
         desktop_jobs.set_stage("正在生成回答…")
         desktop_jobs.checkpoint()
         chat_messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": build_qa_system_prompt(harness),
-            }
+            {"role": "system", "content": system_content}
         ]
-        for msg in history[-int(harness["history_messages"]) :]:
-            role = str(msg.get("role") or "")
-            if role not in {"user", "assistant"}:
-                continue
-            if role == "assistant" and msg.get("kind") != "qa":
-                # Analysis answers were restored locally; never resend restored
-                # data values to the cloud in a later text-only turn.
-                chat_messages.append(
-                    {
-                        "role": "assistant",
-                        "content": "（此前已根据输入文件回答过问题。）",
-                    }
-                )
-                continue
-            content = str(msg.get("content") or "").strip()
-            if content:
-                chat_messages.append({"role": role, "content": content[:4000]})
+        for msg in selected_messages:
+            chat_messages.append({"role": msg["role"], "content": msg["content"]})
         chat_messages.append({"role": "user", "content": question})
         try:
             answer = llm.chat(chat_messages)
@@ -1411,11 +1635,6 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
         answer = str(answer or "").strip()
         if not answer:
             raise svc.GuiError("模型未返回回答内容。")
-        llm_settings = state.settings.get("llm") or {}
-        model_name = str(
-            llm_settings.get("model")
-            or ("MockLLM" if provider == "mock" else "")
-        )
         qa_meta = {
             "provider": provider,
             "model": model_name,
@@ -1428,6 +1647,7 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
             "qa": qa_meta,
             "analysis": None,
             "masked": None,
+            "question": question,
             "harness": harness_snap,
         }
         detail = _save_turn(assistant_message)
@@ -1481,10 +1701,49 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     cfg = _agent_cfg(state, "code")
     cfg["audit"] = {**(cfg.get("audit") or {}), "enabled": False}
     cfg["harness"] = harness
+    cfg["harness_extra"] = {
+        "workspace_instructions": workspace_instructions,
+        "skills": selected_skills,
+    }
     llm, mode, provider = _build_agent_llm(state, payload)
     cfg["llm"]["mode"] = mode
-    context = _conversation_context(
-        history, limit=int(harness["history_messages"])
+    model_name = str(llm_settings.get("model") or "MockLLM")
+    context, history_stats = _conversation_context(
+        active_history,
+        limit=int(harness["history_messages"]),
+        char_budget=int(harness["history_char_budget"]),
+        compacted_text=compacted_text,
+    )
+    context_stats = {
+        **history_stats,
+        "skills": skill_ids,
+        "warnings": harness_warnings,
+    }
+    prompt_plan = build_file_harness_instructions(
+        harness,
+        "plan",
+        workspace_instructions=workspace_instructions,
+        skills=selected_skills,
+    )
+    prompt_direct = build_file_harness_instructions(
+        harness,
+        "direct",
+        workspace_instructions=workspace_instructions,
+        skills=selected_skills,
+    )
+    prompt_interpret = build_file_harness_instructions(
+        harness,
+        "interpret",
+        workspace_instructions=workspace_instructions,
+        skills=selected_skills,
+    )
+    prompt_sha = hashlib.sha256(
+        "\n\n".join([prompt_plan, prompt_direct, prompt_interpret]).encode("utf-8")
+    ).hexdigest()[:16]
+    harness_snap = _snapshot(
+        model_name,
+        context=context_stats,
+        prompt_sha256=prompt_sha,
     )
     agent_question = (
         "以下为本会话此前的对话记录（供理解上下文）：\n"
@@ -1542,9 +1801,6 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
             answer = "\n".join(lines).strip()
         if not answer:
             answer = "已根据输入文件完成回答。"
-        model_name = str(
-            (state.settings.get("llm") or {}).get("model") or "MockLLM"
-        )
         analysis_payload = {
             "mode": mode,
             "provider": provider,
@@ -1709,6 +1965,32 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 self._json(200, {"settings": _settings_payload(state)})
                 return
+            if path == "/api/harness/schema":
+                from mgiaudit.harness import harness_schema
+
+                self._json(200, {"schema": harness_schema()})
+                return
+            if path == "/api/harness/preview":
+                self._json(200, harness_preview_payload(state))
+                return
+            if path == "/api/harness/export":
+                from mgiaudit.harness import HARNESS_VERSION, normalise_harness
+
+                self._json(
+                    200,
+                    {
+                        "version": HARNESS_VERSION,
+                        "harness": normalise_harness(
+                            (state.settings or {}).get("harness")
+                        ),
+                    },
+                )
+                return
+            if path == "/api/skills":
+                from mgiaudit.skills import list_skills
+
+                self._json(200, {"skills": list_skills(state.layout["root"])})
+                return
             if path == "/api/sessions":
                 self._json(200, {"sessions": desktop_sessions.list_sessions(state)})
                 return
@@ -1806,6 +2088,26 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             state = self.server.desktop_state
             if path == "/api/settings":
                 self._json(200, {"settings": update_settings(state, self._read_json())})
+                return
+            session_harness = re.fullmatch(r"/api/sessions/([^/]+)/harness", path)
+            if session_harness:
+                sid = urllib.parse.unquote(session_harness.group(1))
+                payload = self._read_json()
+                raw = payload.get("harness_override")
+                if raw is not None and not isinstance(raw, dict):
+                    raise svc.GuiError("harness_override 参数格式无效。")
+                detail = desktop_sessions.set_session_harness(state, sid, raw)
+                if detail is None:
+                    self._error(404, "会话不存在或已被删除。")
+                    return
+                resolved = resolve_state_harness(state, session=detail)
+                self._json(
+                    200,
+                    {
+                        "session": detail,
+                        "effective": _resolved_harness_payload(resolved),
+                    },
+                )
                 return
             if path == "/api/policy":
                 payload = self._read_json()
@@ -1935,6 +2237,33 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/settings":
                 self._json(200, {"settings": update_settings(state, self._read_json())})
+                return
+            if path == "/api/harness/import":
+                payload = self._read_json()
+                harness = payload.get("harness") if isinstance(payload.get("harness"), dict) else payload
+                if not isinstance(harness, dict):
+                    raise svc.GuiError("缺少 Harness 配置。")
+                self._json(
+                    200,
+                    {"settings": update_settings(state, {"harness": harness})},
+                )
+                return
+            if path == "/api/sessions/compact":
+                payload = self._read_json()
+                sid = str(payload.get("id") or "").strip()
+                detail = desktop_sessions.compact_session(state, sid)
+                if detail is None:
+                    self._error(404, "会话不存在或已被删除。")
+                    return
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "id": sid,
+                        "session": detail,
+                        "compacted": detail.get("compacted_summary"),
+                    },
+                )
                 return
             if path == "/api/sessions/delete":
                 payload = self._read_json()

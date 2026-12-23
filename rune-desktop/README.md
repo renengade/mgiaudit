@@ -69,12 +69,26 @@ GPU UI framework (Rust).
   - **Composer & sessions (route B)**: send key Enter or Ctrl/⌘+Enter (the other inserts newlines),
     auto-grow max lines 2–16 (default 8), ↑/↓ history recall on/off, queue-while-running on/off,
     restore draft on stop/failure on/off, result preview rows 2–20 (default 6).
-  - **Agent Harness**: preset (Balanced / Data analyst / Concise / Custom), reply language (Auto / 中文 /
-    English), answer style (Concise / Standard / Detailed), file policy (Optional / Prefer file / File
-    required), history messages 2–40, allow-general-knowledge toggle, and custom instructions (max 2000
-    chars). The Python backend (`mgiaudit/harness.py`) injects these constraints into the pure-QA system
-    prompt and the file-analysis system prompts, rejects file-less requests when `file_policy=required`,
-    and stores a harness snapshot on every assistant message (rendered as `Harness · …` in the timeline).
+  - **Agent Harness (backend-authoritative, layered)**: presets are bundles (Balanced / Data analyst /
+    Audit review / Concise / Custom); editing a bundled field marks it overridden. Fields: reply language,
+    answer style, file policy, citations (Off / Recommended / Required), general knowledge (Strict /
+    Hybrid / Open), history messages 0–40 (0=none), history char budget 2000–80000, custom instructions
+    (max 2000 chars), plus a reserved `tool_policy` (read_workspace/local_compute/write_downloads/network/
+    shell allow/ask/deny). The Python backend resolves global `settings.json.harness` → workspace
+    `.mgiaudit/harness.json` → session override → request `harness_override`, loads `.mgiaudit/AGENTS.md`
+    or `HARNESS.md`, composes QA and file prompts with fixed precedence, enforces `file_policy=required`
+    and validates required citations (`【依据：工作表=…；列=…】`). Workspace skills
+    `.mgiaudit/skills/*.md` and built-ins (`reconcile`, `anomaly`, `audit-review`, `summary-report`,
+    `field-check`) load on demand via `/skill <id> <question>` or the request `skills` list. Context is
+    bounded by both message count and char budget; omitted history yields local user-topic summaries
+    only, `/compact` stores a local compaction checkpoint, and `/context` shows the last turn's usage.
+    The session header `Harness` pill cycles and persists a session-level override via
+    `PUT /api/sessions/<id>/harness`. Every assistant turn stores a reproducible snapshot (version,
+    config hash, prompt hash, source layers, model/effort, skills, context stats, custom-instruction
+    hash — never the custom text); the timeline shows `Harness` once and then only on effective changes.
+    The Preferences Harness card shows effective sources/workspace rules/overridden fields/tool policy
+    and a Prompt preview dialog (`GET /api/harness/preview`); schema/export/import endpoints are also
+    exposed (`GET /api/harness/schema|export`, `POST /api/harness/import`, `GET /api/skills`).
   Preferences and Harness persist to `settings.json` (0600) under `ui` / `preferences` / `harness` and
   apply immediately after saving; `PUT /api/settings` validates partial updates. The LLM API card exposes
   Base URL, model, API key and thinking effort (Default / Minimal / Low / Medium / High, sent as

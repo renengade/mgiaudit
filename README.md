@@ -80,12 +80,34 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
   - **输入与会话（路线 B）**：发送按键（`Enter` 发送 / `Ctrl/⌘+Enter` 发送，另一键换行）、输入框自动增高
     最大行数（2–16，默认 8）、↑/↓ 历史召回开关、生成中允许排队开关、停止/失败时恢复输入草稿开关、
     回答中结果预览行数（2–20，默认 6）；
-  - **Agent Harness**：预设（标准 / 数据分析 / 简洁 / 自定义）、回复语言（自动 / 中文 / English）、
-    回答风格（简洁 / 标准 / 详细）、文件策略（可选 / 优先使用文件 / 必须添加文件）、历史消息数（2–40，
-    默认 20）、允许通用知识开关，以及追加到系统提示词的自定义指令（最多 2000 字）。Harness 约束会注入
-    纯问答 system prompt 与文件分析的 `SYSTEM_PLAN` / `SYSTEM_DIRECT` / `SYSTEM_INTERPRET`；
-    `file_policy=required` 时无文件提问会被本地拦截；每条助手回复把 Harness 摘要写入会话并显示为
-    `Harness · …` 标记。
+  - **Agent Harness（后端权威 + 分层配置）**：
+    - 预设（标准 / 数据分析 / 审计复核 / 简洁 / 自定义）作为配置包，修改其中字段会标记为“已覆盖预设”；
+      回复语言（自动 / 中文 / English）、回答风格（简洁 / 标准 / 详细）、文件策略（可选 / 优先使用文件 /
+      必须添加文件）、引用依据（关闭 / 建议 / 必须引用）、通用知识（严谨 / 混合 / 开放）、历史消息数
+      （0–40，0=不带历史）、历史字符预算（2000–80000，默认 16000）与自定义指令（≤2000 字）；
+    - 配置层级由 Python 后端统一解析：`settings.json.harness` → 工作区 `.mgiaudit/harness.json` →
+      会话级覆盖（会话头部 `Harness` 按钮循环切换并持久化）→ 单次请求 `harness_override`；工作区还可放
+      `.mgiaudit/AGENTS.md` / `HARNESS.md` 作为受信任规则（≤8 KB），优先级固定为：隐私安全 > 输出契约 >
+      Harness > 技能 > 工作区规则 > 自定义指令；
+    - `src/mgiaudit/harness.py` 统一生成 QA 与 `SYSTEM_PLAN` / `SYSTEM_DIRECT` / `SYSTEM_INTERPRET`
+      约束，基础提示词不再硬编码语言/字数/风格；`general_knowledge=strict`、`file_policy=required` 等策略由
+      后端执行/校验；`citation_mode=required` 会检查 `【依据：工作表=…；列=…】` 并在缺失或引用不匹配时写入
+      分析提示；每条助手消息保存可复现 snapshot（版本、配置哈希、prompt 哈希、生效来源、模型/思考强度、
+      技能、上下文统计、自定义指令哈希，不保存自定义指令正文）；
+    - 上下文按消息数与字符预算截断，省略部分只生成“用户主题”本地摘要（不调用模型、不含助手数据）；
+      `/compact` 写入本地压缩检查点（保留时间线完整消息，后续请求使用摘要 + 新消息），`/context` 查看上一轮
+      上下文用量；
+    - 技能按需加载：内置 `reconcile`（对账差异）/ `anomaly`（异常值排查）/ `audit-review`（审计复核）/
+      `summary-report`（汇总汇报）/ `field-check`（字段口径确认），工作区 `.mgiaudit/skills/*.md`
+      （含 frontmatter `id/name/description/triggers`）可扩展；输入框用 `/skill <id> <问题>` 或请求
+      `skills` 列表启用，不常驻 system prompt；
+    - 预留 `tool_policy`（读取工作区/本地计算/下载写入/网络/Shell 的 allow/ask/deny，当前不启用外部工具）；
+      新增 `GET /api/harness/schema|preview|export`、`POST /api/harness/import`、`GET /api/skills`、
+      `PUT /api/sessions/<id>/harness`、`POST /api/sessions/compact`；设置页 Harness 卡片显示后端解析的生效
+      来源/工作区规则/覆盖字段/配置提示/工具策略与“提示词预览”弹窗（`/api/harness/preview`），并显示预设
+      推荐的思考强度（不自动修改用户设置）；
+    - 时间线只在首次或生效 Harness 变更时显示 `Harness · … · 来源`（“Harness 已更新”），不再每条助手消息
+      重复输出。
   所有偏好与 Harness 保存到本机 `settings.json`（0600）的 `ui` / `preferences` / `harness` 字段，
   保存后立即应用；`PUT /api/settings` 支持 `preferences` / `harness` 局部更新并校验范围/枚举。
 - **界面风格**：默认 Everforest 深色主题（`#21282d` 侧栏 / `#2d353b` 主面板 / `#a7c080` 绿色强调），

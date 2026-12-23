@@ -634,7 +634,16 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         "style": "standard",
         "file_policy": "optional",
         "history_messages": 20,
-        "allow_general_knowledge": True,
+        "history_char_budget": 16000,
+        "general_knowledge": "hybrid",
+        "citation_mode": "off",
+        "tool_policy": {
+            "read_workspace": "allow",
+            "local_compute": "allow",
+            "write_downloads": "ask",
+            "network": "deny",
+            "shell": "deny",
+        },
         "custom_instructions": "",
     }
     settings["close_behavior"] = "quit"
@@ -656,7 +665,9 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
             "style": "detailed",
             "file_policy": "required",
             "history_messages": 12,
-            "allow_general_knowledge": False,
+            "history_char_budget": 12000,
+            "general_knowledge": "strict",
+            "citation_mode": "required",
             "custom_instructions": "引用工作表与列名。",
         }
     )
@@ -686,7 +697,16 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         "style": "detailed",
         "file_policy": "required",
         "history_messages": 12,
-        "allow_general_knowledge": False,
+        "history_char_budget": 12000,
+        "general_knowledge": "strict",
+        "citation_mode": "required",
+        "tool_policy": {
+            "read_workspace": "allow",
+            "local_compute": "allow",
+            "write_downloads": "ask",
+            "network": "deny",
+            "shell": "deny",
+        },
         "custom_instructions": "引用工作表与列名。",
     }
     normalized = desktop_settings.save_settings(
@@ -719,8 +739,10 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     assert normalized["ui"] == {"font_size": 13.5, "font_family": "sans"}
     assert normalized["llm"]["reasoning_effort"] == ""
     assert normalized["harness"]["preset"] == "balanced"
-    assert normalized["harness"]["history_messages"] == 2
-    assert normalized["harness"]["allow_general_knowledge"] is True
+    assert normalized["harness"]["history_messages"] == 1
+    assert normalized["harness"]["general_knowledge"] == "hybrid"
+    assert normalized["harness"]["citation_mode"] == "off"
+    assert normalized["harness"]["history_char_budget"] == 16000
     assert len(normalized["harness"]["custom_instructions"]) == 2000
     assert normalized["preferences"] == {
         "language": "zh",
@@ -832,6 +854,170 @@ def test_agent_harness_settings_policy_and_snapshot(desktop_server):
     assert result["harness"]["file_policy"] == "optional"
     assert result["session"]["messages"][-1]["harness"]["preset"] == "data_analyst"
     assert result["session"]["messages"][-1]["harness"]["has_custom_instructions"] is True
+
+
+def test_harness_layers_session_override_compact_skills_and_preview(desktop_server):
+    base, _state, workspace, _home = desktop_server
+    meta_dir = workspace / ".mgiaudit"
+    skill_dir = meta_dir / "skills"
+    skill_dir.mkdir(parents=True)
+    (meta_dir / "harness.json").write_text(
+        json.dumps({"preset": "audit_review", "language": "zh"}),
+        encoding="utf-8",
+    )
+    (meta_dir / "AGENTS.md").write_text(
+        "审计口径：先列证据，再列限制。", encoding="utf-8"
+    )
+    (skill_dir / "custom-check.md").write_text(
+        "---\nid: custom-check\nname: 自定义检查\ndescription: 检查字段\n---\n先列字段。",
+        encoding="utf-8",
+    )
+
+    status, _h, raw = _request(base, "/api/settings")
+    assert status == 200
+    settings = json.loads(raw.decode())["settings"]
+    effective = settings["harness_effective"]
+    assert effective["harness"]["preset"] == "audit_review"
+    assert effective["harness"]["citation_mode"] == "required"
+    assert effective["sources"] == ["global", "workspace"]
+    assert effective["workspace_instructions_sources"] == [".mgiaudit/AGENTS.md"]
+    assert settings["harness_schema"]["version"] == 2
+    skill_ids = {item["id"] for item in settings["skills"]}
+    assert {"custom-check", "reconcile", "audit-review"} <= skill_ids
+
+    status, _h, raw = _request(base, "/api/harness/preview")
+    assert status == 200
+    preview = json.loads(raw.decode())
+    assert "审计复核预设" in preview["prompts"]["qa"]
+    assert "先列证据，再列限制。" in preview["prompts"]["qa"]
+    assert "【依据：" in preview["prompts"]["interpret"]
+
+    status, _h, raw = _request(base, "/api/harness/export")
+    assert status == 200
+    assert json.loads(raw.decode())["harness"]["preset"] == "balanced"
+
+    # Layered request override is enforced by the backend before the model call.
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "paths": [],
+                "question": "你好",
+                "mock": True,
+                "harness_override": {"file_policy": "required"},
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 400 and "必须添加文件" in json.loads(raw.decode())["error"]
+
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "paths": [],
+                "question": "/skill reconcile 请核对差异",
+                "mock": True,
+                "harness_override": {"language": "en"},
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200, raw.decode()
+    result = json.loads(raw.decode())
+    snap = result["harness"]
+    assert snap["preset"] == "audit_review"
+    assert snap["language"] == "en"
+    assert snap["sources"] == ["global", "workspace", "request"]
+    assert snap["skills"] == ["reconcile"]
+    assert snap["workspace_instructions_sources"] == [".mgiaudit/AGENTS.md"]
+    assert snap["citation_mode"] == "required"
+    assert snap["version"] == 2 and snap["prompt_sha256"]
+    assert snap["context"]["used_messages"] == 0
+    sid = result["session_id"]
+    assert result["session"]["messages"][-2]["content"] == "请核对差异"
+    assert result["session"]["messages"][-1]["harness"]["skills"] == ["reconcile"]
+
+    # Session-level override persists in the session file and feeds later turns.
+    status, _h, raw = _request(
+        base,
+        f"/api/sessions/{sid}/harness",
+        method="PUT",
+        data=json.dumps(
+            {"harness_override": {"preset": "concise", "language": "en"}}
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200
+    override = json.loads(raw.decode())
+    assert override["session"]["harness_override"]["preset"] == "concise"
+    assert override["effective"]["harness"]["style"] == "concise"
+    assert override["effective"]["harness"]["language"] == "en"
+
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {"session_id": sid, "paths": [], "question": "继续总结", "mock": True},
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200, raw.decode()
+    result2 = json.loads(raw.decode())
+    assert result2["harness"]["preset"] == "concise"
+    assert result2["harness"]["style"] == "concise"
+    assert result2["harness"]["sources"] == ["global", "workspace", "session"]
+    assert result2["harness"]["context"]["used_messages"] >= 1
+
+    # Local compaction stores user topics only and is applied to later requests.
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/compact",
+        method="POST",
+        data=json.dumps({"id": sid}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200
+    compacted = json.loads(raw.decode())
+    summary_text = compacted["compacted"]["text"]
+    assert "请核对差异" in summary_text and "继续总结" in summary_text
+    assert len(compacted["session"]["messages"]) == 4
+
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {"session_id": sid, "paths": [], "question": "第三问", "mock": True},
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200, raw.decode()
+    result3 = json.loads(raw.decode())
+    ctx = result3["harness"]["context"]
+    assert ctx["compacted"] is True and ctx["summary_included"] is True
+    assert ctx["used_messages"] <= 1
+
+    status, _h, raw = _request(
+        base,
+        "/api/harness/import",
+        method="POST",
+        data=json.dumps(
+            {"harness": {"preset": "concise", "style": "standard"}}
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200
+    imported = json.loads(raw.decode())["settings"]["harness"]
+    assert imported["preset"] == "concise" and imported["style"] == "standard"
 
 
 def test_workspace_file_actions_and_llm_connection_test(desktop_server, monkeypatch):

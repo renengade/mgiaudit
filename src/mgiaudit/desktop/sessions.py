@@ -57,6 +57,8 @@ def new_session() -> dict[str, Any]:
         "updated_at": now,
         "files": [],
         "messages": [],
+        "harness_override": None,
+        "compacted_summary": None,
     }
 
 
@@ -80,6 +82,8 @@ def load_session(state: Any, session_id: str) -> dict[str, Any] | None:
     data.setdefault("title", "新会话")
     data.setdefault("files", [])
     data.setdefault("messages", [])
+    data.setdefault("harness_override", None)
+    data.setdefault("compacted_summary", None)
     return data
 
 
@@ -119,6 +123,7 @@ def session_summary(session: dict[str, Any]) -> dict[str, Any]:
         "message_count": len(messages),
         "preview": last_text,
         "files": list(session.get("files") or []),
+        "has_harness_override": isinstance(session.get("harness_override"), dict),
     }
 
 
@@ -165,3 +170,33 @@ def session_detail(session: dict[str, Any]) -> dict[str, Any]:
     detail["messages"] = list(session.get("messages") or [])
     detail["files"] = list(session.get("files") or [])
     return detail
+
+
+def set_session_harness(
+    state: Any, session_id: str, override: Any
+) -> dict[str, Any] | None:
+    """Persist or clear a session-level harness override."""
+    from mgiaudit.harness import normalise_harness_override
+
+    session = load_session(state, session_id)
+    if session is None:
+        return None
+    cleaned = normalise_harness_override(override) if override else {}
+    session["harness_override"] = cleaned or None
+    saved = save_session(state, session)
+    return session_detail(saved)
+
+
+def compact_session(state: Any, session_id: str) -> dict[str, Any] | None:
+    """Create a local-only compaction checkpoint (user topics, no assistant data)."""
+    from mgiaudit.harness import compact_session_summary
+
+    session = load_session(state, session_id)
+    if session is None:
+        return None
+    messages = list(session.get("messages") or [])
+    summary = compact_session_summary(messages)
+    summary["created_at"] = _now()
+    session["compacted_summary"] = summary
+    saved = save_session(state, session)
+    return session_detail(saved)
