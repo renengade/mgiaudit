@@ -9514,6 +9514,7 @@ fn delete_modal(target: &FileMenuTarget, o: Pal) -> El {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(ui_zoom());
+    session_view::set_type_scale(ui_font_scale());
     let o = pal();
     let [top, right, bottom, left] = cx.safe_area();
     let maximized = cx.is_maximized();

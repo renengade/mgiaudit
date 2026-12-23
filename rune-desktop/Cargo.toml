@@ -10,7 +10,7 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "d1bc80
 rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
 opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "015fd9139798e77a7f8a1de9cf5e7d4be256acb8" }
-session-view = { git = "https://github.com/anomalyco/opencode-rune", rev = "015fd9139798e77a7f8a1de9cf5e7d4be256acb8" }
+session-view = { path = "vendor/session-view" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde_json = "1"
 

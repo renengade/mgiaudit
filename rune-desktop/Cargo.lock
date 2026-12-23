@@ -2437,7 +2437,6 @@ dependencies = [
 [[package]]
 name = "opencode-ui"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/opencode-rune?rev=015fd9139798e77a7f8a1de9cf5e7d4be256acb8#015fd9139798e77a7f8a1de9cf5e7d4be256acb8"
 dependencies = [
  "opencode-i18n",
  "opencode-kit",
@@ -3815,7 +3814,6 @@ dependencies = [
 [[package]]
 name = "session-view"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/opencode-rune?rev=015fd9139798e77a7f8a1de9cf5e7d4be256acb8#015fd9139798e77a7f8a1de9cf5e7d4be256acb8"
 dependencies = [
  "browser-policy",
  "harness-log",
@@ -3837,7 +3835,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "unicode-segmentation",
- "wasm-bindgen",
 ]
 
 [[package]]
