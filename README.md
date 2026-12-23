@@ -14,6 +14,39 @@ ln -sf "$(pwd)/datamask" ~/.local/bin/datamask   # 挂到 PATH（可选）
 datamask version             # 任意目录运行
 ```
 
+## 桌面版（Rune 风格工作台 + 后台守护进程）
+
+桌面工作台界面参考 **OpenCode Rune 桌面版**（Everforest 深色配色、左侧导航与任务记录、
+圆角主面板、像素风 wordmark、composer 式 Agent 输入）。默认以**后台守护进程**运行，
+终端关闭不影响服务；关闭窗口行为（后台继续运行 / 直接退出程序）可在「设置 → 偏好设置」选择。
+
+```bash
+./datamask-desktop                          # 拉起后台守护进程并打开桌面窗口
+./datamask-desktop --no-window              # 只确保后台守护进程运行并打印地址
+./datamask-desktop --status                 # 查看守护进程与设置状态
+./datamask-desktop --quit                   # 停止后台守护进程
+./datamask-desktop --foreground             # 前台运行服务（调试用）
+```
+
+- **Agent 输入框（新建任务）**：`@` 引用工作区文件、`/` 调出命令面板（`/mask`、`/restore`、
+  `/analyze`、`/files`、`/policy`、`/audit`、`/model`、`/workspace`、`/clear`、`/help`）；
+  支持直接上传/拖入文件。引用或上传表格并输入需求后，**第一步先用当前策略完成脱敏**，
+  之后仅把脱敏数据交给 LLM 分析（code / direct 模式），结果在本地按 vault 还原并保存报告。
+- **脱敏**：Excel（`.xlsx` / `.xls` 自动转换）逐列策略脱敏；Word（`.docx`）/ PDF（`.pdf`，扫描版
+  自动 OCR）字段级 Token 脱敏。
+- **还原**：按历史脱敏任务一键还原（Token、可逆数值/日期、文档）；上传筛选/汇总/透视后的
+  `.xlsx` 自动匹配历史 vault 还原 Token 与可逆数值/日期列。
+- **文件与下载**：查看已生成/下载的脱敏文件、还原文件、上传文件、分析报告与日志，支持预览、
+  重新下载。
+- **策略 / 审计 / 全部任务**：YAML 策略编辑/导入/导出/重置；审计日志搜索与 JSONL 下载；历史任务搜索。
+- **设置**：关闭行为、本地工作区目录（上传/下载/脱敏副本/还原文件/vault/任务记录/审计日志统一存放）、
+  API 连接（参考 OpenCode API 方式，内置 **DeepSeek / OpenCode / GLM / Kimi / Qwen** 预设，
+  OpenAI 兼容 Base URL / Model / API Key / 温度 / 超时 / code|direct 模式 / 离线 Mock）。
+- **桌面窗口**：自动探测 Windows Chrome / Edge 以 `--app=` 应用窗口打开（WSL 下自动探测 Windows
+  浏览器），未找到时回退系统默认浏览器。
+- 说明：Rune 原生的 Rust + CEF 外壳工程（`anomalyco/rune`）需在 Windows 工具链下构建，当前仓库
+  先交付完整 Python 守护进程 + Rune 风格界面与桌面窗口启动；原生 Rune 壳工程化在下一步并入。
+
 ## Docker 一键部署（参考 Memos 轻量部署方式）
 
 镜像内置 Python 3.12、Streamlit 工作台与 **PP-OCRv6** OCR 引擎（无需另装 `.ocr-venv`），
@@ -55,16 +88,34 @@ docker run -d --name datamask --restart unless-stopped \
 ```bash
 datamask sample                              # 生成 data/demo.xlsx
 datamask analyze data/demo.xlsx --mock       # 离线完整闭环（MockLLM）
+datamask analyze data/demo.xlsx --llm-mode direct --mock  # LLM 直出结果 → 本地还原
 datamask dry-run data/demo.xlsx              # 只预检策略与风险，不调 LLM
 OPENAI_API_KEY=sk-... datamask analyze data/demo.xlsx --question "分析关键规律"
 datamask web                                 # 本地网页工作台（Streamlit）
 ```
 
+### 两种 LLM 分析模式
+
+| 模式 | 流程 | 适用 |
+|---|---|---|
+| `code`（默认） | LLM 只看脱敏样例/统计并写代码 → 本地在真实数据 `exec_df` 上计算 → 结果中的 Token 本地还原 | 数值精确、生产推荐 |
+| `direct` | 把**全部脱敏行数据**发给 LLM → LLM 直接返回带列来源与聚合方式标注的 JSON 结果 → 本地按 vault 规则还原 Token、可逆数值/日期 | 小数据直接问答、需理解云端按脱敏域直接算出的结果 |
+
+`direct` 还原规则（本地按 vault 自动执行）：
+
+- Token（`token` / `text_redact`）：全局字符串映射还原，与列名/表结构无关（分类汇总维度、筛选名单均可）；
+- `affine` / `scale`：行级 `x=(y-b)/a`；`mean/min/max/median` 同式；`sum`：`scale` 为 `y/a`，`affine` 为 `(y-b·n)/a`（需 LLM 结果带“记录数/非空计数”）；
+- `date_shift`：行级日期、`min`/`max` 减 `delta_days`；按自然月/季/年截断的分组标签无法逆平移，会保留并告警；
+- `bucket` / `redact` / `format_token` / `hash_nonreversible`、派生比率（`agg=other`）：不可逆，保持脱敏并告警；
+- 预览数值曾在脱敏时按行舍入，因此直出模式的数值还原为**近似值**（运行日志会告警）；精确结果请用 `code` 模式；
+- 分析结论（narrative）中的 Token 会还原，但其中引用的数值仍是脱敏域数值，请以“结果数据”表为准；
+- 超过 `llm.direct_max_rows`（默认 5000 行）时直出模式会拒绝执行，请改用 `code` 模式或调高配置。
+
 ## 命令
 
 | 命令 | 作用 |
 |---|---|
-| `datamask analyze <xlsx>` | 完整分析：脱敏 → LLM 规划 → 本地执行 → 报告 |
+| `datamask analyze <xlsx>` | 完整分析：脱敏 → LLM 规划/直出 → 本地执行/还原 → 报告（`--llm-mode code\|direct`） |
 | `datamask dry-run <xlsx>` | 只输出策略建议/风险提示/数据画像 |
 | `datamask inspect <xlsx>` | 只读表头与自动识别策略 |
 | `datamask mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（支持 .xlsx/.xls；Word/PDF 请用网页工作台） |
@@ -128,6 +179,9 @@ Token 一致）、`--masked-report`（报告保留 Token）、`--sandbox bwrap|n
 
 - 云端只见：列名、脱敏样例/统计（含列名脱敏）、缩放后的聚合结果、脱敏后的问题、
   参数与规则签名。批注/宏/隐藏表/外部链接不进入 prompt。
+- **`direct` 直出模式例外**：为让模型直接计算，会把**全部脱敏行数据**（非仅 25 行样例）
+  发送给云端，行级组合与 Token 频次可见性显著增加；且模型算术可能出错、数值还原为近似值。
+  仅建议小表/合规允许时使用，默认仍为 `code` 模式。
 - 一致性 Token 泄漏"相等关系"与频次；每次运行随机 salt 降低跨运行关联，
   `MASK_SALT` / `--salt` 可固定（会牺牲不可链接性）。
 - 仿射/比例/日期平移非密码学安全：已知明文-密文对可解出参数，目标是防云端直读而非强攻击者。

@@ -86,6 +86,13 @@ def main(argv: list[str] | None = None) -> int:
         "--mock", action="store_true", help="使用离线 MockLLM（不调用云 API）"
     )
     parser.add_argument(
+        "--llm-mode",
+        choices=["code", "direct"],
+        default=None,
+        help="LLM 交互模式：code=LLM 写分析代码、本地在真实数据上执行（默认，精确）；"
+        "direct=LLM 直接基于全部脱敏行数据给出结果，本地按 vault 规则还原（数值近似）",
+    )
+    parser.add_argument(
         "--write-back",
         action="store_true",
         help="复制原 Excel 并把结果作为新工作表追加进去",
@@ -174,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"策略文件读取失败：{type(exc).__name__}: {exc}")
     if args.no_strict:
         cfg.setdefault("execution", {})["strict_literals"] = False
+    if args.llm_mode:
+        cfg.setdefault("llm", {})["mode"] = args.llm_mode
     if args.sandbox:
         cfg.setdefault("execution", {})["sandbox"] = args.sandbox
     if args.masked_report:
@@ -337,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
             + ", ".join(result["skipped_hidden"])
             + "（如需分析请加 --include-hidden）"
         )
+    if result.get("llm_mode") == "direct" and not result.get("dry_run"):
+        print("[ok] 分析模式：LLM 直出（本地已按 vault 规则还原 Token/数值/日期）")
     if result.get("write_back_warning"):
         print(f"[warn] {result['write_back_warning']}")
     for error in result.get("errors", []):

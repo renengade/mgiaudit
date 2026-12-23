@@ -2,6 +2,7 @@
 
 Usage:
     datamask analyze data/demo.xlsx --mock
+    datamask analyze data/demo.xlsx --llm-mode direct --mock
     datamask dry-run data/demo.xlsx
     datamask inspect data/demo.xlsx
     datamask mask data/demo.xlsx --policy policy.yaml
@@ -24,7 +25,7 @@ from datamask import __version__ as VERSION
 from datamask.paths import REPO_ROOT
 
 ANALYZE_LIKE = {
-    "analyze": "完整分析：脱敏 → LLM 规划 → 本地执行 → 报告",
+    "analyze": "完整分析：脱敏 → LLM 规划/直出 → 本地执行/还原 → 报告",
     "dry-run": "只做脱敏策略/风险/画像预检，不调用 LLM、不写 vault",
     "inspect": "只读表头与自动识别策略",
     "mask": "按配置/策略参数脱敏并另存副本",
@@ -62,6 +63,7 @@ def _top_parser() -> argparse.ArgumentParser:
             "  version      显示版本\n\n"
             "示例：\n"
             "  datamask analyze data/demo.xlsx --mock\n"
+            "  datamask analyze data/demo.xlsx --llm-mode direct --mock\n"
             "  datamask dry-run data/demo.xlsx\n"
             "  datamask inspect data/demo.xlsx\n"
             "  datamask mask data/demo.xlsx --policy policy.yaml\n"

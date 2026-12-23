@@ -6,6 +6,30 @@
 
 ### Added
 
+- **桌面版全功能扩展**：守护进程后台运行（`--serve/--no-window/--status/--quit`，终端可关闭，
+  下次启动复用同一守护进程）；设置持久化（关闭行为、本地工作区目录、LLM API 配置）；
+  工作区统一存放上传/下载/脱敏副本/还原文件/vault/任务记录/审计日志；
+  - 还原模块：按任务还原 + 处理后表格还原（Token/数值/日期自动匹配）；文档还原；
+  - 文档脱敏：Word/PDF（扫描版 OCR）字段级 Token 脱敏；
+  - 策略模块（YAML 编辑/导入/导出/重置）、审计模块（搜索/下载 JSONL）、全部任务搜索；
+  - 文件与下载中心（脱敏/还原/上传/报告分类、预览、下载）；
+  - Agent 会话：`@` 引用工作区文件、`/` 命令面板（mask/restore/analyze/files/policy/audit/model/workspace/clear/help），
+    上传/引用后先自动脱敏，再仅用脱敏数据分析需求并本地还原；API 配置参考 OpenCode 方式，
+    内置 DeepSeek / OpenCode / GLM / Kimi / Qwen 预设；
+  - 新增 `tests/test_desktop_modules.py` 覆盖还原、文档、策略、审计、工作区切换、Agent 流程。
+- **datamask 桌面版（XLSX 脱敏，参考 OpenCode Rune 桌面版）**：新增
+  `src/datamask/desktop/`（Python 标准库本地 HTTP 服务 + 静态单页界面）及根启动脚本
+  `datamask-desktop`，`pyproject.toml` 新增 `datamask-desktop` 命令。
+  - 界面模仿 OpenCode Rune 桌面版：Everforest 深色配色（`#21282d` 侧栏 / `#2d353b` 主面板）、
+    左侧导航（新建脱敏 / 全部任务 / 设置）与任务记录、圆角主面板、像素风 `datamask` wordmark、
+    composer 式文件入口、底部操作条、结果页（摘要 / 脱敏策略表 / 脱敏后预览）、全部任务搜索页、
+    设置页（偏好设置 / 关于）；
+  - 仅实现 XLSX 脱敏：拖放或选择 `.xlsx` → 工作表/列/示例值检查 → 逐列策略编辑（支持
+    `token / text_redact / affine / scale / date_shift / keep` 与工作表勾选）→ 生成脱敏副本、
+    本地加密 vault 与任务记录 → 下载；支持历史任务重新打开与下载；
+  - 复用 `gui_service` 服务层（`inspect_workbook` / `generate_masked_workbook` / `list_runs`），
+    不新增 Python 依赖；Chrome/Edge `--app=` 桌面窗口自动探测（WSL 下探测 Windows Chrome/Edge），
+    回退系统默认浏览器；新增 `tests/test_desktop_app.py`（8 项测试）。
 - **Docker 轻量部署（参考 Memos）**：新增 `Dockerfile`、`docker-compose.yml`、
   `docker/entrypoint.py`、`scripts/docker-up.sh`、`.dockerignore`。
   - 基于 `python:3.12-slim`，镜像内置工作台、`python-docx`/`pymupdf`/`xlrd` 与
@@ -49,6 +73,20 @@
   全局覆盖、按工作表+列名覆盖，优先级为工作表规则 > 列名规则 > 数据类型默认；支持 YAML
   导入导出与恢复系统默认，保存到 `output/gui_policy.yaml`（可用
   `DATAMASK_GUI_POLICY_FILE` 覆盖路径），新上传/读取数据时生效。
+- **CLI 新增 LLM 直出分析模式（`--llm-mode direct` / `llm.mode: direct`）**：在不改变
+  默认 `code` 模式的前提下，新增 `src/datamask/direct_mode.py`。直出模式把全部脱敏行数据
+  （JSON，含每列脱敏方式）发送给 LLM，要求模型返回带列来源 `source` 与聚合方式 `agg`
+  标注的 JSON 结果；本地按 vault 规则还原：
+  - Token / text_redact：全局 Token 映射还原（不依赖派生列名/表结构）；
+  - affine / scale：行级与 mean/min/max/median 用 `(y-b)/a`，sum 用 `(y-b·n)/a`（scale
+    仅 `/a`；affine 求和需“记录数/非空计数”列，否则跳过并告警）；
+  - date_shift：行级/min/max 减去 `delta_days`；月/季/年分组标签无法逆平移时保留并告警；
+  - bucket/redact/format_token/hash_nonreversible 与派生指标（agg=other）保持脱敏并
+    在跳过列/告警中说明；还原数值会提示按行舍入导致的近似误差；
+  - 报告“结果数据”为还原结果、“LLM所见结果”保留模型返回的脱敏原样，运行日志记录还原
+    摘要与模型原始 JSON；vault 列元数据新增 `dtype`/`is_integer`/`is_datetime` 便于还原；
+  - 新增 `llm.direct_max_rows`（默认 5000）、`llm.direct_max_retries`（默认 1）配置；
+    CLI `--llm-mode code|direct` 可覆盖配置；MockLLM 增加 `direct()` 离线演示与自检覆盖。
 - **界面中文化**：注入脚本将 Streamlit 内置设置菜单（跟随系统/浅色/深色、重新运行、
   清除缓存、打印、录制屏幕、关于等）及文件上传区文案翻译为中文。
 - **英文文件后缀**：脱敏副本默认 `<名称>_masked.xlsx`、策略 `<名称>_masked_policy.yaml`、

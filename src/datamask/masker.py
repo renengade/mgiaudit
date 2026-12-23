@@ -298,6 +298,21 @@ def _column_stats(s: pd.Series) -> dict[str, Any]:
     return st
 
 
+def _integer_column(s: pd.Series) -> bool:
+    """Best-effort integer-ness marker stored in the vault for restoration."""
+    try:
+        if pd.api.types.is_bool_dtype(s):
+            return False
+        if pd.api.types.is_integer_dtype(s):
+            return True
+        if pd.api.types.is_float_dtype(s):
+            non_null = s.dropna()
+            return bool(len(non_null) and (non_null % 1 == 0).all())
+    except Exception:  # noqa: BLE001 - metadata only
+        return False
+    return False
+
+
 def _parse_dates(s: pd.Series, sample: int | None = None) -> pd.Series | None:
     if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_datetime64_any_dtype(s):
         # A bare integer can be parsed as nanoseconds since epoch; that is not a
@@ -883,6 +898,13 @@ class Masker:
                     "confidence": p.confidence,
                     "evidence": p.evidence,
                     "risk_level": p.risk_level,
+                    "dtype": str(df[col].dtype) if col in df.columns else "",
+                    "is_integer": _integer_column(df[col])
+                    if col in df.columns
+                    else False,
+                    "is_datetime": bool(pd.api.types.is_datetime64_any_dtype(df[col]))
+                    if col in df.columns
+                    else False,
                 }
                 for col, p in self.policies.items()
             },

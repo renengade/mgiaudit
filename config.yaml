@@ -23,6 +23,18 @@ llm:
   # 误当成真实分析。
   allow_mock_fallback: false
 
+  # LLM 分析模式（CLI 可用 --llm-mode code|direct 覆盖）：
+  #   code   —— LLM 只写分析代码，本地在真实数据上执行（默认，数值精确）。
+  #   direct —— 把全部脱敏行数据发给 LLM，由 LLM 直接返回带来源/聚合标注的
+  #             JSON 结果；本地按 vault 规则逆变换还原 Token/数值/日期。
+  #             注意：会向云端发送完整行级脱敏数据；数值为近似还原（预览曾
+  #             按行舍入），不可逆列（bucket/redact/format_token/hash）保持脱敏。
+  mode: "code"
+  # direct 模式单表行数上限（0 = 不限制）；超过时报错并建议改用 code 模式。
+  direct_max_rows: 5000
+  # direct 输出不是合法 JSON 时的重试次数。
+  direct_max_retries: 1
+
 # ---------------------------------------------------------------------------
 # 脱敏策略
 #

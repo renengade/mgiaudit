@@ -523,6 +523,35 @@ def main() -> None:
     tok_b = _find_token(iso_vault, "B", "共同姓名")
     assert tok_a and tok_b and tok_a != tok_b
 
+    # Direct LLM mode: full masked rows -> mocked JSON result -> local restore.
+    direct_cfg = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
+    direct_cfg["rules"]["module"] = str(root / "rules.py")
+    direct_cfg.setdefault("llm", {})["mode"] = "direct"
+    direct_cfg.setdefault("audit", {})["log_file"] = str(audit_path)
+    direct_out = root / "output" / "datamask_selftest_direct_report.xlsx"
+    direct_vault = root / "output" / "datamask_selftest_direct_vault.enc"
+    direct_result = analyze(
+        excel_path=sample,
+        question="按类别汇总数值A",
+        cfg=direct_cfg,
+        llm=MockLLM(),
+        sheets="all",
+        out_path=direct_out,
+        vault_path=direct_vault,
+        key_path=root / ".keys" / "selftest.key",
+    )
+    assert direct_result["llm_mode"] == "direct"
+    direct_res = direct_result["result"]
+    assert set(direct_res["工作表"].astype(str)) == {"明细A", "明细B"}
+    assert (
+        not direct_res.astype(str).apply(lambda c: c.str.contains("⟦T:").any()).any()
+    ), "直出模式还原后仍有 Token"
+    direct_shared = pd.read_excel(direct_out, sheet_name="LLM所见结果")
+    assert direct_shared["类别"].astype(str).str.startswith("⟦T:").any()
+    direct_summary = pd.read_excel(direct_out, sheet_name="分析结论")
+    assert direct_summary["隐私说明"].astype(str).str.contains("直出模式").all()
+    assert (root / "output" / "datamask_selftest_direct_vault.enc").exists()
+
     # Legacy vaults created before the rename remain readable.
     legacy_vault = root / "output" / "vault_20261026_162700.enc"
     legacy_key = root / ".keys" / "master.key"
