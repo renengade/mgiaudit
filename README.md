@@ -14,74 +14,51 @@ ln -sf "$(pwd)/datamask" ~/.local/bin/datamask   # 挂到 PATH（可选）
 datamask version             # 任意目录运行
 ```
 
-## 桌面版（Rune 风格工作台 + 后台守护进程）
+## 桌面版（Rune 原生桌面 + 本地 Python 守护进程）
 
-桌面工作台界面参考 **OpenCode Rune 桌面版**（Everforest 深色配色、左侧导航与任务记录、
-圆角主面板、像素风 wordmark、composer 式 Agent 输入）。默认以**后台守护进程**运行，
-终端关闭不影响服务；关闭窗口行为（后台继续运行 / 直接退出程序）可在「设置 → 偏好设置」选择。
+桌面版基于 **Rune 原生 GPU UI 框架**（[anomalyco/rune](https://github.com/anomalyco/rune)，
+Rust，`rune` 依赖固定在 `080b6271`）构建：原生窗口与原生控件由 Rust 渲染，后端复用
+本地 Python 守护进程（脱敏 / vault / OCR / 审计）。首次启动会自动拉起守护进程。
 
 ```bash
-./datamask-desktop                          # 拉起后台守护进程并打开桌面窗口
+# 首次会自动构建原生 Rune 可执行文件（依赖 Rust 工具链；Linux/WSL 需 libxkbcommon0 libwayland-client0）
+./datamask-rune-desktop      # 原生 Rune 桌面（等价于无参数 ./datamask-desktop）
+# 默认后台启动并立即返回：关闭终端不会结束桌面窗口，日志在 ~/.local/state/datamask-desktop/rune-desktop.log
+# 启动脚本默认优先使用 release 优化版（首次运行自动构建 release，界面更流畅）：
+cargo build --release --manifest-path rune-desktop/Cargo.toml
+# 调试/无头截图时可在前台运行：
+DATAMASK_RUNE_FOREGROUND=1 ./datamask-rune-desktop
+./datamask-rune-desktop --snap /tmp/datamask-rune.png
+```
+
+原生版功能：
+- **新建 / Agent**：`@` 列出当前目录文件（Windows 下载 / 桌面 / 文档优先，其次工作区）并引用，
+  `/` 调出命令面板（`/mask`、`/restore`、`/analyze`、`/files`、`/policy`、`/audit`、`/model`、
+  `/workspace`、`/clear`、`/help`）；支持点击 `+` 或把文件拖入/选择。输入需求后先本机脱敏，
+  仅将脱敏数据交给模型分析，结果按 vault 在本机还原并保存报告；`先脱敏 · 再分析` 与模型按钮可点击查看流程/跳转设置。
+- **脱敏**：Excel 逐列策略循环切换与生成；Word/PDF 字段级脱敏（候选字段、Token/▇ 打码切换、扫描版自动 OCR）。
+  选择文件后进入脱敏工作流时显示进度卡片（旋转进度环、当前阶段、已用时），支持**暂停/继续**与**取消**。
+- **还原**：历史记录一键还原本机 vault，安全展示多工作表结果预览。
+- **下载**：浏览工作区文件、生成文件、还原文件与报告。
+- **设置**：本地工作区可通过文件夹选择器修改（Windows 目录优先，支持 `C:\Users\...` 路径）；
+  LLM API 连接支持自定义 Base URL / 模型 / API Key / 温度 / 超时 / code|direct / 离线 Mock，
+  内置 DeepSeek / OpenCode / GLM / Kimi / Qwen 预设；审计日志已并入设置页（不再占用侧栏菜单）。
+- **界面风格**：沿用初始仓库的 Everforest 深色主题（`#21282d` 侧栏 / `#2d353b` 主面板 / `#a7c080` 绿色强调、
+  `datamask` 像素字标与居中 composer），页面切换和侧栏收起/展开均有平滑过渡动画。
+- **窗口控制**：Windows 11 风格自定义标题栏按钮（最小化、最大化/还原、关闭），`F11` 切换全屏。
+- **后台启动**：启动脚本默认以独立会话（`setsid` + `nohup`）拉起桌面进程并立即返回，关闭终端后窗口继续运行。
+- **应用内文件选择器**：不依赖 XDG desktop portal，可在应用内浏览 Windows 下载/桌面/文档、工作区、
+  主目录、根目录或输入 Windows 路径选择 `.xlsx/.xls/.csv/.docx/.pdf`，适配 WSL2 无 portal 环境。
+
+后台守护进程辅助命令（通常由桌面版自动管理）：
+```bash
 ./datamask-desktop --no-window              # 只确保后台守护进程运行并打印地址
 ./datamask-desktop --status                 # 查看守护进程与设置状态
 ./datamask-desktop --quit                   # 停止后台守护进程
-./datamask-desktop --foreground             # 前台运行服务（调试用）
+./datamask-desktop --foreground             # 前台运行后台服务（调试用）
 ```
 
-- **Agent 输入框（新建任务）**：`@` 引用工作区文件、`/` 调出命令面板（`/mask`、`/restore`、
-  `/analyze`、`/files`、`/policy`、`/audit`、`/model`、`/workspace`、`/clear`、`/help`）；
-  支持直接上传/拖入文件。引用或上传表格并输入需求后，**第一步先用当前策略完成脱敏**，
-  之后仅把脱敏数据交给 LLM 分析（code / direct 模式），结果在本地按 vault 还原并保存报告。
-- **脱敏**：Excel（`.xlsx` / `.xls` 自动转换）逐列策略脱敏；Word（`.docx`）/ PDF（`.pdf`，扫描版
-  自动 OCR）字段级 Token 脱敏。
-- **还原**：按历史脱敏任务一键还原（Token、可逆数值/日期、文档）；上传筛选/汇总/透视后的
-  `.xlsx` 自动匹配历史 vault 还原 Token 与可逆数值/日期列。
-- **文件与下载**：查看已生成/下载的脱敏文件、还原文件、上传文件、分析报告与日志，支持预览、
-  重新下载。
-- **策略 / 审计 / 全部任务**：YAML 策略编辑/导入/导出/重置；审计日志搜索与 JSONL 下载；历史任务搜索。
-- **设置**：关闭行为、本地工作区目录（上传/下载/脱敏副本/还原文件/vault/任务记录/审计日志统一存放）、
-  API 连接（参考 OpenCode API 方式，内置 **DeepSeek / OpenCode / GLM / Kimi / Qwen** 预设，
-  OpenAI 兼容 Base URL / Model / API Key / 温度 / 超时 / code|direct 模式 / 离线 Mock）。
-- **桌面窗口**：自动探测 Windows Chrome / Edge 以 `--app=` 应用窗口打开（WSL 下自动探测 Windows
-  浏览器），未找到时回退系统默认浏览器。
-- 说明：Rune 原生的 Rust + CEF 外壳工程（`anomalyco/rune`）需在 Windows 工具链下构建，当前仓库
-  先交付完整 Python 守护进程 + Rune 风格界面与桌面窗口启动；原生 Rune 壳工程化在下一步并入。
-
-## Docker 一键部署（参考 Memos 轻量部署方式）
-
-镜像内置 Python 3.12、Streamlit 工作台与 **PP-OCRv6** OCR 引擎（无需另装 `.ocr-venv`），
-所有数据（首启生成的 `config.yaml`、`keys/master.key`、`gui_runs/`、`audit.jsonl`、
-`gui_policy.yaml`）都保存在 `/data` 一个持久化目录里；默认只监听 `127.0.0.1`，
-容器异常退出/重启后自动拉起。
-
-```bash
-./scripts/docker-up.sh          # 等价于 docker compose up -d --build，一键构建并后台启动
-# 打开 http://127.0.0.1:8501
-```
-
-或使用 `docker compose` / `docker run`：
-
-```bash
-docker compose up -d --build    # 默认数据目录 ./docker-data，端口 127.0.0.1:8501
-docker compose logs -f datamask
-docker compose down             # 停止（数据保留在 ./docker-data）
-```
-
-```bash
-# 不依赖 compose 的单容器方式（与 Memos 的 docker run 一致）
-docker build -t datamask:local .
-docker run -d --name datamask --restart unless-stopped \
-  -p 127.0.0.1:8501:8501 \
-  -e DATAMASK_UID=$(id -u) -e DATAMASK_GID=$(id -g) \
-  -v ~/.datamask:/data \
-  datamask:local
-```
-
-可选环境变量：`DATAMASK_PORT`（宿主端口，默认 `8501`）、`DATAMASK_BIND`（宿主绑定地址，
-默认 `127.0.0.1`）、`DATAMASK_HOST_DATA`（compose 数据目录，默认 `./docker-data`）、
-`DATAMASK_UID` / `DATAMASK_GID`（容器运行用户，默认 `10001:10001`，入口脚本会自动修正
-挂载目录属主）。升级：`docker compose build --pull && docker compose up -d`；备份只需复制
-数据目录。
+> 旧 Web/Streamlit/Docker 工作台已全部移除，仅保留 Rune 原生桌面版及其本地 Python 后端。
 
 ## 快速开始
 
@@ -91,7 +68,7 @@ datamask analyze data/demo.xlsx --mock       # 离线完整闭环（MockLLM）
 datamask analyze data/demo.xlsx --llm-mode direct --mock  # LLM 直出结果 → 本地还原
 datamask dry-run data/demo.xlsx              # 只预检策略与风险，不调 LLM
 OPENAI_API_KEY=sk-... datamask analyze data/demo.xlsx --question "分析关键规律"
-datamask web                                 # 本地网页工作台（Streamlit）
+./datamask-desktop                           # 启动 Rune 原生桌面版
 ```
 
 ### 两种 LLM 分析模式
@@ -118,15 +95,12 @@ datamask web                                 # 本地网页工作台（Streamlit
 | `datamask analyze <xlsx>` | 完整分析：脱敏 → LLM 规划/直出 → 本地执行/还原 → 报告（`--llm-mode code\|direct`） |
 | `datamask dry-run <xlsx>` | 只输出策略建议/风险提示/数据画像 |
 | `datamask inspect <xlsx>` | 只读表头与自动识别策略 |
-| `datamask mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（支持 .xlsx/.xls；Word/PDF 请用网页工作台） |
+| `datamask mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（支持 .xlsx/.xls；Word/PDF 请用桌面版） |
 | `datamask interactive <xlsx>` | 交互逐列选策略，确认后脱敏 |
-| `datamask web` | 网页工作台（`--stop` / `--status` / `--no-browser`） |
 | `datamask vault dump/unmask` | 解密导出 vault / 还原报告 Token |
 | `datamask selftest` / `test` / `sample` | 离线自检 / 一致性测试 / 生成演示数据 |
 
-网页工作台为左侧导航的桌面式布局：默认浅色主题，提供脱敏、还原、审计、策略四个模块；系统建议按数据类型生成（日期 → 日期平移、文本 → 一致性 Token、数值 → 保留原值），不再细分 Token 子类型；支持浅色/深色主题（可在右上角 ⋮ 菜单切换），策略表只展示真实原值示例、不显示行号。审计模块展示脱敏/还原/删除/策略变更的操作日志（JSONL 元数据，不含原始单元格值）；策略模块可配置数据类型默认策略、按列名/工作表覆盖规则，并支持 YAML 导入导出与重置（保存到 `output/gui_policy.yaml`）。
-
-支持文件类型：`.xlsx` / `.xls` / `.docx` / `.pdf`。`.xls` 自动转换为 `.xlsx` 处理（公式与部分格式不保留，输出为 `.xlsx`）；`.doc` 暂不支持，请先另存为 `.docx`。Word/PDF 采用“用户指定字段”方式脱敏：输入要脱敏的内容（如 `A公司`）或勾选自动识别的手机号/证件号/邮箱等候选值，系统在原文位置替换为一致性 Token（可在本机还原）或等长 `▇` 打码（不可还原）；输出保持原格式（`<名称>_masked.docx` / `<名称>_masked.pdf`），Token 映射写入本机加密 vault，可在还原页一键还原。Word 覆盖正文、表格（含嵌套）与页眉页脚；PDF 使用真实 redaction（删除原文后原位置写回 Token）。**扫描版/图片型 PDF** 在未检测到文本层时自动调用独立 OCR worker（RapidOCR + PP-OCRv6 small）识别文字并按 OCR 坐标覆盖原图区域、写入 Token（跨行断开的字段可能无法匹配）。本地开发环境使用独立 Python 3.12 虚拟环境运行 OCR worker（与主项目 Python 3.15 隔离；Docker 镜像中已内置，无需执行）：
+支持文件类型：`.xlsx` / `.xls` / `.docx` / `.pdf`。`.xls` 自动转换为 `.xlsx` 处理（公式与部分格式不保留，输出为 `.xlsx`）；`.doc` 暂不支持，请先另存为 `.docx`。Word/PDF 采用“用户指定字段”方式脱敏：输入要脱敏的内容（如 `A公司`）或勾选自动识别的手机号/证件号/邮箱等候选值，系统在原文位置替换为一致性 Token（可在本机还原）或等长 `▇` 打码（不可还原）；输出保持原格式（`<名称>_masked.docx` / `<名称>_masked.pdf`），Token 映射写入本机加密 vault，可在还原页一键还原。Word 覆盖正文、表格（含嵌套）与页眉页脚；PDF 使用真实 redaction（删除原文后原位置写回 Token）。**扫描版/图片型 PDF** 在未检测到文本层时自动调用独立 OCR worker（RapidOCR + PP-OCRv6 small）识别文字并按 OCR 坐标覆盖原图区域、写入 Token（跨行断开的字段可能无法匹配）。本地开发环境使用独立 Python 3.12 虚拟环境运行 OCR worker（与主项目 Python 3.15 隔离）：
 
 ```bash
 uv venv --python 3.12 .ocr-venv
@@ -210,13 +184,14 @@ datamask test                  # 三类业务数据的脱敏前后一致性测�
 
 ```text
 datamask/
-├── src/datamask/        # 包：cli / main / agent / masker / mask_flow / risk
-│                        #      executor(+worker) / llm_client / vault_tool
-│                        #      web_launcher / gui_* / selftest / sample_data
+├── rune-desktop/        # Rune 原生桌面（Rust，Everforest 主题 + Windows 风格标题栏）
+├── datamask-rune-desktop # 原生桌面启动脚本（后台启动，可关闭终端）
+├── src/datamask/        # Python 包：cli / main / agent / masker / mask_flow / risk
+│                        #   executor(+worker) / llm_client / vault_tool / desktop(后端守护进程)
 ├── rules.py             # 业务规则（用户编辑，LLM 只见签名）
 ├── config.yaml          # 全局 + 按sheet 脱敏/参数/执行配置
-├── datamask             # 启动脚本（→ .venv/bin/datamask → uv run 三级回退）
-├── tests/               # 单元 / 一致性 / GUI 测试与业务夹具
+├── datamask             # CLI 启动脚本
+├── tests/               # 单元 / 一致性 / 桌面后端测试与业务夹具
 ├── config_business.yaml # business_eval 场景配置
 └── data/ output/ .keys/ # 生成物（已 gitignore，勿外发）
 ```

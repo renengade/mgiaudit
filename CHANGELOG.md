@@ -4,8 +4,36 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **移除 Web / Streamlit / Docker 工作台**：删除旧桌面静态前端
+  `src/datamask/desktop/static/`、Streamlit 应用 `gui_app.py`、`web_launcher.py`、
+  `.streamlit/`、`datamask web` 命令、Streamlit 依赖、Docker 部署文件与相关测试/文档；
+  Python 仅作为 Rune 原生桌面版的后台服务，后续开发聚焦原生桌面。
+- **桌面交互与进度**：侧栏“新建任务”更名为“新建”；脱敏/文档解析/还原等后台任务统一显示进度卡片
+  （旋转进度环、阶段说明、已用时）并提供暂停/继续/取消按钮（后端 `/api/job/control` 支持协作式
+  暂停/恢复/取消，扫描版 PDF OCR worker 支持暂停与终止）；移除侧栏底部“本地后端已连接 / 数据不出本机”
+  状态区；启动脚本默认优先使用 release 优化版。
+- **原生桌面功能补全**：修复还原结果预览按 `sheets` 结构解析导致的崩溃；`先脱敏 · 再分析`
+  与模型状态按钮可点击；新增 `@` 当前目录文件引用（Windows 下载/桌面/文档优先）与 `/` 命令面板；
+  设置页支持浏览文件夹修改本地工作区、编辑自定义 API Base URL/模型/Key 并保存；
+  审计日志并入设置页；侧栏“文件与下载”更名为“下载”。
+
 ### Added
 
+- **Rune 原生桌面版**：新增 `rune-desktop/` Rust 工程，基于 `anomalyco/rune`（固定 rev
+  `080b6271e3f0d3e15b2d7c0a718265217a6a8084`，启用 `native-file-dialog`）实现原生 GPU 窗口：
+  侧边栏导航、新建任务/分析、Excel 逐列策略切换、Word/PDF 字段脱敏、还原、文件、审计、设置；
+  原生应用通过本地 HTTP API 驱动 Python 守护进程并自动拉起后端；新增 `datamask-rune-desktop`
+  启动脚本，`datamask-desktop` 无参数时默认进入 Rune 原生桌面。
+  界面沿用初始仓库 Everforest 深色主题（`#21282d` 侧栏 / `#2d353b` 主面板 / `#a7c080` 强调色、
+  像素 `datamask` 字标、居中 composer），页面切换与侧栏收起/展开带平滑过渡动画；
+  自定义标题栏采用 Windows 11 风格最小化 / 最大化还原 / 关闭按钮，`F11` 切换全屏；
+  启动脚本默认以独立会话后台启动并立即返回，关闭终端后桌面窗口继续运行；
+  内置 Rune 应用内文件选择器（目录浏览 / 路径输入 / 类型过滤），不再依赖 XDG desktop portal，
+  修复 WSL2 下选择文件报 `no XDG desktop portal FileChooser is available` 的问题。
+- **PDF/Word 读取进度**：选择文档后立即进入文档页并以文件卡片上的旋转圆环 + 文件内进度面板
+  展示读取状态、OCR 提示与已用时间；失败时保留文件卡片显示错误并可重新选择；避免扫描版 PDF 读取时无反馈。
 - **桌面版全功能扩展**：守护进程后台运行（`--serve/--no-window/--status/--quit`，终端可关闭，
   下次启动复用同一守护进程）；设置持久化（关闭行为、本地工作区目录、LLM API 配置）；
   工作区统一存放上传/下载/脱敏副本/还原文件/vault/任务记录/审计日志；

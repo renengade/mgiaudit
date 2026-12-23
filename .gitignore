@@ -9,4 +9,6 @@ tests/output/
 data/*.xlsx
 !data/.gitkeep
 .DS_Store
-docker-data/
+
+# Native Rune desktop
+rune-desktop/target/

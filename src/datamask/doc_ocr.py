@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import tempfile
 from collections import OrderedDict
 from pathlib import Path
@@ -154,39 +155,75 @@ def _run_worker(images: list[dict[str, Any]]) -> dict[str, Any]:
     python = ocr_python_path()
     if python is None:
         raise RuntimeError(f"未找到 OCR worker 环境。\n{SETUP_HINT}")
+    try:
+        from datamask.desktop import jobs as desktop_jobs
+    except Exception:  # noqa: BLE001
+        desktop_jobs = None
+    active = desktop_jobs.current_job() if desktop_jobs is not None else None
     with tempfile.TemporaryDirectory(prefix="datamask-ocr-job-") as tmp:
-        job = Path(tmp)
-        manifest = job / "manifest.json"
-        result = job / "result.json"
+        work = Path(tmp)
+        manifest = work / "manifest.json"
+        result = work / "result.json"
         manifest.write_text(
             json.dumps({"images": images}, ensure_ascii=False), encoding="utf-8"
         )
+        if active is not None:
+            active.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [str(python), str(WORKER_SCRIPT), str(manifest), str(result)],
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                timeout=_ocr_timeout(),
                 env={
                     **os.environ,
                     "PYTHONIOENCODING": "utf-8",
                     "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "4"),
                 },
-                check=False,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("OCR 识别超时，文档可能过大或页数过多。") from exc
         except OSError as exc:
             raise RuntimeError(f"无法启动 OCR worker：{exc}") from exc
+        attached = False
+        try:
+            if active is not None:
+                active.attach_process(proc)
+                attached = True
+            started = time.monotonic()
+            limit = _ocr_timeout()
+            while proc.poll() is None:
+                if active is not None:
+                    active.checkpoint()
+                if time.monotonic() - started > limit:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=5)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    raise RuntimeError("OCR 识别超时，文档可能过大或页数过多。")
+                time.sleep(0.06)
+            stdout, stderr = proc.communicate()
+        except Exception:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                try:
+                    proc.communicate(timeout=3)
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        finally:
+            if attached and active is not None:
+                active.detach_process(proc)
         if proc.returncode != 0 or not result.is_file():
-            tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-6:]
+            tail = (stderr or stdout or "").strip().splitlines()[-6:]
             detail = "；".join(tail) or f"退出码 {proc.returncode}"
             raise RuntimeError(f"OCR 识别失败：{detail}")
         try:
             return json.loads(result.read_text(encoding="utf-8"))
         except Exception as exc:
             raise RuntimeError(f"OCR 结果解析失败：{exc}") from exc
-
 
 def ocr_pdf(data: bytes) -> dict[str, Any]:
     """Run PP-OCRv6 on every page of ``data``; map boxes to PDF points.

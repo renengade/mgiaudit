@@ -1,9 +1,9 @@
-"""datamask desktop daemon: local service for the Rune-style desktop workbench.
+"""datamask native desktop backend daemon.
 
 The daemon is a standard-library HTTP server that wraps the tested service
-layer (``gui_service``, ``agent``, ``vault``).  It can run in the background
-(``--serve``) and be reused by later window launches, so the terminal does not
-have to stay open.
+layer (``gui_service``, ``agent``, ``vault``) for the Rune native desktop app.
+It can run in the background (``--serve``) and be reused by later launches, so
+the terminal does not have to stay open.
 
 Modules exposed over ``/api/*``:
   settings / workspace dir / close behavior / LLM API config
@@ -25,7 +25,6 @@ import mimetypes
 import os
 import re
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
@@ -34,7 +33,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import webbrowser
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,9 +43,9 @@ import pandas as pd
 
 from datamask import __version__
 from datamask import gui_service as svc
+from datamask.desktop import jobs as desktop_jobs
 from datamask.desktop import settings as desktop_settings
 
-STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_UPLOADS_KEPT = 24
@@ -1205,6 +1203,18 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("请求 JSON 必须是对象。")
         return payload
 
+    def _job_id(self) -> str:
+        return str(self.headers.get("X-Job-Id", "") or "").strip()
+
+    def _run_job(self, label: str, fn: Any, *args: Any) -> Any:
+        with desktop_jobs.job_scope(self._job_id(), label) as job:
+            if job is not None:
+                job.set_stage(label)
+            desktop_jobs.checkpoint()
+            result = fn(*args)
+            desktop_jobs.checkpoint()
+            return result
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         if os.environ.get("DATAMASK_DESKTOP_DEBUG"):
             super().log_message(format, *args)
@@ -1235,8 +1245,13 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                         "pid": os.getpid(),
                         "version": __version__,
                         "workspace_dir": str(state.layout["root"]),
+                        "jobs": True,
                     },
                 )
+                return
+            if path == "/api/job/status":
+                jid = (query.get("job_id") or [""])[0]
+                self._json(200, desktop_jobs.status(jid))
                 return
             if path == "/api/bootstrap":
                 self._json(200, bootstrap_payload(state))
@@ -1315,31 +1330,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if path in {"/", "/index.html"}:
-                static_name = "index.html"
-            elif path == "/favicon.ico":
-                static_name = "favicon.svg"
-            elif path.startswith("/assets/"):
-                static_name = path[len("/assets/") :]
-            else:
-                static_name = ""
-            if static_name:
-                safe_name = Path(static_name).name
-                if safe_name != static_name:
-                    self._error(404, "资源不存在。")
-                    return
-                file_path = STATIC_DIR / safe_name
-                if file_path.is_file():
-                    ctype = {
-                        ".html": "text/html; charset=utf-8",
-                        ".css": "text/css; charset=utf-8",
-                        ".js": "application/javascript; charset=utf-8",
-                        ".svg": "image/svg+xml",
-                        ".png": "image/png",
-                    }.get(file_path.suffix.lower(), "application/octet-stream")
-                    self._send_bytes(200, file_path.read_bytes(), ctype)
-                    return
-            self._error(404, "未找到该资源。")
+            self._error(404, "未找到该接口。")
+
         except svc.GuiError as exc:
             self._error(404, str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -1374,28 +1366,80 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             path = urllib.parse.unquote(parsed.path)
             state = self.server.desktop_state
 
+            if path == "/api/job/control":
+                payload = self._read_json()
+                self._json(
+                    200,
+                    desktop_jobs.control(
+                        str(payload.get("job_id") or ""),
+                        str(payload.get("action") or ""),
+                    ),
+                )
+                return
             if path == "/api/inspect":
                 data = self._read_body(MAX_UPLOAD_BYTES)
                 filename = self.headers.get("X-Filename", "")
                 if not filename:
                     raise svc.GuiError("缺少文件名。")
-                self._json(200, inspect_upload(state, data, filename))
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在读取工作簿（解析工作表与列信息）…",
+                        inspect_upload,
+                        state,
+                        data,
+                        filename,
+                    ),
+                )
                 return
             if path == "/api/mask":
-                self._json(200, mask_upload(state, self._read_json()))
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在应用脱敏策略并生成副本…",
+                        mask_upload,
+                        state,
+                        self._read_json(),
+                    ),
+                )
                 return
             if path == "/api/doc/inspect":
                 data = self._read_body(MAX_UPLOAD_BYTES)
                 filename = self.headers.get("X-Filename", "")
                 if not filename:
                     raise svc.GuiError("缺少文件名。")
-                self._json(200, doc_inspect_upload(state, data, filename))
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在读取文档（扫描版 PDF 会自动 OCR）…",
+                        doc_inspect_upload,
+                        state,
+                        data,
+                        filename,
+                    ),
+                )
                 return
             if path == "/api/doc/mask":
-                self._json(200, doc_mask_upload(state, self._read_json()))
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在生成脱敏文档并写入 vault…",
+                        doc_mask_upload,
+                        state,
+                        self._read_json(),
+                    ),
+                )
                 return
             if path == "/api/restore/run":
-                self._json(200, restore_run_action(state, self._read_json()))
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在还原数据…",
+                        restore_run_action,
+                        state,
+                        self._read_json(),
+                    ),
+                )
                 return
             if path == "/api/restore/processed/inspect":
                 data = self._read_body(MAX_UPLOAD_BYTES)
@@ -1428,7 +1472,15 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 self._json(200, {"settings": update_settings(state, self._read_json())})
                 return
             if path == "/api/agent/run":
-                self._json(200, agent_run(state, self._read_json()))
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在先脱敏，再分析…",
+                        agent_run,
+                        state,
+                        self._read_json(),
+                    ),
+                )
                 return
             if path == "/api/shutdown":
                 self._json(200, {"ok": True, "pid": os.getpid()})
@@ -1458,6 +1510,8 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             self._error(404, "未找到该接口。")
+        except desktop_jobs.JobCancelled as exc:
+            self._error(409, str(exc))
         except (svc.GuiError, ValueError) as exc:
             self._error(400, str(exc))
         except Exception as exc:  # noqa: BLE001
@@ -1477,86 +1531,6 @@ def create_server(
 # ---------------------------------------------------------------------------
 # Daemon + window launcher
 # ---------------------------------------------------------------------------
-
-
-def _is_wsl() -> bool:
-    try:
-        return "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
-    except OSError:
-        return False
-
-
-def browser_candidates() -> list[str]:
-    candidates: list[str] = []
-    if sys.platform == "win32":
-        roots = [
-            os.environ.get("PROGRAMFILES"),
-            os.environ.get("PROGRAMFILES(X86)"),
-            os.environ.get("LOCALAPPDATA"),
-        ]
-        rels = [
-            "Google/Chrome/Application/chrome.exe",
-            "Chromium/Application/chrome.exe",
-            "Microsoft/Edge/Application/msedge.exe",
-        ]
-        for root in roots:
-            if not root:
-                continue
-            for rel in rels:
-                path = Path(root) / rel
-                if path.is_file():
-                    candidates.append(str(path))
-    elif _is_wsl():
-        for base in (
-            "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
-            "/mnt/c/Program Files (x86)/Google/Chrome/Application/chrome.exe",
-            "/mnt/c/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
-            "/mnt/c/Program Files/Microsoft/Edge/Application/msedge.exe",
-        ):
-            if Path(base).is_file():
-                candidates.append(base)
-    else:
-        for name in (
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium",
-            "chromium-browser",
-            "brave-browser",
-            "microsoft-edge",
-            "microsoft-edge-stable",
-        ):
-            found = shutil.which(name)
-            if found:
-                candidates.append(found)
-    return list(dict.fromkeys(candidates))
-
-
-def browser_command(executable: str, url: str) -> list[str]:
-    return [
-        executable,
-        f"--app={url}",
-        "--window-size=1500,950",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-sync",
-    ]
-
-
-def open_desktop_window(url: str, *, prefer_default: bool = False) -> bool:
-    if prefer_default:
-        return bool(webbrowser.open(url))
-    for executable in browser_candidates():
-        try:
-            subprocess.Popen(
-                browser_command(executable, url),
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            return True
-        except OSError:
-            continue
-    return bool(webbrowser.open(url))
 
 
 def _http_json(
@@ -1715,11 +1689,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--quit", action="store_true", help="停止后台守护进程")
     parser.add_argument("--status", action="store_true", help="查看守护进程与设置状态")
-    parser.add_argument(
-        "--default-browser",
-        action="store_true",
-        help="使用系统默认浏览器而不是 Chrome/Edge 应用窗口",
-    )
     return parser
 
 
@@ -1763,14 +1732,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.no_window:
         return 0
-    opened = open_desktop_window(url, prefer_default=args.default_browser)
-    if not opened:
-        print(f"[datamask desktop] 请手动在浏览器打开：{url}", flush=True)
-    else:
-        print(
-            "[datamask desktop] 已打开桌面窗口；关闭终端不影响后台服务（./datamask-desktop --quit 可停止）。",
-            flush=True,
-        )
+    print(
+        "[datamask desktop] 后台守护进程已就绪；桌面界面请运行 ./datamask-desktop 或 ./datamask-rune-desktop。",
+        flush=True,
+    )
     return 0
 
 

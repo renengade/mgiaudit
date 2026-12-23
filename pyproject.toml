@@ -14,7 +14,6 @@ dependencies = [
     "openpyxl>=3.1",
     "cryptography>=42",
     "pyyaml>=6",
-    "streamlit>=1.68.0",
     "python-docx>=1.1",
     "pymupdf>=1.24.3,<2",
     "xlrd>=2.0.1",
@@ -22,7 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 parquet = ["pyarrow>=15"]
-# 扫描版 PDF 自动 OCR（PP-OCRv6）；Docker 镜像（Python 3.12）内直接安装本 extra。
+# 扫描版 PDF 自动 OCR（PP-OCRv6）；Python 3.12 环境直接安装本 extra。
 ocr = ["rapidocr>=3.10", "onnxruntime>=1.20"]
 # onnxruntime 尚未提供 CPython 3.15 的 wheel，仅在 3.14 及以下提供 NER 可选能力。
 ner = ["presidio-analyzer>=2.2; python_version < '3.15'"]

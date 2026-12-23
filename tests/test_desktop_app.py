@@ -96,24 +96,11 @@ def _inspect(base, filename="sample.xlsx", data=None):
     return status, json.loads(raw.decode("utf-8"))
 
 
-def test_static_assets_and_bootstrap(desktop_server):
+def test_bootstrap_api_and_removed_web_assets(desktop_server):
     base, _state, workspace = desktop_server
-    status, headers, html = _request(base, "/")
-    assert status == 200
-    assert headers["Content-Type"].startswith("text/html")
-    text = html.decode("utf-8")
-    assert "datamask" in text
-    assert "新建任务" in text
-    assert "文件与下载" in text
-    assert "/assets/app.css" in text and "/assets/app.js" in text
-
-    status, _headers, css = _request(base, "/assets/app.css")
-    assert status == 200
-    assert b"--bg-dim: #21282d" in css and b"--bg0: #2d353b" in css
-    status, _headers, js = _request(base, "/assets/app.js")
-    assert status == 200 and b"/api/inspect" in js
-    status, _headers, _body = _request(base, "/assets/../app.py")
-    assert status == 404
+    for path in ("/", "/assets/app.css", "/assets/app.js", "/favicon.ico"):
+        status, _headers, _body = _request(base, path)
+        assert status == 404
 
     status, _headers, raw = _request(base, "/api/bootstrap")
     assert status == 200
@@ -133,7 +120,6 @@ def test_static_assets_and_bootstrap(desktop_server):
         "keep",
     ]
     assert boot["runs"] == []
-
 
 def test_inspect_rejects_non_xlsx_and_invalid_files(desktop_server):
     base, _state, _tmp = desktop_server
@@ -380,46 +366,61 @@ def test_run_routes_handle_traversal_and_missing_runs(desktop_server):
     assert status == 400 and "文件名" in json.loads(raw.decode("utf-8"))["error"]
 
 
-def test_browser_launch_helpers(monkeypatch):
-    command = desktop_app.browser_command("/opt/chrome", "http://127.0.0.1:9000/")
-    assert command[0] == "/opt/chrome"
-    assert "--app=http://127.0.0.1:9000/" in command
-    assert "--disable-sync" in command
-    assert any(arg.startswith("--window-size=") for arg in command)
-
-    calls = {}
-
-    class Dummy:
-        pass
-
-    def fake_popen(cmd, **kwargs):
-        calls["cmd"] = cmd
-        calls["kwargs"] = kwargs
-        return Dummy()
-
-    monkeypatch.setattr(desktop_app, "browser_candidates", lambda: ["/fake/chrome"])
-    monkeypatch.setattr(desktop_app.subprocess, "Popen", fake_popen)
-    assert desktop_app.open_desktop_window("http://127.0.0.1:9000/") is True
-    assert calls["cmd"][0] == "/fake/chrome"
-    assert "--app=http://127.0.0.1:9000/" in calls["cmd"]
-
-    # Fallback to the system browser when no Chromium app window can start.
-    fallback = {}
-
-    def failing_popen(cmd, **kwargs):
-        raise OSError("not available")
-
-    monkeypatch.setattr(desktop_app.subprocess, "Popen", failing_popen)
-    monkeypatch.setattr(
-        desktop_app.webbrowser,
-        "open",
-        lambda url: fallback.setdefault("url", url) is not None,
-    )
-    assert desktop_app.open_desktop_window("http://127.0.0.1:9000/") is True
-    assert fallback["url"] == "http://127.0.0.1:9000/"
-
+def test_desktop_parser_has_no_web_launcher_options():
     parser = desktop_app.build_parser()
     args = parser.parse_args(
         ["--no-window", "--port", "9123", "--config", "config.yaml"]
     )
     assert args.no_window is True and args.port == 9123 and args.config == "config.yaml"
+    option_strings = {opt for action in parser._actions for opt in action.option_strings}
+    assert "--default-browser" not in option_strings
+
+
+def test_job_pause_resume_cancel_and_control_api(desktop_server):
+    import threading
+    import time
+
+    from datamask.desktop import jobs as desktop_jobs
+
+    base, _state, _workspace = desktop_server
+    entered = threading.Event()
+    outcome: dict[str, str] = {}
+
+    def worker():
+        with desktop_jobs.job_scope("job-test", "测试任务"):
+            entered.set()
+            try:
+                for _ in range(100):
+                    desktop_jobs.checkpoint()
+                    time.sleep(0.01)
+                outcome["result"] = "done"
+            except desktop_jobs.JobCancelled:
+                outcome["result"] = "cancelled"
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    assert entered.wait(2)
+
+    def control(action):
+        body = json.dumps({"job_id": "job-test", "action": action}).encode("utf-8")
+        status, _headers, raw = _request(
+            base,
+            "/api/job/control",
+            method="POST",
+            data=body,
+            headers={"Content-Type": "application/json"},
+        )
+        return status, json.loads(raw.decode("utf-8"))
+
+    status, payload = control("pause")
+    assert status == 200 and payload["ok"] is True and payload["paused"] is True
+    time.sleep(0.15)
+    assert "result" not in outcome
+    status, payload = control("resume")
+    assert status == 200 and payload["paused"] is False
+    status, payload = control("cancel")
+    assert status == 200 and payload["cancelled"] is True
+    thread.join(timeout=3)
+    assert outcome.get("result") == "cancelled"
+    status, _headers, raw = _request(base, "/api/health")
+    assert status == 200 and json.loads(raw.decode("utf-8")).get("jobs") is True

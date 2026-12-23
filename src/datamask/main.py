@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         if suffix in {".docx", ".doc", ".pdf"}:
             print(
                 "[error] mask 命令暂不支持 Word/PDF；"
-                "请在网页工作台（datamask web）中使用文档脱敏。",
+                "请在桌面版（./datamask-desktop）中使用文档脱敏。",
                 file=sys.stderr,
             )
             return 1
@@ -260,9 +260,9 @@ def main(argv: list[str] | None = None) -> int:
     non_excel = excel_path.suffix.lower() in {".xls", ".doc", ".docx", ".pdf"}
     if non_excel and args.mode in {"interactive", "inspect"}:
         if excel_path.suffix.lower() in {".docx", ".doc", ".pdf"}:
-            hint = "Word/PDF 请在网页工作台（datamask web）中使用文档脱敏。"
+            hint = "Word/PDF 请在桌面版（./datamask-desktop）中使用文档脱敏。"
         else:
-            hint = "请先另存为 .xlsx，或使用 mask / datamask web。"
+            hint = "请先另存为 .xlsx，或使用 mask / 桌面版。"
         print(
             f"[error] {args.mode} 暂不支持该文件类型；{hint}",
             file=sys.stderr,

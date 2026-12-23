@@ -7,8 +7,6 @@ Usage:
     datamask inspect data/demo.xlsx
     datamask mask data/demo.xlsx --policy policy.yaml
     datamask interactive data/demo.xlsx
-    datamask web                  # 启动网页版工作台并自动打开浏览器（后台运行）
-    datamask web --stop
     datamask selftest
     datamask sample
     datamask vault dump --vault output/vault.enc --key .keys/master.key
@@ -33,7 +31,6 @@ ANALYZE_LIKE = {
 }
 COMMANDS = {
     *ANALYZE_LIKE,
-    "web",
     "selftest",
     "test",
     "sample",
@@ -55,7 +52,6 @@ def _top_parser() -> argparse.ArgumentParser:
             "  inspect      只读表头与自动识别策略\n"
             "  mask         按配置/策略参数脱敏并另存副本\n"
             "  interactive  交互式选择策略、确认后脱敏\n"
-            "  web          启动本地网页版脱敏工作台并自动打开浏览器（后台运行）\n"
             "  selftest     离线端到端自检\n"
             "  test         脱敏前后分析一致性测试（销售/成本/费用）\n"
             "  sample       生成演示工作簿\n"
@@ -67,8 +63,7 @@ def _top_parser() -> argparse.ArgumentParser:
             "  datamask dry-run data/demo.xlsx\n"
             "  datamask inspect data/demo.xlsx\n"
             "  datamask mask data/demo.xlsx --policy policy.yaml\n"
-            "  datamask web                启动网页版工作台并打开浏览器\n"
-            "  datamask web --stop         停止后台网页服务\n"
+            "  ./datamask-desktop          启动 Rune 原生桌面版\n"
             "  datamask vault dump --vault output/vault.enc --key .keys/master.key\n"
             "  datamask selftest\n"
             "\n各子命令的完整参数请运行：datamask <子命令> --help"
@@ -112,10 +107,6 @@ def main(argv: list[str] | None = None) -> int:
             from datamask.vault_tool import main as vault_main
 
             return vault_main(["--help"])
-        if len(argv) > 1 and argv[1] == "web":
-            from datamask.web_launcher import main as web_main
-
-            return web_main(["--help"])
         _top_parser().print_help()
         return 0
 
@@ -130,11 +121,6 @@ def main(argv: list[str] | None = None) -> int:
         if command == "dry-run":
             extra.append("--dry-run")
         return legacy_main([*extra, *rest])
-
-    if command == "web":
-        from datamask.web_launcher import main as web_main
-
-        return web_main(rest)
 
     if command == "vault":
         from datamask.vault_tool import main as vault_main

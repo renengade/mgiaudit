@@ -2,6 +2,11 @@
 set -euo pipefail
 SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
 DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
+# 无参数启动时进入 Rune 原生桌面；传参（--no-window/--status/--quit 等）管理
+# Python 后台守护进程。
+if [ "$#" -eq 0 ] && [ -x "$DIR/datamask-rune-desktop" ]; then
+    exec "$DIR/datamask-rune-desktop"
+fi
 if [ -x "$DIR/.venv/bin/python" ]; then
     exec "$DIR/.venv/bin/python" -m datamask.desktop "$@"
 fi

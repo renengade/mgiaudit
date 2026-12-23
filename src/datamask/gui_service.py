@@ -899,6 +899,12 @@ def inspect_document(data: bytes, filename: str, cfg: dict[str, Any] | None = No
     if kind == "pdf" and not str(info.get("text") or "").strip():
         if doc_ocr.ocr_available():
             try:
+                from datamask.desktop import jobs as desktop_jobs
+
+                desktop_jobs.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
+            except Exception:  # noqa: BLE001
+                desktop_jobs = None
+            try:
                 ocr_info = doc_ocr.build_pdf_info(doc_ocr.ocr_pdf_cached(data))
                 if ocr_info.get("ocr_applied"):
                     info = ocr_info
@@ -908,6 +914,8 @@ def inspect_document(data: bytes, filename: str, cfg: dict[str, Any] | None = No
                         "请检查文件是否为空白页或扫描是否过于模糊。"
                     )
             except Exception as exc:  # noqa: BLE001 - 已尝试 OCR，错误回显给页面
+                if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
+                    raise
                 info["ocr_error"] = str(exc)
         else:
             info["ocr_error"] = (
@@ -1119,6 +1127,13 @@ def generate_masked_workbook(
     meta_path = run_path / "meta.json"
 
     try:
+        try:
+            from datamask.desktop import jobs as desktop_jobs
+
+            desktop_jobs.set_stage("正在应用脱敏策略并生成脱敏副本…")
+            desktop_jobs.checkpoint()
+        except ImportError:  # pragma: no cover
+            desktop_jobs = None
         run_path.mkdir(parents=True, exist_ok=False)
         with suppress(OSError):
             os.chmod(run_path, 0o700)
@@ -1145,6 +1160,8 @@ def generate_masked_workbook(
                     key_path=key_path,
                 )
                 content = out_file.read_bytes()
+        if desktop_jobs is not None:
+            desktop_jobs.checkpoint()
 
         previews: dict[str, pd.DataFrame] = result.get("previews", {}) or {}
         originals: dict[str, pd.DataFrame] = result.get("originals", {}) or {}
@@ -1296,9 +1313,18 @@ def generate_masked_document(
                 + doc_ocr.SETUP_HINT
             )
         try:
+            from datamask.desktop import jobs as desktop_jobs
+
+            desktop_jobs.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
+            desktop_jobs.checkpoint()
+        except ImportError:  # pragma: no cover
+            desktop_jobs = None
+        try:
             ocr_result = doc_ocr.ocr_pdf_cached(data)
             ocr_used = True
         except Exception as exc:  # noqa: BLE001
+            if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
+                raise
             raise GuiError(f"扫描版 PDF 自动 OCR 失败：{exc}") from exc
 
     run_id = _new_run_id()
