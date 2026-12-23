@@ -10,6 +10,8 @@ import tempfile
 from datetime import datetime
 from typing import Any
 
+from mgiaudit.wincompat import secure_fd
+
 SESSION_ID_RE = re.compile(r"^ses_[A-Za-z0-9_]{6,80}$")
 MAX_TITLE_CHARS = 28
 
@@ -95,7 +97,7 @@ def save_session(state: Any, session: dict[str, Any]) -> dict[str, Any]:
     payload = json.dumps(session, ensure_ascii=False, indent=2)
     fd, tmp_name = tempfile.mkstemp(prefix=".session-", dir=str(path.parent))
     try:
-        os.fchmod(fd, 0o600)
+        secure_fd(fd, tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
         os.replace(tmp_name, path)

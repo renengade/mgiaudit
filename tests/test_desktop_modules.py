@@ -448,11 +448,12 @@ def test_policy_audit_and_workspace_settings(desktop_server):
 
 def test_workspace_upload_files_preview_and_safety(desktop_server):
     base, _state, workspace, _home = desktop_server
+    upload_bytes = _xlsx_bytes()
     status, _h, raw = _request(
         base,
         "/api/workspace/upload",
         method="POST",
-        data=_xlsx_bytes(),
+        data=upload_bytes,
         headers={
             "Content-Type": "application/octet-stream",
             "X-Filename": urllib.parse.quote("上传样本.xlsx"),
@@ -486,7 +487,7 @@ def test_workspace_upload_files_preview_and_safety(desktop_server):
         and preview["sheets"][0]["rows"][0][0] == "张三"
     )
     status, headers, body = _request(base, uploaded["download_url"])
-    assert status == 200 and body == _xlsx_bytes()
+    assert status == 200 and body == upload_bytes
     assert "attachment" in headers["Content-Disposition"]
 
     for bad in ("../settings.json", "/etc/passwd", "uploads/../../settings.json"):
@@ -1018,6 +1019,226 @@ def test_harness_layers_session_override_compact_skills_and_preview(desktop_serv
     assert status == 200
     imported = json.loads(raw.decode())["settings"]["harness"]
     assert imported["preset"] == "concise" and imported["style"] == "standard"
+
+
+def test_opencode_agent_backend_datasets_and_session_bridge(desktop_server, monkeypatch):
+    import re
+
+    from mgiaudit import agent_datasets
+    from mgiaudit.desktop import opencode_bridge as bridge
+
+    base, state, workspace, _home = desktop_server
+    state.daemon_info = {"url": base}
+    # Real-model path uses the OpenCode sidecar; the fixture default is mock mode.
+    status, _h, raw = _request(
+        base,
+        "/api/settings",
+        method="PUT",
+        data=json.dumps(
+            {
+                "llm": {
+                    "mock": False,
+                    "base_url": "https://example.test/v1",
+                    "model": "demo-model",
+                    "api_key": "sk-test",
+                }
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200
+    meta = workspace / ".mgiaudit"
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "harness.json").write_text(
+        json.dumps({"preset": "audit_review", "language": "zh"}),
+        encoding="utf-8",
+    )
+
+    buffer = io.BytesIO()
+    pd.DataFrame(
+        {
+            "姓名": ["张三", "李四"],
+            "手机号": ["13800138000", "13900139000"],
+            "部门": ["销售部", "技术部"],
+            "金额": [100.0, 250.5],
+        }
+    ).to_excel(buffer, sheet_name="Sheet1", index=False)
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/upload",
+        method="POST",
+        data=buffer.getvalue(),
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("敏感名单.xlsx"),
+        },
+    )
+    uploaded = json.loads(raw.decode())
+    assert status == 200 and uploaded["path"].startswith("uploads/")
+
+    created: list[str] = []
+    prompts: list[str] = []
+    prompt_ids: dict[str, str] = {}
+    existing: set[str] = set()
+    answers: dict[str, str] = {}
+
+    def fake_client(llm_settings, daemon_url):
+        return "http://opencode.fake", "pw"
+
+    def fake_get_session(base_url, password, sid):
+        return {"id": sid} if sid in existing else None
+
+    def fake_create_session(base_url, password, *, directory, effort=""):
+        sid = "ses_oc_fake_1"
+        existing.add(sid)
+        created.append(sid)
+        return sid
+
+    def fake_send_prompt(base_url, password, sid, text):
+        prompts.append(text)
+        mid = f"msg_u_{len(prompts)}"
+        prompt_ids[sid] = mid
+        if "dataset_id=" in text:
+            listed = desktop_app.mcp_tool_call(
+                state,
+                {"name": "mgiaudit_list_datasets", "arguments": {}, "session_id": sid},
+            )
+            datasets = json.loads(listed["content"][0]["text"])
+            assert datasets
+            dataset_id = datasets[0]["dataset_id"]
+            sheet = datasets[0]["sheets"][0]["sheet"]
+            inspected = desktop_app.mcp_tool_call(
+                state,
+                {
+                    "name": "mgiaudit_inspect_dataset",
+                    "arguments": {"dataset_id": dataset_id, "sheet": sheet},
+                    "session_id": sid,
+                },
+            )
+            inspect_text = inspected["content"][0]["text"]
+            assert "13800138000" not in inspect_text
+            assert "张三" not in inspect_text
+            ran = desktop_app.mcp_tool_call(
+                state,
+                {
+                    "name": "mgiaudit_run_code",
+                    "arguments": {
+                        "dataset_id": dataset_id,
+                        "sheet": sheet,
+                        "code": (
+                            'result = df.groupby("部门", as_index=False)'
+                            '.agg(记录数=("部门", "count"), 合计=("金额", "sum"))'
+                        ),
+                    },
+                    "session_id": sid,
+                },
+            )
+            assert ran["isError"] is False, ran
+            run_payload = json.loads(ran["content"][0]["text"])
+            assert run_payload["ok"] is True
+            assert [c for c in run_payload["columns"]] == ["部门", "记录数", "合计"]
+            assert "13800138000" not in ran["content"][0]["text"]
+            answers[mid] = "结论：销售部合计较高。【依据：工作表=Sheet1；列=合计】"
+        else:
+            answers[mid] = "继续结论。"
+        return mid
+
+    def fake_fetch_messages(base_url, password, sid):
+        mid = prompt_ids[sid]
+        content = []
+        if mid == "msg_u_1":
+            content.append(
+                {
+                    "type": "tool",
+                    "name": "mgiaudit_run_code",
+                    "state": {"status": "completed"},
+                }
+            )
+        content.append({"type": "text", "text": answers[mid]})
+        return [
+            {"id": mid, "type": "user", "text": "..."},
+            {"id": "msg_a_" + mid, "type": "assistant", "content": content},
+            {"id": "msg_idle_" + mid, "type": "idle", "outcome": "succeeded"},
+        ]
+
+    deleted: list[str] = []
+    monkeypatch.setattr(bridge, "client", fake_client)
+    monkeypatch.setattr(bridge, "work_dir", lambda: workspace)
+    monkeypatch.setattr(bridge, "get_session", fake_get_session)
+    monkeypatch.setattr(bridge, "create_session", fake_create_session)
+    monkeypatch.setattr(bridge, "send_prompt", fake_send_prompt)
+    monkeypatch.setattr(bridge, "wait_session", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "fetch_messages", fake_fetch_messages)
+    monkeypatch.setattr(
+        bridge, "delete_if_running", lambda sid: deleted.append(sid)
+    )
+
+    question = "张三 13800138000 按部门汇总金额"
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {"paths": [uploaded["path"]], "question": question},
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200, raw.decode()
+    result = json.loads(raw.decode())
+    assert result["kind"] == "analysis"
+    assert result["session"]["opencode_session_id"] == "ses_oc_fake_1"
+    assistant = result["session"]["messages"][-1]
+    assert assistant["content"].startswith("结论：销售部合计较高")
+    assert assistant["tools"] == [
+        {"name": "mgiaudit_run_code", "status": "completed"}
+    ]
+    assert result["harness"]["backend"] == "opencode"
+    assert result["harness"]["preset"] == "audit_review"
+    assert result["analysis"]["result_preview"]["columns"] == [
+        "部门",
+        "记录数",
+        "合计",
+    ]
+    assert result["analysis"]["errors"] == []
+    # Cloud-facing prompt is scrubbed: no raw phone/name/filename/path.
+    first_prompt = prompts[0]
+    assert "13800138000" not in first_prompt
+    assert "张三" not in first_prompt
+    assert "敏感名单.xlsx" not in first_prompt
+    assert "dataset_id=ds_" in first_prompt
+    assert "审计复核预设" in first_prompt
+    assert created == ["ses_oc_fake_1"]
+
+    sid = result["session_id"]
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {"session_id": sid, "paths": [], "question": "继续总结"},
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200, raw.decode()
+    second = json.loads(raw.decode())
+    assert second["kind"] == "qa"
+    assert second["session"]["opencode_session_id"] == "ses_oc_fake_1"
+    assert len(second["session"]["messages"]) == 4
+    assert created == ["ses_oc_fake_1"]  # reused existing OpenCode session
+    assert "继续总结" in prompts[1]
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/delete",
+        method="POST",
+        data=json.dumps({"id": sid}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200
+    assert deleted == ["ses_oc_fake_1"]
+    agent_datasets.clear_session("ses_oc_fake_1")
 
 
 def test_workspace_file_actions_and_llm_connection_test(desktop_server, monkeypatch):

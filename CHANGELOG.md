@@ -25,6 +25,31 @@
 
 ### Changed
 
+- **Windows 原生桌面构建与标签发布**：新增 `.github/workflows/windows-release.yml`，在
+  `windows-latest` 上用 Rust stable 构建 `mgiaudit-rune-desktop.exe`，打包
+  `mgiaudit-rune-desktop-windows-x64.zip`（含 `WINDOWS.md`）并在 `v*` tag 时创建 GitHub Release；
+  支持 workflow_dispatch 手动验证。桌面端适配 Windows 原生运行：`USERPROFILE`/Windows 路径处理、
+  `.venv\Scripts\python.exe` 后端探测、无控制台窗口启动、Windows 原生文件选择路径；
+  Python 后端补充 `src/mgiaudit/wincompat.py`（`secure_fd`/进程组/Windows Popen 兼容），
+  `executor_worker.py` 在无 `resource` 模块的 Windows 上跳过 POSIX rlimit，文件/会话/设置临时文件
+  写入兼容无 `os.fchmod` 平台；新增 `WINDOWS.md` 说明 WSL 后端（`MGIAUDIT_DESKTOP_URL`）与
+  Windows 本地 Python 后端两种用法。Windows 原生 exe 直接使用 Windows 中文输入法。
+- **方案 A：接入 OpenCode Agent 后端（专用 agent + MCP 工具隔离）**：
+  - 新增 `src/mgiaudit/desktop/opencode_bridge.py`：按 mgiaudit LLM 配置在
+    `~/.config/mgiaudit-desktop/opencode/` 生成隔离的 `opencode.jsonc`（自定义 OpenAI-compatible
+    provider、`mgiaudit/desktop` 模型/思考强度 variants、专用 primary agent `mgiaudit`），启动/复用
+    `opencode serve` sidecar（独立 HOME/XDG/SQLite/随机端口/Basic 密码，配置或密钥变化自动重启，
+    daemon 退出时清理）；agent 权限 `* deny` 后只允许 `mgiaudit_*` 工具，禁用通用 read/edit/shell/
+    web/subagent 工具。
+  - 新增 `src/mgiaudit/mcp_server.py`（MCP stdio，`codemode: false` / legacy protocol）与
+    `src/mgiaudit/agent_datasets.py`：暴露 `list_datasets` / `inspect_dataset` / `run_code`；原始文件
+    只留在 Python 守护进程，inspect 返回脱敏 schema/样例/统计，run_code 复用现有 AST 校验/沙箱在脱敏
+    执行帧运行 pandas 并本地 vault 还原，只向模型返回脱敏/缩放后的结果预览；最终回答与结果预览在本地
+    还原；问题文本先脱敏、原始文件名/路径不进入云端 prompt。
+  - `agent_run` 真实模型路径改走 OpenCode（离线 Mock / `MGIAUDIT_AGENT_BACKEND=legacy` 保留原流水线
+    作为离线/降级路径）：支持多附件数据集、OpenCode 会话 ID 持久化与多轮复用、取消 interrupt、删除
+    会话同步清理；Harness v2 约束/技能/工作区规则作为本地约束块注入；新增 `/api/mcp/tool` 内部端点；
+    时间线显示工具调用摘要。新增 `tests/test_opencode_backend.py` 与桥接集成测试。
 - **文件选择器修复（扫描遗漏与路径定位）**：
   - 移除目录列表 `truncate(400)` 截断，改为保留全部目录项并在弹窗内新增文件名筛选框（空格分隔多个
     关键词、不区分大小写，显示匹配/总数），界面最多渲染前 600 项并提示用筛选定位其余文件，解决大目录中

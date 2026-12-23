@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from mgiaudit.harness import DEFAULT_HARNESS, normalise_harness
+from mgiaudit.wincompat import secure_fd
 
 DEFAULT_WORKSPACE = Path.home() / "mgiaudit-workspace"
 DEFAULT_UI = {"font_size": 13.5, "font_family": "sans"}
@@ -197,7 +198,7 @@ def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".settings-", dir=str(path.parent))
     try:
-        os.fchmod(fd, 0o600)
+        secure_fd(fd, tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(cleaned, handle, ensure_ascii=False, indent=2)
         os.replace(tmp_name, path)
@@ -294,7 +295,7 @@ def write_daemon_state(state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".daemon-", dir=str(path.parent))
     try:
-        os.fchmod(fd, 0o600)
+        secure_fd(fd, tmp_name, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(state, handle, ensure_ascii=False, indent=2)
         os.replace(tmp_name, path)

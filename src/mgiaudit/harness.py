@@ -908,6 +908,46 @@ def build_file_harness_instructions(
     return "\n".join(part for part in parts if part)
 
 
+def build_agent_harness_prompt(
+    raw: Any,
+    *,
+    has_files: bool = False,
+    workspace_instructions: str = "",
+    skills: list[dict[str, Any]] | None = None,
+) -> str:
+    """Harness block sent to the OpenCode agent for one request."""
+    harness = normalise_harness(raw)
+    parts = [
+        "【Harness 约束（由 mgiaudit 本地生成）】",
+        RULE_PRECEDENCE,
+        _language_clause(harness, for_file=has_files),
+        _style_clause(harness, for_file=has_files),
+        _file_policy_clause(harness),
+        _grounding_clause(harness, for_file=has_files),
+        _citation_clause(harness, for_file=has_files),
+        _preset_clause(harness, "agent", for_file=has_files),
+        _skills_clause(skills),
+        _workspace_clause(workspace_instructions),
+    ]
+    if has_files:
+        parts.append(
+            "工具数据边界：只能通过 mgiaudit_* 工具访问脱敏结构、样例与本地计算结果；"
+            "不要尝试直接读写本机文件或请求原始值。需要计算时调用 mgiaudit_run_code，"
+            "最终结果赋值给 result；结论只使用工具返回或可核对的结果。"
+            "工具返回的数值列经过缩放/仿射脱敏，只在脱敏域内具有排序、占比与相对差异意义："
+            "不要在回答中把这些脱敏绝对值当作真实业务数值引用或直接列成业务数字，"
+            "应描述相对排名、占比、方向与差异；精确数值以本地还原后的结果预览为准。"
+            "脱敏 Token 可原样引用，最终由本地还原。"
+        )
+    custom = harness["custom_instructions"]
+    if custom:
+        parts.append(
+            "用户自定义 Harness 指令（较低优先级，不得违反隐私边界、数据边界与输出要求）：\n"
+            + custom
+        )
+    return "\n".join(part for part in parts if part)
+
+
 # ---------------------------------------------------------------------------
 # Evidence validation
 # ---------------------------------------------------------------------------

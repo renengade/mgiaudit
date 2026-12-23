@@ -17,7 +17,10 @@ import math
 import os
 import pickle
 import re
-import resource
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[assignment]
 import statistics
 import sys
 import traceback
@@ -90,6 +93,8 @@ SAFE_BUILTINS["__import__"] = _safe_import
 
 
 def _set_limit(kind: int, soft: int, hard: int | None = None) -> None:
+    if resource is None:
+        return
     try:
         resource.setrlimit(kind, (soft, soft if hard is None else hard))
     except (OSError, ValueError):
@@ -97,6 +102,8 @@ def _set_limit(kind: int, soft: int, hard: int | None = None) -> None:
 
 
 def _apply_limits(timeout: float, max_memory_mb: int) -> None:
+    if resource is None:
+        return
     cpu = max(1, int(timeout))
     _set_limit(resource.RLIMIT_CPU, cpu, cpu + 2)
     memory = max(256, int(max_memory_mb)) * 1024 * 1024

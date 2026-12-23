@@ -37,6 +37,8 @@ import shutil
 import signal
 import subprocess
 import sys
+
+from mgiaudit.wincompat import kill_process_tree, popen_session_kwargs
 from pathlib import Path
 from typing import Any
 
@@ -694,16 +696,13 @@ def _run_process(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        start_new_session=True,
         env=env,
+        **popen_session_kwargs(),
     )
     try:
         out, err = proc.communicate(input=payload, timeout=max(1.0, timeout + 5))
     except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        kill_process_tree(proc)
         proc.wait(timeout=5)
         raise CodeRejected(f"执行超过 {timeout:.0f} 秒，已终止沙箱进程") from exc
     return out, err, proc.returncode

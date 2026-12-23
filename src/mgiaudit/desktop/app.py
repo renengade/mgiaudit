@@ -47,6 +47,7 @@ from mgiaudit import gui_service as svc
 from mgiaudit.desktop import jobs as desktop_jobs
 from mgiaudit.desktop import sessions as desktop_sessions
 from mgiaudit.desktop import settings as desktop_settings
+from mgiaudit.wincompat import popen_session_kwargs, secure_fd
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -598,7 +599,7 @@ def reveal_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
                 ["explorer", f"/select,{path}"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                **popen_session_kwargs(),
             )
             return {"ok": True, "opened": True, "path": str(path)}
         try:
@@ -613,7 +614,7 @@ def reveal_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
                     [explorer, f"/select,{win_path}"],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    start_new_session=True,
+                    **popen_session_kwargs(),
                 )
                 return {"ok": True, "opened": True, "path": str(path)}
         if sys.platform == "darwin" and shutil.which("open"):
@@ -621,7 +622,7 @@ def reveal_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
                 ["open", "-R", str(path)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                **popen_session_kwargs(),
             )
             return {"ok": True, "opened": True, "path": str(path)}
         for name in ("xdg-open", "nautilus", "dolphin", "thunar", "nemo"):
@@ -635,7 +636,7 @@ def reveal_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
                 args,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                **popen_session_kwargs(),
             )
             return {"ok": True, "opened": True, "path": str(path)}
         return {"ok": False, "error": "未找到可用的文件管理器（xdg-open / explorer.exe）。"}
@@ -1420,6 +1421,19 @@ def _conversation_context(
 
 
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
+    """Route real model requests through the OpenCode agent sidecar."""
+    llm_settings = state.settings.get("llm") or {}
+    backend = str(os.environ.get("MGIAUDIT_AGENT_BACKEND") or "opencode").strip().lower()
+    if (
+        backend == "legacy"
+        or bool(payload.get("mock"))
+        or bool(llm_settings.get("mock"))
+    ):
+        return _agent_run_legacy(state, payload)
+    return _agent_run_opencode(state, payload)
+
+
+def _agent_run_legacy(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     import hashlib
 
     from mgiaudit.agent import analyze as agent_analyze
@@ -1836,6 +1850,428 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
             "harness": harness_snap,
         }
 
+def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
+    import hashlib
+    from datetime import datetime
+
+    from mgiaudit import agent_datasets
+    from mgiaudit.desktop import opencode_bridge as bridge
+    from mgiaudit.harness import (
+        QA_ANALYSIS_PLACEHOLDER,
+        build_agent_harness_prompt,
+        compact_session_summary,
+        load_workspace_harness,
+        resolve_harness,
+        select_history,
+        snapshot as harness_snapshot,
+    )
+    from mgiaudit.skills import resolve_skills
+
+    raw_question = str(payload.get("question") or "").strip()
+    if not raw_question:
+        raise svc.GuiError("请输入你的问题或分析需求。")
+    raw_paths = payload.get("paths")
+    if raw_paths is None:
+        raw_paths = []
+    if isinstance(raw_paths, str):
+        raw_paths = [raw_paths] if raw_paths.strip() else []
+    if not isinstance(raw_paths, list):
+        raise svc.GuiError("paths 参数格式无效。")
+    paths = [str(item).strip() for item in raw_paths if str(item).strip()]
+    request_override = payload.get("harness_override")
+    if request_override is not None and not isinstance(request_override, dict):
+        raise svc.GuiError("harness_override 参数格式无效。")
+    session_id = str(payload.get("session_id") or "").strip()
+    with state.lock:
+        if session_id:
+            session = desktop_sessions.load_session(state, session_id)
+            if session is None:
+                raise svc.GuiError("会话不存在或已被删除，请新建会话。")
+        else:
+            session = desktop_sessions.new_session()
+        history = list(session.get("messages") or [])
+
+    root = state.layout["root"]
+    workspace_raw, ws_warnings = load_workspace_harness(root)
+    resolved = resolve_harness(
+        (state.settings or {}).get("harness"),
+        workspace_raw,
+        session.get("harness_override"),
+        request_override,
+        workspace_root=root,
+        warnings=ws_warnings,
+    )
+    harness = resolved["harness"]
+    workspace_instructions = resolved["workspace_instructions"]
+    try:
+        question, selected_skills, skill_warnings = resolve_skills(
+            root, payload.get("skills"), raw_question
+        )
+    except ValueError as exc:
+        raise svc.GuiError(str(exc)) from exc
+    if not question:
+        raise svc.GuiError("请输入你的问题或分析需求。")
+    harness_warnings = [*resolved["warnings"], *skill_warnings]
+    if not paths and harness["file_policy"] == "required":
+        raise svc.GuiError(
+            "当前 Agent Harness 要求必须添加文件；请通过 + 或 @ 添加文件后再发送，"
+            "或在偏好设置中调整 Harness 的文件策略。"
+        )
+
+    file_entries: list[dict[str, str]] = []
+    uploads: list[Path] = []
+    for rel in paths:
+        target = workspace_file_payload(state, rel)
+        uploads.append(target)
+        file_entries.append({"path": rel, "name": target.name})
+
+    llm_settings = state.settings.get("llm") or {}
+    daemon_url = str(state.daemon_info.get("url") or "").strip().rstrip("/")
+    if not daemon_url:
+        daemon_url = str(
+            os.environ.get("MGIAUDIT_DESKTOP_URL")
+            or os.environ.get("MGIAUDIT_DAEMON_URL")
+            or ""
+        ).strip().rstrip("/")
+    if not daemon_url:
+        raise svc.GuiError("无法确定 mgiaudit 本地服务地址，OpenCode agent 不可用。")
+    try:
+        base, password = bridge.client(llm_settings, daemon_url)
+    except bridge.OpenCodeError as exc:
+        raise svc.GuiError(f"OpenCode agent 启动失败：{exc}") from exc
+
+    oc_sid = str(session.get("opencode_session_id") or "").strip()
+    reused_oc = False
+    if oc_sid:
+        try:
+            existing = bridge.get_session(base, password, oc_sid)
+        except bridge.OpenCodeError:
+            existing = None
+        if existing is None:
+            oc_sid = ""
+        else:
+            reused_oc = True
+    effort = str(llm_settings.get("reasoning_effort") or "").strip().lower()
+
+    def _new_oc_session() -> str:
+        try:
+            return bridge.create_session(
+                base,
+                password,
+                directory=str(bridge.work_dir()),
+                effort=effort,
+            )
+        except bridge.OpenCodeError as exc:
+            raise svc.GuiError(f"创建 OpenCode 会话失败：{exc}") from exc
+
+    if not oc_sid:
+        oc_sid = _new_oc_session()
+
+    cfg = _agent_cfg(state, "code")
+    cfg["harness"] = harness
+    cfg["harness_extra"] = {
+        "workspace_instructions": workspace_instructions,
+        "skills": selected_skills,
+    }
+    datasets: list[dict[str, Any]] = []
+    first_xlsx: tuple[bytes, str] | None = None
+    if uploads:
+        desktop_jobs.set_stage("正在准备本地脱敏数据集…")
+        desktop_jobs.checkpoint()
+    for target in uploads:
+        try:
+            xlsx_bytes, filename, _unused = _to_xlsx_for_agent(state, target)
+        except Exception as exc:  # noqa: BLE001
+            raise svc.GuiError(str(exc)) from exc
+        if first_xlsx is None:
+            first_xlsx = (xlsx_bytes, filename)
+        try:
+            datasets.append(
+                agent_datasets.prepare_dataset(
+                    session_id=oc_sid,
+                    filename=filename,
+                    xlsx_bytes=xlsx_bytes,
+                    cfg=cfg,
+                    sheet_spec=payload.get("sheets") or None,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise svc.GuiError(f"本地脱敏数据集准备失败：{exc}") from exc
+        desktop_jobs.checkpoint()
+    dataset_ids = [str(dataset["id"]) for dataset in datasets]
+
+    safe_question = agent_datasets.scrub_text(dataset_ids, question)
+    harness_prompt = build_agent_harness_prompt(
+        harness,
+        has_files=bool(datasets),
+        workspace_instructions=workspace_instructions,
+        skills=selected_skills,
+    )
+    prompt_parts = [harness_prompt]
+    if datasets:
+        lines = ["【本次附件数据集】"]
+        for dataset in datasets:
+            sheets = "、".join(
+                state_item["safe_sheet"] for state_item in dataset["sheets"].values()
+            )
+            lines.append(f"- dataset_id={dataset['id']}；工作表：{sheets}")
+        lines.append(
+            "以上数据集只通过 mgiaudit_* 工具访问；先 inspect_dataset，再用 run_code 计算。"
+        )
+        prompt_parts.append("\n".join(lines))
+    if not reused_oc and history:
+        summary = compact_session_summary(history, max_items=8, max_chars=1200)
+        if summary.get("text"):
+            prompt_parts.append(
+                "【历史会话主题（本地摘要）】\n" + str(summary["text"])
+            )
+    prompt_parts.append("【用户问题】\n" + safe_question)
+    prompt_text = "\n\n".join(prompt_parts)
+
+    model_name = str(llm_settings.get("model") or "opencode")
+    timeout = max(
+        120.0,
+        float(llm_settings.get("timeout") or 120.0) * 4.0,
+    )
+    desktop_jobs.set_stage(
+        "正在由 OpenCode agent 分析…"
+        if datasets
+        else "正在由 OpenCode agent 生成回答…"
+    )
+    desktop_jobs.checkpoint()
+    prompt_id = ""
+    turn: dict[str, Any] | None = None
+    for attempt in range(2):
+        try:
+            prompt_id = bridge.send_prompt(base, password, oc_sid, prompt_text)
+            bridge.wait_session(
+                base,
+                password,
+                oc_sid,
+                timeout=timeout,
+                checkpoint=desktop_jobs.checkpoint,
+            )
+            messages = bridge.fetch_messages(base, password, oc_sid)
+            turn = bridge.extract_turn(messages, prompt_message_id=prompt_id)
+            break
+        except desktop_jobs.JobCancelled:
+            bridge.interrupt_session(base, password, oc_sid)
+            raise
+        except bridge.OpenCodeSessionMissing:
+            if attempt == 0 and reused_oc:
+                oc_sid = _new_oc_session()
+                reused_oc = False
+                continue
+            raise svc.GuiError("OpenCode 会话不存在或已失效，请重试。")
+        except bridge.OpenCodeError as exc:
+            raise svc.GuiError(f"OpenCode agent 失败：{exc}") from exc
+    if turn is None:
+        raise svc.GuiError("OpenCode agent 未返回结果。")
+
+    answer = agent_datasets.restore_text(dataset_ids, str(turn.get("answer") or ""))
+    tools = list(turn.get("tools") or [])
+    if datasets:
+        analysis_payload = agent_datasets.build_analysis_payload(
+            dataset_ids,
+            answer=answer,
+            model_name=model_name,
+            provider="opencode",
+            extra_errors=harness_warnings,
+        )
+    else:
+        analysis_payload = {
+            "mode": "opencode-agent",
+            "provider": "opencode",
+            "model": model_name,
+            "narratives": {},
+            "sheets": {},
+            "result_preview": None,
+            "errors": list(harness_warnings),
+        }
+
+    masked_payload: dict[str, Any] | None = None
+    if bool(payload.get("mask_first")) and first_xlsx is not None:
+        xlsx_bytes, filename = first_xlsx
+        infos = svc.inspect_workbook(
+            xlsx_bytes, filename, state.config, include_samples=False
+        )
+        states = svc.initial_states(infos)
+        masked_artifact = svc.generate_masked_workbook(
+            xlsx_bytes,
+            filename,
+            state.config,
+            infos,
+            states,
+            svc.default_output_name(filename),
+        )
+        masked_name, masked_rel = _write_download(
+            state, masked_artifact.output_name, masked_artifact.content
+        )
+        masked_payload = {
+            "run_id": masked_artifact.run_id,
+            "output_name": masked_name,
+            "saved_path": masked_rel,
+            "download_url": _workspace_file_url(masked_rel, download=True),
+            "summary": masked_artifact.summary,
+        }
+
+    skill_ids = [str(skill.get("id") or "") for skill in selected_skills]
+    layers = resolved.get("layers") or []
+    sources = [
+        str(layer.get("name") or "")
+        for layer in layers
+        if isinstance(layer, dict) and layer.get("name")
+    ]
+    selected_hist, hist_stats = select_history(
+        history,
+        max_messages=int(harness["history_messages"]),
+        max_chars=int(harness["history_char_budget"]),
+        analysis_placeholder=QA_ANALYSIS_PLACEHOLDER,
+    )
+    context_stats = {
+        **hist_stats,
+        "compacted": bool(session.get("compacted_summary")),
+        "summary_included": bool(not reused_oc and history),
+        "skills": skill_ids,
+        "warnings": harness_warnings,
+        "backend": "opencode",
+        "opencode_session_id": oc_sid,
+        "datasets": dataset_ids,
+        "tools": len(tools),
+    }
+    harness_snap = harness_snapshot(
+        harness,
+        model=model_name,
+        reasoning_effort=effort,
+        sources=sources,
+        warnings=harness_warnings,
+        overridden=list(resolved.get("overridden_fields") or []),
+        skills=skill_ids,
+        workspace_instructions_sources=list(
+            resolved.get("workspace_instructions_sources") or []
+        ),
+        context=context_stats,
+    )
+    harness_snap["prompt_sha256"] = hashlib.sha256(
+        harness_prompt.encode("utf-8")
+    ).hexdigest()[:16]
+    harness_snap["workspace_instructions_sha256"] = (
+        hashlib.sha256(workspace_instructions.encode("utf-8")).hexdigest()[:16]
+        if workspace_instructions
+        else ""
+    )
+    harness_snap["backend"] = "opencode"
+
+    now = datetime.now().isoformat(timespec="seconds")  # noqa: DTZ005
+    user_message = {
+        "id": desktop_sessions.new_message_id(),
+        "role": "user",
+        "content": question,
+        "files": file_entries,
+        "created_at": now,
+    }
+    if datasets:
+        assistant_message = {
+            "kind": "analysis",
+            "content": answer,
+            "analysis": analysis_payload,
+            "masked": masked_payload,
+            "qa": None,
+            "question": question,
+            "harness": harness_snap,
+            "tools": tools,
+        }
+    else:
+        assistant_message = {
+            "kind": "qa",
+            "content": answer,
+            "qa": {
+                "provider": "opencode",
+                "model": model_name,
+                "mode": "opencode-agent",
+            },
+            "analysis": None,
+            "masked": None,
+            "question": question,
+            "harness": harness_snap,
+            "tools": tools,
+        }
+    assistant_message["id"] = desktop_sessions.new_message_id()
+    assistant_message["role"] = "assistant"
+    assistant_message["created_at"] = now
+    with state.lock:
+        current = (
+            desktop_sessions.load_session(state, session["id"])
+            if session_id
+            else None
+        )
+        if current is None:
+            current = session
+        current["opencode_session_id"] = oc_sid
+        current["files"] = file_entries
+        if not current.get("messages"):
+            current["title"] = desktop_sessions.make_title(question)
+        current.setdefault("messages", []).extend([user_message, assistant_message])
+        saved = desktop_sessions.save_session(state, current)
+    detail = desktop_sessions.session_detail(saved)
+    return {
+        "kind": "analysis" if datasets else "qa",
+        "masked": masked_payload,
+        "qa": assistant_message.get("qa"),
+        "analysis": analysis_payload,
+        "session_id": detail["id"],
+        "session": detail,
+        "harness": harness_snap,
+    }
+
+
+def mcp_tool_call(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch one MCP tool call from the OpenCode sidecar (local loopback)."""
+    from mgiaudit import agent_datasets
+
+    name = str(payload.get("name") or "").strip()
+    short = name[len("mgiaudit_") :] if name.startswith("mgiaudit_") else name
+    arguments = payload.get("arguments")
+    arguments = arguments if isinstance(arguments, dict) else {}
+    session_id = str(payload.get("session_id") or "").strip() or None
+    try:
+        if short == "list_datasets":
+            result: Any = agent_datasets.list_datasets(session_id)
+        elif short == "inspect_dataset":
+            result = agent_datasets.inspect_dataset(
+                str(arguments.get("dataset_id") or ""),
+                session_id=session_id,
+                sheet=arguments.get("sheet"),
+                max_rows=int(arguments.get("max_rows") or 10),
+            )
+        elif short == "run_code":
+            result = agent_datasets.run_tool_code(
+                str(arguments.get("dataset_id") or ""),
+                str(arguments.get("code") or ""),
+                session_id=session_id,
+                sheet=arguments.get("sheet"),
+            )
+        else:
+            return {
+                "content": [{"type": "text", "text": f"未知 mgiaudit 工具：{name}"}],
+                "isError": True,
+            }
+        return {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(result, ensure_ascii=False, default=str),
+                }
+            ],
+            "isError": False,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "content": [{"type": "text", "text": f"{type(exc).__name__}: {exc}"}],
+            "isError": True,
+        }
+
+
 # ---------------------------------------------------------------------------
 # HTTP server
 # ---------------------------------------------------------------------------
@@ -2232,6 +2668,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 svc.save_gui_policy(svc.default_gui_policy(), state.config)
                 self._json(200, policy_payload(state))
                 return
+            if path == "/api/mcp/tool":
+                self._json(200, mcp_tool_call(state, self._read_json()))
+                return
             if path == "/api/llm/test":
                 self._json(200, test_llm_settings(state, self._read_json()))
                 return
@@ -2268,8 +2707,17 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/sessions/delete":
                 payload = self._read_json()
                 sid = str(payload.get("id") or "").strip()
+                existing = desktop_sessions.load_session(state, sid)
                 if not desktop_sessions.delete_session(state, sid):
                     raise svc.GuiError("会话不存在或已被删除。")
+                if isinstance(existing, dict):
+                    oc_sid = str(existing.get("opencode_session_id") or "").strip()
+                    if oc_sid:
+                        from mgiaudit import agent_datasets
+                        from mgiaudit.desktop import opencode_bridge as bridge
+
+                        agent_datasets.clear_session(oc_sid)
+                        bridge.delete_if_running(oc_sid)
                 self._json(
                     200,
                     {
@@ -2417,7 +2865,7 @@ def ensure_daemon(
         stdin=subprocess.DEVNULL,
         stdout=log_fd,
         stderr=log_fd,
-        start_new_session=True,
+        **popen_session_kwargs(),
         env=env,
         cwd=str(Path.cwd()),
     )
@@ -2486,6 +2934,12 @@ def run_serve(config_path: str | None, host: str, port: int) -> int:
     try:
         server.serve_forever(poll_interval=0.2)
     finally:
+        try:
+            from mgiaudit.desktop import opencode_bridge as bridge
+
+            bridge.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
         server.server_close()
         current = desktop_settings.read_daemon_state()
         if current and int(current.get("pid") or 0) == os.getpid():

@@ -46,6 +46,21 @@ GPU UI framework (Rust).
   floor, and column-wave reassembly after 2 s idle (max 6 s). Hovering shows the eyes
   peeking from the `D` counter; `Enter`/Space knocks too. The titlebar uses matching flat
   uppercase `MGIAUDIT` blocks.
+- **OpenCode Agent backend (route A)**: non-mock model requests use an isolated `opencode serve`
+  sidecar managed by the Python daemon (`src/mgiaudit/desktop/opencode_bridge.py`; separate HOME/XDG
+  dirs, config, SQLite and random port/password under `~/.config/mgiaudit-desktop/opencode/`, requires
+  `opencode` v2 CLI or `MGIAUDIT_OPENCODE_BIN`). It defines a dedicated primary agent `mgiaudit` with
+  permission rules that deny `*` and allow only `mgiaudit_*` MCP tools (no read/edit/shell/web/subagent
+  tools). The local MCP server (`src/mgiaudit/mcp_server.py`, `codemode: false`) exposes
+  `list_datasets`, `inspect_dataset` and `run_code`; the daemon (`src/mgiaudit/agent_datasets.py`) keeps
+  raw files local, returns only masked schema/samples and masked/scaled result previews to the model,
+  runs model-written pandas code in the existing validator/sandbox on the masked frame, restores results
+  locally via the vault, scrubs questions/filenames before sending, and restores tokens in the final
+  answer. mgiaudit sessions persist `opencode_session_id`, reuse OpenCode multi-turn context, interrupt
+  OpenCode on cancel, and delete the remote session/datasets with the local session. Harness v2 is sent
+  as a local constraint block in each prompt. Offline mock mode or `MGIAUDIT_AGENT_BACKEND=legacy` keeps
+  the previous single-turn Python pipeline. The timeline also shows a compact tool summary
+  (`Tools: mgiaudit_run_code ×n`).
 - Interactive sessions (OpenCode Rune session-view + `src/session_runtime.rs`): each send creates or
   continues a persisted session under the workspace `sessions/` directory (`/api/agent/run` accepts
   `session_id`; `/api/sessions`, `/api/sessions/<id>`, `/api/sessions/delete`). The sidebar lists sessions
@@ -140,6 +155,14 @@ cargo build --release --manifest-path rune-desktop/Cargo.toml
 # foreground debugging:
 MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
 ```
+
+Windows native build:
+- `.github/workflows/windows-release.yml` builds `mgiaudit-rune-desktop.exe` on
+  `windows-latest` for `v*` tags (and workflow_dispatch) and publishes
+  `mgiaudit-rune-desktop-windows-x64.zip` on the GitHub Release.
+- The native Windows exe uses Windows paths/IME and connects to a running backend via
+  `MGIAUDIT_DESKTOP_URL` (for example a WSL daemon) or auto-starts a local Windows Python
+  backend (`pyproject.toml` + `.venv\Scripts\python.exe`). See [`../WINDOWS.md`](../WINDOWS.md).
 
 Environment:
 - `MGIAUDIT_PROJECT_ROOT`: repository root (auto-detected from cwd/executable).

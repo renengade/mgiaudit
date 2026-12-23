@@ -5,6 +5,7 @@
 //! over the local `/api/*` endpoints with a real native GPU-rendered window.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -2099,11 +2100,27 @@ impl State {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/"))
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile);
+        }
+        if let (Some(drive), Some(path)) = (
+            std::env::var_os("HOMEDRIVE"),
+            std::env::var_os("HOMEPATH"),
+        ) {
+            let mut joined = PathBuf::from(drive);
+            joined.push(path);
+            return joined;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(if cfg!(target_os = "windows") { "C:\\" } else { "/" })
 }
 
+#[cfg(not(target_os = "windows"))]
 fn windows_users_root() -> Option<PathBuf> {
     for drive in ["c", "d", "e", "f"] {
         let root = PathBuf::from(format!("/mnt/{drive}/Users"));
@@ -2114,6 +2131,13 @@ fn windows_users_root() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "windows")]
+fn windows_user_dir() -> Option<PathBuf> {
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from)?;
+    profile.is_dir().then_some(profile)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn windows_user_dir() -> Option<PathBuf> {
     let users = windows_users_root()?;
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(users)
@@ -2228,26 +2252,46 @@ fn default_picker_dir() -> PathBuf {
 fn normalize_picker_path(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     let mut text = raw.trim().to_owned();
-    // 支持直接粘贴 Windows 路径：C:\Users\... -> /mnt/c/Users/...
-    let bytes = text.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    #[cfg(target_os = "windows")]
     {
-        let drive = (bytes[0] as char).to_ascii_lowercase();
-        let rest = text[3..].replace('\\', "/");
-        text = format!("/mnt/{drive}/{}", rest.trim_start_matches('/'));
-    } else if text == "~" {
-        text = home_dir().to_string_lossy().to_string();
-    } else if let Some(rest) = text.strip_prefix("~/") {
-        text = home_dir().join(rest).to_string_lossy().to_string();
+        if text == "~" {
+            text = home_dir().to_string_lossy().to_string();
+        } else if let Some(rest) = text
+            .strip_prefix("~/")
+            .or_else(|| text.strip_prefix("~\\"))
+        {
+            text = home_dir().join(rest).to_string_lossy().to_string();
+        }
+        let path = PathBuf::from(text.replace('/', "\\"));
+        return if path.is_absolute() {
+            path
+        } else {
+            home_dir().join(path)
+        };
     }
-    let path = PathBuf::from(text);
-    if path.is_absolute() {
-        path
-    } else {
-        home_dir().join(path)
+    #[cfg(not(target_os = "windows"))]
+    {
+        // WSL: 支持直接粘贴 Windows 路径 C:\Users\... -> /mnt/c/Users/...
+        let bytes = text.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            let rest = text[3..].replace('\\', "/");
+            text = format!("/mnt/{drive}/{}", rest.trim_start_matches('/'));
+        } else if text == "~" {
+            text = home_dir().to_string_lossy().to_string();
+        } else if let Some(rest) = text.strip_prefix("~/") {
+            text = home_dir().join(rest).to_string_lossy().to_string();
+        }
+        let path = PathBuf::from(text);
+        if path.is_absolute() {
+            path
+        } else {
+            home_dir().join(path)
+        }
     }
 }
 
@@ -2937,6 +2981,13 @@ fn post_bytes(base: &str, path: &str, filename: &str, data: &[u8]) -> Result<Val
 // Daemon bootstrap
 // ---------------------------------------------------------------------------
 
+fn is_mgiaudit_root(dir: &Path) -> bool {
+    let has_repo_layout =
+        dir.join("pyproject.toml").is_file() && dir.join("src").join("mgiaudit").is_dir();
+    let has_launcher = dir.join("mgiaudit-desktop").is_file() && dir.join(".venv").is_dir();
+    has_repo_layout || has_launcher
+}
+
 fn find_project_root() -> PathBuf {
     if let Ok(root) = std::env::var("MGIAUDIT_PROJECT_ROOT") {
         let path = PathBuf::from(root);
@@ -2947,7 +2998,7 @@ fn find_project_root() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut dir = cwd.clone();
     for _ in 0..8 {
-        if dir.join("mgiaudit-desktop").is_file() && dir.join(".venv").is_dir() {
+        if is_mgiaudit_root(&dir) {
             return dir;
         }
         if !dir.pop() {
@@ -2956,7 +3007,7 @@ fn find_project_root() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
-            if ancestor.join("mgiaudit-desktop").is_file() && ancestor.join(".venv").is_dir() {
+            if is_mgiaudit_root(ancestor) {
                 return ancestor.to_path_buf();
             }
         }
@@ -2972,15 +3023,31 @@ fn ensure_backend() -> Result<String, String> {
         }
     }
     let root = find_project_root();
+    #[cfg(target_os = "windows")]
+    let venv_python = root.join(".venv").join("Scripts").join("python.exe");
+    #[cfg(not(target_os = "windows"))]
     let venv_python = root.join(".venv").join("bin").join("python");
     let python = if venv_python.is_file() {
         venv_python.to_string_lossy().to_string()
     } else {
-        std::env::var("MGIAUDIT_PYTHON").unwrap_or_else(|_| "python3".into())
+        std::env::var("MGIAUDIT_PYTHON").unwrap_or_else(|_| {
+            if cfg!(target_os = "windows") {
+                "python".into()
+            } else {
+                "python3".into()
+            }
+        })
     };
-    let output = Command::new(&python)
+    let mut command = Command::new(&python);
+    command
         .current_dir(&root)
-        .args(["-m", "mgiaudit.desktop", "--no-window"])
+        .args(["-m", "mgiaudit.desktop", "--no-window"]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command
         .output()
         .map_err(|err| format!("无法启动 Python 后端（{python}）：{err}"))?;
     if !output.status.success() {
@@ -2995,7 +3062,7 @@ fn ensure_backend() -> Result<String, String> {
     let home = std::env::var("MGIAUDIT_DESKTOP_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
-            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+            home_dir()
                 .join(".config")
                 .join("mgiaudit-desktop")
         });
@@ -5056,6 +5123,37 @@ fn build_session_transcript(messages: &[Value], session_id: &str, base_ms: i64) 
                         "\n\n> {} · {model}",
                         if provider.is_empty() { "mgiaudit" } else { provider }
                     ));
+                }
+            }
+            if let Some(tools) = msg.get("tools").and_then(Value::as_array) {
+                let mut counts: Vec<(String, u32)> = Vec::new();
+                for tool in tools {
+                    let name = tool["name"].as_str().unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if let Some((_, count)) = counts.iter_mut().find(|(key, _)| key == name) {
+                        *count += 1;
+                    } else {
+                        counts.push((name.to_owned(), 1));
+                    }
+                }
+                if !counts.is_empty() {
+                    text.push_str("\n\n> ");
+                    text.push_str(tr("工具：", "Tools: "));
+                    text.push_str(
+                        &counts
+                            .iter()
+                            .map(|(name, count)| {
+                                if *count > 1 {
+                                    format!("{name} ×{count}")
+                                } else {
+                                    name.clone()
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    );
                 }
             }
             if let Some(harness) = msg.get("harness") {
