@@ -5,12 +5,8 @@ GPU UI framework (Rust).
 
 - Rune dependency is pinned to `080b6271e3f0d3e15b2d7c0a718265217a6a8084`.
 - UI keeps the original mgiaudit Everforest dark theme (`#21282d` sidebar, `#2d353b`
-  main panel, `#a7c080` green accent, pixel `mgiaudit` wordmark, centered composer),
+  main panel, `#a7c080` green accent, uppercase `MGIAUDIT` wordmark, centered composer),
   with animated page transitions and a smoothly collapsible sidebar.
-- The new-session `mgiaudit` wordmark is a 5×7 pin grid: hovering reveals a pair of eyes in
-  the `d` counter, and clicking pops every pin apart (green scatter, rotation, gravity) before
-  they spring back into place with a horizontal shimmer, inspired by OpenCode Rune's
-  new-session wordmark Easter egg.
 - Windows 11 style custom titlebar: minimize, maximize/restore and close caption
   buttons; `F11` toggles full screen.
 - `./mgiaudit-rune-desktop` launches the app detached in its own session (`setsid` +
@@ -21,7 +17,7 @@ GPU UI framework (Rust).
   `/mnt/<drive>/Users/<user>`) and accepting typed Windows paths like `C:\Users\...`.
 - Task composer supports `@` file references (current/recent directory first, Windows
   folders first, then workspace files) and `/` commands (`/mask`, `/restore`, `/analyze`,
-  `/files`, `/policy`, `/audit`, `/model`, `/workspace`, `/clear`, `/help`), with
+  `/files`, `/policy`, `/audit`, `/model`, `/workspace`, `/prefs`, `/clear`, `/help`), with
   keyboard Up/Down/Enter/Tab/Esc handling.
 - The pipeline pill and model status pill in the composer are clickable: the first opens
   the mask-first workflow explanation, the second opens Settings -> LLM API connection.
@@ -30,13 +26,72 @@ GPU UI framework (Rust).
   + Cancel controls. The backend `/api/job/control` endpoint cooperatively pauses (including
   SIGSTOP/SIGCONT for the OCR worker), resumes, or cancels the active job.
 - The sidebar status footer was removed (the UI no longer shows “本地后端已连接”).
+- Restore supports both one-click local run restore and “还原其他文件” (browse any processed
+  `.xlsx`): `/api/restore/processed/inspect` matches historical masked runs and
+  `/api/restore/processed/apply` restores tokens/numbers/dates using the selected run's vault.
+  Completed restore cards show only filename/path and statistics, not sample data rows.
+- The new-session `MGIAUDIT` wordmark is an uppercase 78×14 3D pin board (498 cube pins:
+  first four letters gray-green, last four cream, with recessed counter pins) ported from
+  OpenCode Rune's `features/egg` pin board: pointer tilt / near-pin sink, click knock
+  (`r=24`, `power=560`), drag trail knocks (`r=16`, `power=260`), gravity `2400` with
+  wall / composer / panel-floor collisions, pile stacking on the composer edge and panel
+  floor, and column-wave reassembly after 2 s idle (max 6 s). Hovering shows the eyes
+  peeking from the `D` counter; `Enter`/Space knocks too. The titlebar uses matching flat
+  uppercase `MGIAUDIT` blocks.
+- OpenCode/Pi-style interactive sessions ported on route B (`src/session_runtime.rs`): each send creates or
+  continues a persisted session under the workspace `sessions/` directory (`/api/agent/run` accepts
+  `session_id`; `/api/sessions`, `/api/sessions/<id>`, `/api/sessions/delete`). The sidebar lists sessions
+  (select, delete, new); a session page shows a scrollable user/assistant timeline with result preview cards
+  and a fixed bottom composer. The composer auto-grows up to the configured line cap (`auto_grow`, default 8,
+  preference 2–16), submits on Enter or Ctrl/⌘+Enter (preference), recalls prompt history with ↑/↓
+  (toggleable, restoring unsent drafts), keeps per-session drafts, dedupes attachments, and inserts an
+  optimistic user message plus inline working row on send.
+  Sending while a run is active queues the prompt (visible above the draft, removable/clearable) and dispatches
+  it automatically when the current run finishes. Send turns into Stop for an empty draft; `Esc` / `Ctrl+G`,
+  the inline Stop button and the progress-card Cancel stop generation and restore the prompt to the composer
+  (cancelled backend turns are not persisted; failed sends restore the draft and remove the history entry).
+- The LLM page answers from the attached file and the user's question directly; it never writes a
+  `*_分析报告_*.xlsx` workbook. Only “先脱敏 · 再分析” additionally saves a masked copy to `downloads/`.
+- Settings uses a left “设置项目” navigation column (local workspace / LLM API connection / preferences /
+  mask & restore log) and a right detail pane showing only the selected section. **Preferences** holds:
+  - **Appearance**: language 中文 / English (switches navigation, sessions, settings, dialogs and picker
+    copy), theme Everforest Dark / OpenCode Dark / Light, whole-UI zoom 80%–150% (5% steps via `Cx::zoom`),
+    11–20 pt font size (default 13.5, A-/A+) and Inter / IBM Plex Mono family, with a live style preview.
+  - **Composer & sessions (route B)**: send key Enter or Ctrl/⌘+Enter (the other inserts newlines),
+    auto-grow max lines 2–16 (default 8), ↑/↓ history recall on/off, queue-while-running on/off,
+    restore draft on stop/failure on/off, result preview rows 2–20 (default 6).
+  Preferences persist to `settings.json` (0600) under `ui` / `preferences` and apply immediately after
+  saving; `PUT /api/settings` validates partial updates. The log page shows only mask/restore metadata (no
+  separate task records/audit split; `/api/audit` returns mask/restore events only). The settings entry is
+  pinned at the bottom of the sidebar; the main sidebar keeps only LLM / 脱敏 / 还原.
+- The workspace line under the composer is clickable and opens the folder picker to switch the
+  working directory directly (saving via `/api/settings` and refreshing sessions/files).
+- The task composer no longer requires a data file: sending a question with no attached/`@` file
+  calls `POST /api/agent/run` with empty `paths`, returns `kind: "qa"` with `qa.answer`, and the
+  result page shows an answer card with no generated report file.
+- The new-session composer defaults to “直接分析” (analyse the current file directly, without
+  pre-generating a masked copy, for files that are already masked); the pipeline pill toggles
+  between “直接分析” and “先脱敏 · 再分析”, and a help button opens the mode explanation dialog.
+  The backend `/api/agent/run` accepts `mask_first` (default `false`): direct mode skips the
+  extra masked workbook copy and writes no report file, while `mask_first: true` also generates
+  and saves a masked copy under `downloads/`.
+- The pinned-pin floor and left/right walls follow the real workspace `main-panel` rect read via
+  `Cx::layout` (wordmark, composer and root rects too), so fallen pins pile inside the main
+  workspace in both windowed and fullscreen/resized modes.
+- The Downloads page has a per-row “...” action menu: open file location, copy path, rename
+  (with validation and duplicate checks) and delete (with confirmation). These call the
+  restricted `/api/workspace/reveal|rename|delete` endpoints, which only allow files under
+  `uploads/` and `downloads/`.
 - `./mgiaudit-rune-desktop` prefers `target/release`; first-time builds default to release
   for smoother rendering (`MGIAUDIT_RUNE_DEBUG=1` forces the debug build for development).
 - Settings now includes: workspace folder browser, editable OpenAI-compatible Base URL /
-  model / API key / temperature / timeout / mode / Mock with presets, and the Audit log
-  (formerly a separate sidebar menu). The sidebar file menu is renamed to “下载”.
+  model / API key / temperature / timeout / mode / Mock with presets, a “测试连接” action
+  (`POST /api/llm/test`) that must pass before “保存 API 设置” is enabled, the preferences page
+  (appearance + composer/session options), and the mask/restore log. The default preset is OpenCode Go
+  (`https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`), and requests
+  include a stable `x-opencode-session` header. The sidebar file menu is renamed to “下载”.
 - The Python daemon (`mgiaudit.desktop`) remains the backend for masking, vault,
-  OCR, audit and restoration. The Rune app auto-starts it and calls the local
+  OCR, mask/restore logging and restoration. The Rune app auto-starts it and calls the local
   `/api/*` HTTP endpoints.
 - Linux/WSL runtime libraries: `libxkbcommon0`, `libwayland-client0` (and a Vulkan/CPU
   software fallback for rendering).

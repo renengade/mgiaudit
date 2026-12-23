@@ -8,10 +8,12 @@ ONNX models:
     uv venv --python 3.12 .ocr-venv
     uv pip install --python .ocr-venv/bin/python rapidocr onnxruntime
 
-The main process renders PDF pages with PyMuPDF to temporary PNG files, the
-worker returns line boxes in pixel coordinates, and this module maps them
-back to PDF point coordinates.  Results are cached in memory by document hash
-so the upload preview and the masking run do not OCR twice.
+Each PDF page is checked for an embedded text layer first: text pages are
+parsed directly by PyMuPDF, while only image-only/missing-text pages are
+rendered by PyMuPDF to temporary PNG files for the OCR worker.  The worker
+returns line boxes in pixel coordinates and this module maps them back to PDF
+point coordinates.  Results are cached in memory by document hash so the
+upload preview and the masking run do not OCR twice.
 """
 
 from __future__ import annotations
@@ -112,12 +114,42 @@ def pdf_has_text(data: bytes) -> bool:
         doc.close()
 
 
-def _render_pdf_pages(data: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Render each PDF page to PNG; return (manifest pages, page geometry)."""
+def pdf_pages_without_text(data: bytes) -> list[int]:
+    """Return the 1-based PDF pages that have no embedded text layer.
+
+    Page-level decisions let text pages skip rendering/OCR while mixed PDFs
+    still OCR only their scanned/image-only pages.
+    """
+    try:
+        import pymupdf
+    except ImportError:  # pragma: no cover
+        return []
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        return [
+            idx
+            for idx, page in enumerate(doc, 1)
+            if not page.get_text("text").strip()
+        ]
+    finally:
+        doc.close()
+
+
+def pdf_needs_ocr(data: bytes) -> bool:
+    """True when at least one PDF page has no embedded text layer."""
+    return bool(pdf_pages_without_text(data))
+
+
+def _render_pdf_pages(
+    data: bytes, pages: list[int]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Render only ``pages`` (1-based) to PNG; return (manifest pages, geometry)."""
     import pymupdf
 
     dpi = _ocr_dpi()
-    scale = dpi / 72.0
     tmpdir = Path(tempfile.mkdtemp(prefix="mgiaudit-ocr-"))
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
@@ -129,7 +161,11 @@ def _render_pdf_pages(data: bytes) -> tuple[list[dict[str, Any]], list[dict[str,
     try:
         if doc.page_count == 0:
             raise RuntimeError("PDF 没有页面。")
-        for idx, page in enumerate(doc, 1):
+        for page_no in pages:
+            idx = int(page_no)
+            if idx < 1 or idx > doc.page_count:
+                continue
+            page = doc[idx - 1]
             pix = page.get_pixmap(dpi=dpi, alpha=False)
             path = tmpdir / f"page_{idx}.png"
             pix.save(str(path))
@@ -226,29 +262,35 @@ def _run_worker(images: list[dict[str, Any]]) -> dict[str, Any]:
             raise RuntimeError(f"OCR 结果解析失败：{exc}") from exc
 
 def ocr_pdf(data: bytes) -> dict[str, Any]:
-    """Run PP-OCRv6 on every page of ``data``; map boxes to PDF points.
+    """Run PP-OCRv6 only on PDF pages without an embedded text layer.
 
     Returns ``{"engine", "pages": [{"page", "width", "height", "lines":
     [{"text", "score", "bbox":[x0,y0,x1,y1], "quad":[[x,y]...]}]}]}``.
-    All coordinates are PDF points with origin at the top-left.
+    All coordinates are PDF points with origin at the top-left.  ``page`` is
+    the original 1-based PDF page number.
     """
     if not data:
         raise RuntimeError("PDF 内容为空。")
+    pages = pdf_pages_without_text(data)
+    if not pages:
+        return {"engine": OCR_ENGINE_LABEL, "pages": []}
     if not ocr_available():
         raise RuntimeError(f"未找到 OCR worker 环境。\n{SETUP_HINT}")
     tmpdir: Path | None = None
     try:
-        images, geometry = _render_pdf_pages(data)
+        images, geometry = _render_pdf_pages(data, pages)
+        if not images:
+            return {"engine": OCR_ENGINE_LABEL, "pages": []}
         # Images live in a temp dir created by _render_pdf_pages; keep a handle
         # to clean it up after the worker finishes.
-        tmpdir = Path(images[0]["path"]).parent if images else None
+        tmpdir = Path(images[0]["path"]).parent
         raw = _run_worker(images)
     finally:
         if tmpdir is not None:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
     raw_pages = raw.get("pages") or {}
-    pages: list[dict[str, Any]] = []
+    result_pages: list[dict[str, Any]] = []
     for geo in geometry:
         page_no = int(geo["page"])
         scale_x = geo["point_width"] / max(1, geo["pixel_width"])
@@ -272,7 +314,7 @@ def ocr_pdf(data: bytes) -> dict[str, Any]:
                     ],
                 }
             )
-        pages.append(
+        result_pages.append(
             {
                 "page": page_no,
                 "width": geo["point_width"],
@@ -281,8 +323,7 @@ def ocr_pdf(data: bytes) -> dict[str, Any]:
                 "error": entry.get("error"),
             }
         )
-    return {"engine": OCR_ENGINE_LABEL, "pages": pages}
-
+    return {"engine": OCR_ENGINE_LABEL, "pages": result_pages}
 
 def ocr_pdf_cached(data: bytes) -> dict[str, Any]:
     key = _cache_key(data)
@@ -339,3 +380,103 @@ def build_pdf_info(result: dict[str, Any]) -> dict[str, Any]:
         "ocr_engine": str(result.get("engine") or OCR_ENGINE_LABEL),
         "ocr_pages": len(result.get("pages") or []),
     }
+
+
+def merge_pdf_info(
+    info: dict[str, Any],
+    result: dict[str, Any],
+    page_texts: list[tuple[int, str]] | None = None,
+) -> dict[str, Any]:
+    """Merge OCR results for image-only pages into ``inspect_pdf`` info.
+
+    ``page_texts`` is the ordered ``[(page_no, embedded_text), ...]`` from
+    ``doc_mask.inspect_pdf(..., include_page_texts=True)``; OCR text replaces
+    only the missing pages and all segments stay in original page order.
+    """
+    from mgiaudit.doc_mask import _auto_candidates
+
+    ocr_pages = list(result.get("pages") or [])
+    ocr_by_page: dict[int, str] = {}
+    ocr_errors: list[str] = []
+    for page in ocr_pages:
+        try:
+            page_no = int(page.get("page"))
+        except (TypeError, ValueError):
+            continue
+        text = "\n".join(
+            str(line.get("text") or "")
+            for line in page.get("lines") or []
+            if str(line.get("text") or "").strip()
+        )
+        ocr_by_page[page_no] = text
+        error = page.get("error")
+        if error:
+            ocr_errors.append(f"第 {page_no} 页：{error}")
+    ocr_applied = any(text.strip() for text in ocr_by_page.values())
+
+    segments: list[dict[str, Any]] = []
+    texts: list[str] = []
+    seen: set[int] = set()
+    if page_texts is not None:
+        for raw_page_no, raw_text in page_texts:
+            try:
+                page_no = int(raw_page_no)
+            except (TypeError, ValueError):
+                continue
+            seen.add(page_no)
+            if page_no in ocr_by_page:
+                page_text = ocr_by_page[page_no]
+                label = f"第 {page_no} 页（OCR）"
+            else:
+                page_text = str(raw_text or "")
+                label = f"第 {page_no} 页"
+            texts.append(page_text)
+            cleaned = page_text.strip()
+            if cleaned:
+                segments.append(
+                    {"kind": "page", "label": label, "text": cleaned[:600]}
+                )
+    for page_no in sorted(k for k in ocr_by_page if k not in seen):
+        page_text = ocr_by_page[page_no]
+        texts.append(page_text)
+        cleaned = page_text.strip()
+        if cleaned:
+            segments.append(
+                {
+                    "kind": "page",
+                    "label": f"第 {page_no} 页（OCR）",
+                    "text": cleaned[:600],
+                }
+            )
+    if page_texts is None:
+        # Fallback for callers that only have the base info: keep existing
+        # text segments first, then append the OCR pages.
+        base_segments = list(info.get("segments") or [])
+        base_text = str(info.get("text") or "")
+        segments = base_segments + [
+            seg
+            for seg in segments
+            if not any(
+                seg.get("label") == old.get("label")
+                and seg.get("text") == old.get("text")
+                for old in base_segments
+            )
+        ]
+        texts = ([base_text] if base_text else []) + texts
+    full_text = "\n".join(texts)
+    merged = dict(info)
+    merged.update(
+        {
+            "file_type": "pdf",
+            "segments": segments,
+            "segment_count": len(segments),
+            "text": full_text,
+            "candidates": _auto_candidates(full_text),
+            "ocr_applied": ocr_applied,
+            "ocr_engine": str(result.get("engine") or OCR_ENGINE_LABEL),
+            "ocr_pages": len(ocr_pages),
+        }
+    )
+    if ocr_errors:
+        merged["ocr_page_errors"] = ocr_errors
+    return merged

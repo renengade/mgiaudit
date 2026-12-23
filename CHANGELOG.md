@@ -6,14 +6,73 @@
 
 ### Added
 
-- **项目更名 mgiaudit**：包名、CLI（`mgiaudit`）、桌面启动脚本（`mgiaudit-desktop` /
-  `mgiaudit-rune-desktop`）、Rust crate、环境变量（`MGIAUDIT_*`）、配置/日志/默认工作区路径、
-  界面文案、测试与全部文档统一更名为 mgiaudit。
-- **首页标志点击动画**：参考 OpenCode Rune new-session wordmark Easter egg（pin board 散开重组），
-  将 `mgiaudit` 像素标志改成 5×7 pin 点阵；悬停时 `d` 孔洞探出眼睛，点击后点阵爆发散开、旋转下落、
-  带回弹地重组并扫过高亮光带。
+- **下载页文件操作菜单**：每个文件行末新增 `...` 菜单，支持“打开文件位置、复制路径、重命名、删除文件”。
+  删除前弹出确认弹窗；重命名弹窗校验空名、路径分隔符与重名；后端新增受控接口
+  `/api/workspace/reveal|rename|delete`，仅允许操作 `uploads/` 与 `downloads/` 目录内文件
+  （WSL 下优先调用 `explorer.exe /select,`，Linux 回退到 `xdg-open` 等文件管理器）。
+- **API 测试连接与 OpenCode Go 默认地址**：设置页 API 预设默认改为 OpenCode Go
+  （`https://opencode.ai/inference/go/openai/v1` / `deepseek-v4.1-flash`），新增“测试连接”
+  按钮（`POST /api/llm/test`，支持未保存配置与 Mock 模式），测试通过后才允许保存 API 设置；
+  OpenAI 兼容客户端补充 `User-Agent` 与 OpenCode Go 的稳定 `x-opencode-session` 请求头。
+- **项目更名 mgiaudit**：GitHub 仓库、本地项目目录、git remote、包名、CLI（`mgiaudit`）、
+  桌面启动脚本（`mgiaudit-desktop` / `mgiaudit-rune-desktop`）、Rust crate、环境变量
+  （`MGIAUDIT_*`）、配置/日志/默认工作区路径、界面文案、测试与全部文档统一更名为 mgiaudit。
+- **首页 MGIAUDIT 3D 点阵字标与点击动画**：抛弃旧的 5×7 小写简略点阵，改为 78×14 大写
+  `MGIAUDIT` 立体方块针脚（498 个 pin、前四字母与后四字母双色、凹槽针脚；`M` 单独用 8×10 单元像素绘制对角笔画以保证辨识度），按 OpenCode Rune
+  `features/egg` 的 pin board 移植：指针倾斜/靠近下压、点击 24 半径 560 冲量敲飞、按住拖拽连续
+  敲击（16 半径 260 冲量）、2400 重力与左右墙/合成器边缘/面板底部的弹跳堆叠、6 秒/静置 2 秒后
+  按列波次抛弧线回归原位的重组动画；悬停时 `D` 凹槽探出眼睛；`Enter`/空格也可触发敲击。
 
 ### Changed
+
+- **设置页改为项目导航布局**：左侧“设置项目”栏列出
+  **本地工作区 / LLM API 连接 / 偏好设置 / 脱敏与还原日志**，右侧只显示所选项目详情
+  （`SettingsSection`）；设置页不再同时堆叠多张完整卡片。从首页模型状态或 `/model`、`/workspace`、
+  `/prefs`、`/audit` 命令进入时自动定位对应项目；侧栏精简为 **LLM / 脱敏 / 还原**，设置入口固定在侧栏底部。
+- **脱敏与还原日志合并**：设置页不再拆分“任务记录”与“审计日志”，只显示脱敏/还原事件元数据
+  （文件名、时间与统计）；`/api/audit` 同步过滤为 `gui_mask` / `gui_restore` / `gui_restore_processed`
+  并移除 `runs` 列表，原始 JSONL 与 `/api/audit/download` 保留完整审计供追溯。
+- **偏好设置（外观 + 路线 B 行为）**：设置 →“偏好设置”包含两张卡片：
+  - **外观**：语言（中文 / English，切换主界面、会话、设置、弹窗与文件选择器文案）、主题
+    （Everforest Dark / OpenCode Dark / Light，调色板由 `pal()` 动态选择且标题栏图标适配明暗）、
+    整界面缩放 80%–150%（5% 步进，通过 `Cx::zoom` 缩放布局与控件）、字号 11–20 pt（A-/A+ 步进）与
+    字族无衬线 Inter / 等宽 IBM Plex Mono，并带样式预览；
+  - **输入与会话**：发送按键（Enter / Ctrl/⌘+Enter）、输入框自动增高最大行数 2–16（默认 8）、
+    ↑/↓ 历史召回开关、生成中允许排队开关、停止/失败恢复草稿开关、结果预览行数 2–20（默认 6）；
+  - 偏好保存到本机 `settings.json`（0600）的 `ui` / `preferences`，保存后立即应用到全界面、会话时间线、
+    输入框与弹窗；后端新增 `preferences` 规范化校验（`PUT /api/settings` 支持局部更新，无效枚举回退默认，
+    数值按范围归一），并补充 `/prefs` 命令、bootstrap 命令说明与相关测试。
+- **交互式会话管理（OpenCode / Pi 风格）**：新增 `src/mgiaudit/desktop/sessions.py`，会话按当前工作区
+  `sessions/ses_*.json`（0600）持久化，包含标题、时间、附件和完整多轮消息；`/api/agent/run` 支持
+  `session_id`（首轮自动创建、后续续写），纯问答把历史消息一并传给模型，文件分析把历史对话摘要并入
+  Agent 上下文并在本机脱敏后调用模型。新增 `/api/sessions`、`<id>`、`/delete`。前端侧栏改为“会话”列表
+  （切换/删除/新建），发送后进入时间线对话页：用户右侧气泡、助手回答、还原后的结果预览、底部固定
+  composer；不再是一次性分析输入框。后续无文件纯问答不会把此前本地还原的分析结论原文再次发送给云端。
+- **OpenCode Rune 输入框与会话运行逻辑移植（路线 B）**：新增 `rune-desktop/src/session_runtime.rs`
+  及对应状态机：`auto_grow` 自动增高输入框（默认 1→8 行、可配置 2–16；Enter 或 Ctrl/⌘+Enter 发送可切换）、
+  ↑/↓ 提示词历史召回（可关闭）并
+  恢复未发送草稿、每会话草稿保存/恢复、附件去重；发送后立即插入乐观用户消息与时间线工作状态行，生成中
+  继续发送进入排队条（可单项移除/清空，完成后自动下一条）；空草稿+生成中发送按钮切换为停止，支持
+  `Esc` / `Ctrl+G`、时间线停止按钮与进度卡片取消；失败/取消会把问题放回输入框（失败撤回历史项），后端
+  协作式 checkpoint 保证已取消的请求不再写入会话。
+- **本地工作区一行可点击**：首页 composer 下方的“本地工作区 · 路径”改为按钮，点击直接打开文件夹选择器，
+  选择后调用 `/api/settings` 切换工作目录并刷新会话/文件。
+- **输入框支持无文件直接提问**：去掉“必须先添加数据文件”的限制；`/api/agent/run` 允许 `paths` 为空，
+  为纯问题调用模型 `chat`（Mock 模式返回离线演示回答）并返回 `kind: "qa"` + `qa.answer`，不生成报告文件；
+  前端时间线显示回答气泡。仍可继续 `@` 引用/上传 `.xlsx/.xls/.csv` 做文件分析。
+- **LLM 回答不再生成报告工作簿**：文件问答/分析改为直接返回自然语言回答与还原后的结果预览，不再在
+  工作区写入 `xxx_分析报告_*.xlsx`；`agent.analyze` 的报告/vault 临时产物只落在临时目录并随请求销毁，
+  `analysis` 载荷不再包含 `report_path` / `report_name`。输入框默认直接分析当前文件（`mask_first` 默认
+  `false`），选择“先脱敏 · 再分析”时才额外在 `downloads/` 保存脱敏副本。模型调用前仍由 Agent 在本机
+  自动脱敏并按本次 vault 还原结果。
+- **字标针脚落点按真实工作区边界**：`wordmark` 通过 `Cx::layout` 读取 `main-panel`、`landing-wordmark`、
+  `task-composer` 与 `root` 实际矩形，普通窗口与全屏/缩放后均按主工作区底部和内边距堆叠针脚，
+  修复非全屏掉出窗口底部、全屏固定停在中间硬编码位置的问题。
+- **PDF 逐页文本层判断**：`doc_ocr` 新增 `pdf_pages_without_text` / `pdf_needs_ocr`，仅对没有嵌入文本层的页面用 PyMuPDF 渲染 200 DPI PNG 并调用 OCR worker；纯文本 PDF 直接解析、零 OCR，混合型 PDF 只 OCR 扫描页且保留原始页码合并预览/脱敏结果（`inspect_pdf` 支持页文本、`merge_pdf_info` 按页合并 OCR 段落）。同步修复混合 PDF 中扫描页漏识别问题，并减少文本页不必要的渲染与 OCR 开销。
+
+- **还原页增强**：还原完成卡片不再展示还原后的表格数据预览，仅保留文件、路径与统计；
+  新增“还原其他文件”卡片，可浏览任意处理后的 `.xlsx`，自动匹配历史脱敏原文件/vault 并选择
+  对应记录还原（复用 `/api/restore/processed/inspect` 与 `/api/restore/processed/apply`）。
 
 - **移除 Web / Streamlit / Docker 工作台**：删除旧桌面静态前端
   `src/mgiaudit/desktop/static/`、Streamlit 应用 `gui_app.py`、`web_launcher.py`、

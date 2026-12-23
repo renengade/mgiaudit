@@ -890,38 +890,53 @@ def inspect_document(data: bytes, filename: str, cfg: dict[str, Any] | None = No
     base = validate_source_filename(filename)
     kind = source_kind(base)
     try:
-        info = doc_mask.inspect_document(data, kind)
+        info = doc_mask.inspect_document(
+            data, kind, include_page_texts=(kind == "pdf")
+        )
     except RuntimeError as exc:
         raise GuiError(str(exc)) from exc
     except Exception as exc:
         raise GuiError(f"无法读取该文档：{exc}") from exc
-    # 扫描版 PDF：没有文本层时自动用 PP-OCRv6 识别文字（结果按内容哈希缓存）。
-    if kind == "pdf" and not str(info.get("text") or "").strip():
-        if doc_ocr.ocr_available():
-            try:
-                from mgiaudit.desktop import jobs as desktop_jobs
+    if kind == "pdf":
+        page_texts = info.pop("_page_texts", None)
+        missing_pages = (
+            [page for page, text in page_texts if not str(text).strip()]
+            if page_texts is not None
+            else doc_ocr.pdf_pages_without_text(data)
+        )
+        # 混合/扫描版 PDF：文本页直接解析，只有没有文本层的页面才渲染并 OCR。
+        if missing_pages:
+            if doc_ocr.ocr_available():
+                try:
+                    from mgiaudit.desktop import jobs as desktop_jobs
 
-                desktop_jobs.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
-            except Exception:  # noqa: BLE001
-                desktop_jobs = None
-            try:
-                ocr_info = doc_ocr.build_pdf_info(doc_ocr.ocr_pdf_cached(data))
-                if ocr_info.get("ocr_applied"):
-                    info = ocr_info
-                else:
-                    info["ocr_error"] = (
-                        "已使用 PP-OCRv6 自动 OCR，但未识别到任何文字；"
-                        "请检查文件是否为空白页或扫描是否过于模糊。"
+                    desktop_jobs.set_stage(
+                        f"正在识别扫描版 PDF 页面（{len(missing_pages)} 页，PP-OCRv6）…"
                     )
-            except Exception as exc:  # noqa: BLE001 - 已尝试 OCR，错误回显给页面
-                if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
-                    raise
-                info["ocr_error"] = str(exc)
-        else:
-            info["ocr_error"] = (
-                "未找到 OCR worker（.ocr-venv）。"
-                "请按 README 安装 RapidOCR PP-OCRv6 后重试。"
-            )
+                except Exception:  # noqa: BLE001
+                    desktop_jobs = None
+                try:
+                    info = doc_ocr.merge_pdf_info(
+                        info,
+                        doc_ocr.ocr_pdf_cached(data),
+                        page_texts=page_texts,
+                    )
+                    if not info.get("ocr_applied"):
+                        info["ocr_error"] = (
+                            "已使用 PP-OCRv6 自动 OCR，但扫描页未识别到任何文字；"
+                            "请检查扫描页是否为空白页或图像是否过于模糊。"
+                        )
+                except Exception as exc:  # noqa: BLE001 - 已尝试 OCR，错误回显给页面
+                    if desktop_jobs is not None and isinstance(
+                        exc, desktop_jobs.JobCancelled
+                    ):
+                        raise
+                    info["ocr_error"] = str(exc)
+            else:
+                info["ocr_error"] = (
+                    "未找到 OCR worker（.ocr-venv）。"
+                    "请按 README 安装 RapidOCR PP-OCRv6 后重试。"
+                )
     return info
 
 
@@ -1306,22 +1321,27 @@ def generate_masked_document(
 
     ocr_result: dict[str, Any] | None = None
     ocr_used = False
-    if kind == "pdf" and not doc_ocr.pdf_has_text(data):
+    missing_pages = (
+        doc_ocr.pdf_pages_without_text(data) if kind == "pdf" else []
+    )
+    if missing_pages:
         if not doc_ocr.ocr_available():
             raise GuiError(
-                "该 PDF 没有文本层（扫描版），需要先用 OCR 识别。"
+                "该 PDF 包含没有文本层的扫描页，需要先用 OCR 识别。"
                 + doc_ocr.SETUP_HINT
             )
         try:
             from mgiaudit.desktop import jobs as desktop_jobs
 
-            desktop_jobs.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
+            desktop_jobs.set_stage(
+                f"正在识别扫描版 PDF 页面（{len(missing_pages)} 页，PP-OCRv6）…"
+            )
             desktop_jobs.checkpoint()
         except ImportError:  # pragma: no cover
             desktop_jobs = None
         try:
             ocr_result = doc_ocr.ocr_pdf_cached(data)
-            ocr_used = True
+            ocr_used = bool(ocr_result.get("pages"))
         except Exception as exc:  # noqa: BLE001
             if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
                 raise

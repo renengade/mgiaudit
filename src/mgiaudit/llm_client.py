@@ -7,6 +7,7 @@ etc.  `MockLLM` lets the whole pipeline run offline.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -42,6 +43,83 @@ class BaseLLM:
         )
 
 
+def _connection_headers(base_url: str, api_key: str) -> dict[str, str]:
+    """Headers shared by chat calls and the connection test."""
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "mgiaudit/0.4",
+    }
+    low = base_url.lower()
+    # OpenCode Go requires a stable client session header for routing/prompt caching.
+    if "opencode.ai/inference/go/" in low or "opencode.ai/zen/go/" in low:
+        digest = hashlib.sha256(f"{base_url}|{api_key}".encode("utf-8")).hexdigest()
+        session = f"{digest[0:8]}-{digest[8:12]}-{digest[12:16]}-{digest[16:20]}-{digest[20:32]}"
+        headers["x-opencode-session"] = session
+    return headers
+
+
+def test_llm_connection(
+    base_url: str,
+    api_key: str,
+    model: str,
+    timeout: float = 20.0,
+) -> dict[str, object]:
+    """Send a minimal chat completion to verify URL, model and API key."""
+    base_url = str(base_url or "").strip().rstrip("/")
+    api_key = str(api_key or "").strip()
+    model = str(model or "").strip()
+    if not base_url:
+        raise LLMError("请填写 Base URL。")
+    if not model:
+        raise LLMError("请填写模型名称。")
+    if not api_key:
+        raise LLMError("请填写 API Key。")
+    url = base_url if base_url.endswith("/chat/completions") else base_url + "/chat/completions"
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "user", "content": "Connectivity check. Reply with OK."}
+        ],
+        "max_tokens": 8,
+        "temperature": 0.0,
+    }
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    started = time.monotonic()
+    try:
+        request = urllib.request.Request(
+            url,
+            data=body,
+            headers=_connection_headers(base_url, api_key),
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=max(2.0, float(timeout))) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:500]
+        raise LLMError(f"HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise LLMError(f"连接失败：{exc.reason}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise LLMError(f"连接失败：{exc}") from exc
+    latency_ms = int(round((time.monotonic() - started) * 1000))
+    reply = ""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if isinstance(choices, list) and choices:
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if isinstance(message, dict):
+            content = message.get("content")
+            if isinstance(content, str):
+                reply = content.strip()[:80]
+            elif isinstance(content, list):
+                reply = "".join(
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict)
+                )[:80]
+    return {"latency_ms": latency_ms, "reply": reply}
+
+
 class OpenAICompatLLM(BaseLLM):
     def __init__(
         self,
@@ -72,11 +150,7 @@ class OpenAICompatLLM(BaseLLM):
             "temperature": self.temperature if temperature is None else temperature,
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-            "User-Agent": "mgiaudit/0.3",
-        }
+        headers = _connection_headers(self.base_url, self.api_key)
 
         last_error: Exception | None = None
         for attempt in range(3):
@@ -315,6 +389,24 @@ class MockLLM(BaseLLM):
 
     def direct(self, system: str, user: str) -> str:
         return _mock_direct_json(user)
+
+    def chat(
+        self, messages: list[dict[str, str]], temperature: float | None = None
+    ) -> str:
+        user = next(
+            (
+                str(message.get("content") or "")
+                for message in reversed(messages)
+                if message.get("role") == "user"
+            ),
+            "",
+        ).strip()
+        excerpt = user.replace("\n", " ")[:120]
+        return (
+            "离线 Mock 回答：已收到你的问题"
+            + (f"“{excerpt}”" if excerpt else "")
+            + "。当前为离线演示模式，未调用外部模型；请开启真实 API 配置后获取正式回答。"
+        )
 
 
 def build_llm(cfg: dict, mock: bool = False) -> BaseLLM:

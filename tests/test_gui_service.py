@@ -1017,6 +1017,100 @@ class GuiServiceTests(unittest.TestCase):
         self.assertIn("未在文档中匹配到", str(ctx.exception))
         self.assertEqual(len(svc.list_runs()), before_runs)
 
+    def test_text_pdf_document_run_skips_ocr(self) -> None:
+        import pymupdf
+        from unittest import mock
+
+        from mgiaudit import doc_ocr
+
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((60, 100), "ACorp 13800138000", fontname="helv", fontsize=14)
+        data = doc.tobytes()
+        doc.close()
+        self.assertEqual(doc_ocr.pdf_pages_without_text(data), [])
+        with (
+            mock.patch.object(doc_ocr, "ocr_available", return_value=False),
+            mock.patch.object(
+                doc_ocr,
+                "ocr_pdf_cached",
+                side_effect=AssertionError("text PDF must not invoke OCR"),
+            ),
+        ):
+            artifact = svc.generate_masked_document(
+                data,
+                "文本.pdf",
+                self.cfg,
+                [{"value": "ACorp", "kind": "token"}],
+                "文本_masked.pdf",
+            )
+        self.assertEqual(artifact.total_replacements, 1)
+        self.assertEqual(artifact.token_count, 1)
+        check = pymupdf.open(stream=artifact.content, filetype="pdf")
+        try:
+            self.assertNotIn("ACorp", check[0].get_text())
+        finally:
+            check.close()
+
+    def test_mixed_pdf_document_run_ocrs_only_missing_pages(self) -> None:
+        import pymupdf
+        from unittest import mock
+
+        from mgiaudit import doc_ocr
+
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((60, 100), "ACorp 13800138000", fontname="helv", fontsize=14)
+        doc.new_page(width=595, height=842)  # image-only page (blank text layer)
+        data = doc.tobytes()
+        doc.close()
+        self.assertEqual(doc_ocr.pdf_pages_without_text(data), [2])
+        fake_ocr = {
+            "engine": "mock",
+            "pages": [
+                {
+                    "page": 2,
+                    "width": 595.0,
+                    "height": 842.0,
+                    "lines": [
+                        {
+                            "text": "联系人：张三",
+                            "score": 0.9,
+                            "bbox": [50.0, 80.0, 200.0, 110.0],
+                            "quad": [[50.0, 80.0], [200.0, 80.0], [200.0, 110.0], [50.0, 110.0]],
+                        }
+                    ],
+                }
+            ],
+        }
+        with (
+            mock.patch.object(doc_ocr, "ocr_available", return_value=True),
+            mock.patch.object(doc_ocr, "ocr_pdf_cached", return_value=fake_ocr) as ocr,
+        ):
+            artifact = svc.generate_masked_document(
+                data,
+                "混合.pdf",
+                self.cfg,
+                [
+                    {"value": "ACorp", "kind": "token"},
+                    {"value": "张三", "kind": "token"},
+                ],
+                "混合_masked.pdf",
+            )
+        ocr.assert_called_once_with(data)
+        self.assertEqual(artifact.total_replacements, 2)
+        self.assertEqual(artifact.token_count, 2)
+        check = pymupdf.open(stream=artifact.content, filetype="pdf")
+        try:
+            page1 = check[0].get_text()
+            page2 = check[1].get_text()
+        finally:
+            check.close()
+        self.assertNotIn("ACorp", page1)
+        self.assertIn("[T:", page1)
+        self.assertNotIn("张三", page2)
+        self.assertIn("[T:", page2)
+
     # -- misc -----------------------------------------------------------------
 
     def test_inspect_errors_are_friendly(self) -> None:

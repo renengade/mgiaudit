@@ -11,7 +11,7 @@ Modules exposed over ``/api/*``:
   xlsx inspect + mask, docx/pdf inspect + mask
   run restore, processed-workbook restore
   policy get/save/import/export/reset, audit list/download
-  agent run (mask first, then analyze on masked data, restore locally)
+  agent run (QA / file answer with local masking + restore; no report file)
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -44,6 +45,7 @@ import pandas as pd
 from mgiaudit import __version__
 from mgiaudit import gui_service as svc
 from mgiaudit.desktop import jobs as desktop_jobs
+from mgiaudit.desktop import sessions as desktop_sessions
 from mgiaudit.desktop import settings as desktop_settings
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
@@ -334,23 +336,29 @@ def bootstrap_payload(state: DesktopState) -> dict[str, Any]:
         },
         "kind_options": _KIND_OPTIONS,
         "runs": [_run_payload(record) for record in svc.list_runs()],
+        "sessions": desktop_sessions.list_sessions(state),
         "settings": _settings_payload(state),
         "commands": [
             {"name": "mask", "desc": "打开工作簿脱敏", "usage": "/mask [文件]"},
             {"name": "restore", "desc": "打开还原中心", "usage": "/restore"},
             {
                 "name": "analyze",
-                "desc": "脱敏后用 LLM 分析需求",
-                "usage": "/analyze <需求>",
+                "desc": "基于输入文件回答你的问题",
+                "usage": "/analyze <问题>",
             },
             {"name": "files", "desc": "查看已生成/下载文件", "usage": "/files"},
             {"name": "policy", "desc": "配置默认脱敏策略", "usage": "/policy"},
-            {"name": "audit", "desc": "查看本机审计日志", "usage": "/audit"},
+            {"name": "audit", "desc": "查看本机脱敏与还原日志", "usage": "/audit"},
             {"name": "model", "desc": "配置 LLM API 连接", "usage": "/model"},
             {
                 "name": "workspace",
                 "desc": "切换本地工作区目录",
                 "usage": "/workspace [目录]",
+            },
+            {
+                "name": "prefs",
+                "desc": "打开偏好设置（语言、主题、缩放与会话输入）",
+                "usage": "/prefs",
             },
             {"name": "clear", "desc": "清空当前会话", "usage": "/clear"},
             {"name": "help", "desc": "查看可用命令与 @ 文件用法", "usage": "/help"},
@@ -444,6 +452,138 @@ def workspace_files(state: DesktopState, query: str = "") -> list[dict[str, Any]
             )
     entries.sort(key=lambda item: item["modified_at"], reverse=True)
     return entries
+
+
+def _managed_workspace_path(state: DesktopState, rel: str) -> Path:
+    path = workspace_file_payload(state, rel)
+    allowed = (
+        state.layout["uploads"].resolve(),
+        state.layout["downloads"].resolve(),
+    )
+    if not any(path == base or base in path.parents for base in allowed):
+        raise svc.GuiError("仅支持管理上传目录与下载目录内的文件。")
+    return path
+
+
+def _windows_path_for(path: Path) -> str | None:
+    try:
+        result = subprocess.run(
+            ["wslpath", "-w", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    except OSError:
+        pass
+    parts = path.parts
+    if len(parts) >= 4 and parts[1] == "mnt" and len(parts[2]) == 1:
+        return f"{parts[2].upper()}:\\" + "\\".join(parts[3:])
+    return None
+
+
+def reveal_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
+    path = _managed_workspace_path(state, rel)
+    if os.environ.get("MGIAUDIT_DISABLE_OPEN") == "1":
+        return {
+            "ok": True,
+            "opened": False,
+            "path": str(path),
+            "message": "已定位文件位置（测试模式未打开文件管理器）。",
+        }
+    try:
+        if sys.platform == "win32":
+            subprocess.Popen(
+                ["explorer", f"/select,{path}"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"ok": True, "opened": True, "path": str(path)}
+        try:
+            is_wsl = "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
+        except OSError:
+            is_wsl = False
+        explorer = shutil.which("explorer.exe")
+        if is_wsl and explorer:
+            win_path = _windows_path_for(path)
+            if win_path:
+                subprocess.Popen(
+                    [explorer, f"/select,{win_path}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return {"ok": True, "opened": True, "path": str(path)}
+        if sys.platform == "darwin" and shutil.which("open"):
+            subprocess.Popen(
+                ["open", "-R", str(path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"ok": True, "opened": True, "path": str(path)}
+        for name in ("xdg-open", "nautilus", "dolphin", "thunar", "nemo"):
+            executable = shutil.which(name)
+            if not executable:
+                continue
+            args = [executable, str(path.parent)]
+            if name == "xdg-open":
+                args = [executable, str(path.parent)]
+            subprocess.Popen(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {"ok": True, "opened": True, "path": str(path)}
+        return {"ok": False, "error": "未找到可用的文件管理器（xdg-open / explorer.exe）。"}
+    except OSError as exc:
+        return {"ok": False, "error": f"打开文件位置失败：{exc}"}
+
+
+def delete_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
+    path = _managed_workspace_path(state, rel)
+    try:
+        path.unlink()
+    except OSError as exc:
+        raise svc.GuiError(f"删除文件失败：{exc}") from exc
+    return {"ok": True, "path": rel, "name": path.name}
+
+
+def rename_workspace_file(state: DesktopState, rel: str, new_name: str) -> dict[str, Any]:
+    path = _managed_workspace_path(state, rel)
+    raw = str(new_name or "").strip()
+    if not raw:
+        raise svc.GuiError("请输入新的文件名。")
+    if raw in {".", ".."} or raw.endswith("."):
+        raise svc.GuiError("文件名格式无效。")
+    if (
+        any(ch in raw for ch in ("/", "\\", "\x00"))
+        or any(ord(ch) < 32 for ch in raw)
+        or any(ch in raw for ch in '<>:"|?*')
+    ):
+        raise svc.GuiError("文件名包含非法字符（/ \\ : * ? \" < > |）。")
+    # Keep the original extension when the user only types a new base name.
+    if path.suffix and not Path(raw).suffix:
+        raw = raw + path.suffix
+    if len(raw) > 240:
+        raise svc.GuiError("文件名过长。")
+    target = path.parent / raw
+    if target.exists() and target.resolve() != path:
+        raise svc.GuiError("同名文件已存在。")
+    try:
+        path.rename(target)
+    except OSError as exc:
+        raise svc.GuiError(f"重命名失败：{exc}") from exc
+    root = state.layout["root"].resolve()
+    try:
+        new_rel = target.resolve().relative_to(root).as_posix()
+    except ValueError as exc:
+        raise svc.GuiError("重命名后的文件不在工作区内。") from exc
+    return {"ok": True, "path": new_rel, "old_path": rel, "name": target.name}
 
 
 def _preview_xlsx_bytes(data: bytes, limit: int = 5) -> dict[str, Any]:
@@ -914,9 +1054,18 @@ def policy_payload(state: DesktopState) -> dict[str, Any]:
     }
 
 
+MASK_RESTORE_EVENTS = ("gui_mask", "gui_restore", "gui_restore_processed")
+
+
 def audit_payload(state: DesktopState, limit: int = 500) -> dict[str, Any]:
+    events = svc.load_audit_events(state.config, limit=max(limit * 4, 2000))
+    visible = [
+        event
+        for event in events
+        if str(event.get("event") or "") in MASK_RESTORE_EVENTS
+    ][:limit]
     return {
-        "events": _jsonable(svc.load_audit_events(state.config, limit=limit)),
+        "events": _jsonable(visible),
         "path": str(svc.audit_log_path(state.config)),
         "download_url": "/api/audit/download",
     }
@@ -939,6 +1088,31 @@ def update_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
             raise svc.GuiError(str(exc)) from exc
     if payload.get("close_behavior") in {"background", "quit"}:
         settings["close_behavior"] = payload["close_behavior"]
+    ui_patch = payload.get("ui")
+    if isinstance(ui_patch, dict):
+        ui = dict(settings.get("ui") or {})
+        if "font_size" in ui_patch:
+            ui["font_size"] = ui_patch["font_size"]
+        if str(ui_patch.get("font_family") or "") in {"sans", "mono"}:
+            ui["font_family"] = ui_patch["font_family"]
+        settings["ui"] = desktop_settings._normalise_ui(ui)
+    prefs_patch = payload.get("preferences")
+    if isinstance(prefs_patch, dict):
+        prefs = dict(settings.get("preferences") or {})
+        for key in (
+            "language",
+            "theme",
+            "zoom",
+            "send_shortcut",
+            "composer_max_lines",
+            "history_enabled",
+            "queue_enabled",
+            "restore_failed_draft",
+            "preview_rows",
+        ):
+            if key in prefs_patch:
+                prefs[key] = prefs_patch[key]
+        settings["preferences"] = desktop_settings._normalise_preferences(prefs)
     llm_patch = payload.get("llm")
     if isinstance(llm_patch, dict):
         llm = dict(settings.get("llm") or {})
@@ -961,8 +1135,65 @@ def update_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
     return _settings_payload(state)
 
 
+def test_llm_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
+    """Test an unsaved LLM configuration without modifying the stored settings."""
+    from mgiaudit.llm_client import LLMError, test_llm_connection
+
+    llm = dict(state.settings.get("llm") or {})
+    base_url = str(
+        payload.get("base_url")
+        if payload.get("base_url") is not None
+        else (llm.get("base_url") or "")
+    ).strip().rstrip("/")
+    model = str(
+        payload.get("model")
+        if payload.get("model") is not None
+        else (llm.get("model") or "")
+    ).strip()
+    mock = (
+        bool(payload.get("mock"))
+        if "mock" in payload
+        else bool(llm.get("mock"))
+    )
+    if not base_url:
+        return {"ok": False, "message": "请填写 Base URL。"}
+    if not model:
+        return {"ok": False, "message": "请填写模型名称。"}
+    if mock:
+        return {
+            "ok": True,
+            "message": "离线 Mock 模式：无需访问外部 API，测试通过。",
+            "mock": True,
+        }
+    api_key = str(payload.get("api_key") or "").strip() or str(
+        llm.get("api_key") or ""
+    ).strip()
+    if not api_key:
+        return {"ok": False, "message": "请填写 API Key。"}
+    try:
+        timeout = float(payload.get("timeout") or llm.get("timeout") or 20.0)
+    except (TypeError, ValueError):
+        timeout = 20.0
+    timeout = max(3.0, min(timeout, 30.0))
+    try:
+        result = test_llm_connection(base_url, api_key, model, timeout=timeout)
+    except LLMError as exc:
+        return {"ok": False, "message": f"连接测试失败：{exc}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "message": f"连接测试失败：{exc}"}
+    latency_ms = int(result.get("latency_ms") or 0)
+    return {
+        "ok": True,
+        "message": f"连接成功（{latency_ms} ms），测试通过，可以保存 API 设置。",
+        "latency_ms": latency_ms,
+        "reply": str(result.get("reply") or ""),
+        "base_url": base_url,
+        "model": model,
+    }
+
+
 # ---------------------------------------------------------------------------
-# Agent: mask first, then analyze masked data, restore locally
+# Agent: answer questions; mask locally, restore inline; never save a report workbook
 # ---------------------------------------------------------------------------
 
 
@@ -992,9 +1223,9 @@ def _build_agent_llm(
             "尚未配置 LLM API Key：请在“设置 → API 连接”中填写，或启用离线 Mock 模式。"
         )
     client = OpenAICompatLLM(
-        base_url=str(llm.get("base_url") or "https://api.openai.com/v1"),
+        base_url=str(llm.get("base_url") or "https://opencode.ai/inference/go/openai/v1"),
         api_key=api_key,
-        model=str(llm.get("model") or "gpt-4o-mini"),
+        model=str(llm.get("model") or "deepseek-v4.1-flash"),
         temperature=float(llm.get("temperature", 0.2)),
         timeout=float(llm.get("timeout", 120)),
     )
@@ -1027,34 +1258,167 @@ def _to_xlsx_for_agent(
     )
 
 
+def _conversation_context(messages: list[dict[str, Any]], limit: int = 8) -> str:
+    """Compact plain-text transcript used as extra context for file analysis."""
+    lines: list[str] = []
+    for msg in messages[-limit:]:
+        role = str(msg.get("role") or "")
+        if role not in {"user", "assistant"}:
+            continue
+        content = str(msg.get("content") or "").strip()
+        if not content:
+            continue
+        label = "用户" if role == "user" else "助手"
+        lines.append(f"{label}：{content[:1200]}")
+    return "\n\n".join(lines)
+
+
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     from mgiaudit.agent import analyze as agent_analyze
     from mgiaudit.llm_client import LLMError
 
     question = str(payload.get("question") or "").strip()
     if not question:
-        raise svc.GuiError("请输入你的分析需求。")
+        raise svc.GuiError("请输入你的问题或分析需求。")
     raw_paths = payload.get("paths")
+    if raw_paths is None:
+        raw_paths = []
     if isinstance(raw_paths, str):
-        raw_paths = [raw_paths]
-    if not isinstance(raw_paths, list) or not raw_paths:
-        raise svc.GuiError("请先用 @ 引用或上传数据文件。")
-    rel = str(raw_paths[0])
-    upload = workspace_file_payload(state, rel)
+        raw_paths = [raw_paths] if raw_paths.strip() else []
+    if not isinstance(raw_paths, list):
+        raise svc.GuiError("paths 参数格式无效。")
+    paths = [str(item).strip() for item in raw_paths if str(item).strip()]
+    file_entries: list[dict[str, str]] = []
+    upload: Path | None = None
+    for rel in paths:
+        target = workspace_file_payload(state, rel)
+        if upload is None:
+            upload = target
+        file_entries.append({"path": rel, "name": target.name})
+    session_id = str(payload.get("session_id") or "").strip()
+    with state.lock:
+        if session_id:
+            session = desktop_sessions.load_session(state, session_id)
+            if session is None:
+                raise svc.GuiError("会话不存在或已被删除，请新建会话。")
+        else:
+            session = desktop_sessions.new_session()
+        history = list(session.get("messages") or [])
+
+    def _save_turn(assistant_message: dict[str, Any]) -> dict[str, Any]:
+        now = datetime.now().isoformat(timespec="seconds")  # noqa: DTZ005
+        user_message = {
+            "id": desktop_sessions.new_message_id(),
+            "role": "user",
+            "content": question,
+            "files": file_entries,
+            "created_at": now,
+        }
+        assistant_message["id"] = desktop_sessions.new_message_id()
+        assistant_message["role"] = "assistant"
+        assistant_message["created_at"] = now
+        with state.lock:
+            current = (
+                desktop_sessions.load_session(state, session["id"])
+                if session_id
+                else None
+            )
+            if current is None:
+                current = session
+            current["files"] = file_entries
+            if not current.get("messages"):
+                current["title"] = desktop_sessions.make_title(question)
+            current.setdefault("messages", []).extend([user_message, assistant_message])
+            saved = desktop_sessions.save_session(state, current)
+        return desktop_sessions.session_detail(saved)
+
+    if not paths:
+        # Pure question answering: no input file is required.
+        cfg = _agent_cfg(state, "code")
+        llm, mode, provider = _build_agent_llm(state, payload)
+        cfg["llm"]["mode"] = mode
+        desktop_jobs.set_stage("正在生成回答…")
+        desktop_jobs.checkpoint()
+        chat_messages: list[dict[str, str]] = [
+            {
+                "role": "system",
+                "content": (
+                    "你是 mgiaudit 本地数据分析助手。请用中文简洁、准确地回答用户问题；"
+                    "如果问题需要具体数据文件才能回答，请提示用户通过 @ 添加文件。"
+                ),
+            }
+        ]
+        for msg in history[-20:]:
+            role = str(msg.get("role") or "")
+            if role not in {"user", "assistant"}:
+                continue
+            if role == "assistant" and msg.get("kind") != "qa":
+                # Analysis answers were restored locally; never resend restored
+                # data values to the cloud in a later text-only turn.
+                chat_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": "（此前已根据输入文件回答过问题。）",
+                    }
+                )
+                continue
+            content = str(msg.get("content") or "").strip()
+            if content:
+                chat_messages.append({"role": role, "content": content[:4000]})
+        chat_messages.append({"role": "user", "content": question})
+        try:
+            answer = llm.chat(chat_messages)
+        except LLMError as exc:
+            raise svc.GuiError(f"回答失败：{exc}") from exc
+        except Exception as exc:  # noqa: BLE001
+            raise svc.GuiError(f"回答失败：{exc}") from exc
+        desktop_jobs.checkpoint()
+        answer = str(answer or "").strip()
+        if not answer:
+            raise svc.GuiError("模型未返回回答内容。")
+        llm_settings = state.settings.get("llm") or {}
+        model_name = str(
+            llm_settings.get("model")
+            or ("MockLLM" if provider == "mock" else "")
+        )
+        qa_meta = {
+            "provider": provider,
+            "model": model_name,
+            "mode": mode,
+        }
+        desktop_jobs.checkpoint()
+        assistant_message = {
+            "kind": "qa",
+            "content": answer,
+            "qa": qa_meta,
+            "analysis": None,
+            "masked": None,
+        }
+        detail = _save_turn(assistant_message)
+        return {
+            "kind": "qa",
+            "masked": None,
+            "qa": {"answer": answer, **qa_meta},
+            "analysis": {
+                "mode": mode,
+                "provider": provider,
+                "model": model_name,
+                "report_name": "",
+                "report_path": "",
+                "download_url": "",
+                "narratives": {},
+                "sheets": {},
+                "result_preview": None,
+                "errors": [],
+            },
+            "session_id": detail["id"],
+            "session": detail,
+        }
+
+    assert upload is not None
     xlsx_bytes, filename, _unused = _to_xlsx_for_agent(state, upload)
-    stem = Path(filename).stem
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    cfg = _agent_cfg(state, "code")
-    llm, mode, provider = _build_agent_llm(state, payload)
-    cfg["llm"]["mode"] = mode
-
-    import tempfile
-
-    with tempfile.TemporaryDirectory(prefix="mgiaudit-agent-") as tmp:
-        tmp_dir = Path(tmp)
-        work_path = tmp_dir / filename
-        work_path.write_bytes(xlsx_bytes)
-        # Step 1: mask first (default / workspace policy), saving masked copy + vault.
+    masked_payload: dict[str, Any] | None = None
+    if bool(payload.get("mask_first")):
         infos = svc.inspect_workbook(
             xlsx_bytes, filename, state.config, include_samples=False
         )
@@ -1070,65 +1434,109 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
         masked_name, masked_rel = _write_download(
             state, masked_artifact.output_name, masked_artifact.content
         )
-        # Step 2: analysis using masked data (agent masks internally before any LLM call).
-        report_name = f"{stem}_分析报告_{stamp}.xlsx"
-        report_path = state.layout["downloads"] / report_name
-        vault_path = (
-            state.layout["analysis"] / f"vault_{stamp}_{secrets.token_hex(2)}.enc"
-        )
-        key_path = state.layout["keys"] / "master.key"
+        masked_payload = {
+            "run_id": masked_artifact.run_id,
+            "output_name": masked_name,
+            "saved_path": masked_rel,
+            "download_url": _workspace_file_url(masked_rel, download=True),
+            "summary": masked_artifact.summary,
+        }
+    cfg = _agent_cfg(state, "code")
+    cfg["audit"] = {**(cfg.get("audit") or {}), "enabled": False}
+    llm, mode, provider = _build_agent_llm(state, payload)
+    cfg["llm"]["mode"] = mode
+    context = _conversation_context(history)
+    agent_question = (
+        "以下为本会话此前的对话记录（供理解上下文）：\n"
+        + context
+        + "\n\n当前用户问题："
+        + question
+        if context
+        else question
+    )
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="mgiaudit-llm-") as tmp:
+        tmp_dir = Path(tmp)
+        work_path = tmp_dir / filename
+        work_path.write_bytes(xlsx_bytes)
+        # agent.analyze requires report/vault paths, but the LLM module only
+        # returns chat answers. Keep all scratch artifacts inside this temp dir
+        # and discard them; never write a *_分析报告_*.xlsx into the workspace.
+        scratch_report = tmp_dir / "answer.xlsx"
+        scratch_vault = tmp_dir / "vault.enc"
+        scratch_key = tmp_dir / "master.key"
+        desktop_jobs.set_stage("正在根据文件回答…")
+        desktop_jobs.checkpoint()
         try:
             result = agent_analyze(
                 excel_path=work_path,
-                question=question,
+                question=agent_question,
                 cfg=cfg,
                 llm=llm,
                 sheets=payload.get("sheets") or "all",
-                out_path=report_path,
-                vault_path=vault_path,
-                key_path=key_path,
-                audit_log=cfg.get("audit", {}).get("log_file"),
+                out_path=scratch_report,
+                vault_path=scratch_vault,
+                key_path=scratch_key,
+                audit_log=None,
             )
         except (LLMError, RuntimeError, ValueError) as exc:
-            raise svc.GuiError(f"分析失败：{exc}") from exc
-        report_rel = report_path.relative_to(state.layout["root"]).as_posix()
+            raise svc.GuiError(f"回答失败：{exc}") from exc
+        desktop_jobs.checkpoint()
         result_df = result.get("result")
         preview = (
             frame_preview(result_df, limit=20)
             if isinstance(result_df, pd.DataFrame) and not result_df.empty
             else None
         )
-        return {
-            "masked": {
-                "run_id": masked_artifact.run_id,
-                "output_name": masked_name,
-                "saved_path": masked_rel,
-                "download_url": _workspace_file_url(masked_rel, download=True),
-                "summary": masked_artifact.summary,
+        narratives = result.get("narratives") or {}
+        answer = "\n\n".join(
+            str(text).strip() for text in narratives.values() if str(text).strip()
+        )
+        if not answer and preview:
+            columns = preview.get("columns") or []
+            lines = ["  |  ".join(str(c) for c in columns)]
+            for row_values in (preview.get("rows") or [])[:8]:
+                lines.append("  |  ".join(str(cell) for cell in row_values))
+            answer = "\n".join(lines).strip()
+        if not answer:
+            answer = "已根据输入文件完成回答。"
+        model_name = str(
+            (state.settings.get("llm") or {}).get("model") or "MockLLM"
+        )
+        analysis_payload = {
+            "mode": mode,
+            "provider": provider,
+            "model": model_name,
+            "narratives": narratives,
+            "sheets": {
+                name: {
+                    "warnings": info.get("warnings", []),
+                    "llm_mode": info.get("llm_mode", "code"),
+                }
+                for name, info in (result.get("sheets") or {}).items()
             },
-            "analysis": {
-                "mode": mode,
-                "provider": provider,
-                "model": str(
-                    (state.settings.get("llm") or {}).get("model") or "MockLLM"
-                ),
-                "report_name": report_name,
-                "report_path": report_rel,
-                "download_url": _workspace_file_url(report_rel, download=True),
-                "narratives": result.get("narratives") or {},
-                "sheets": {
-                    name: {
-                        "warnings": info.get("warnings", []),
-                        "llm_mode": info.get("llm_mode", "code"),
-                    }
-                    for name, info in (result.get("sheets") or {}).items()
-                },
-                "result_preview": preview,
-                "errors": result.get("errors") or [],
-            },
-            "file_url": _workspace_file_url(report_rel, download=True),
+            "result_preview": preview,
+            "errors": result.get("errors") or [],
         }
-
+        assistant_message = {
+            "kind": "analysis",
+            "content": answer,
+            "analysis": analysis_payload,
+            "masked": masked_payload,
+            "qa": None,
+            "question": question,
+        }
+        desktop_jobs.checkpoint()
+        detail = _save_turn(assistant_message)
+        return {
+            "kind": "analysis",
+            "masked": masked_payload,
+            "analysis": analysis_payload,
+            "session_id": detail["id"],
+            "session": detail,
+        }
 
 # ---------------------------------------------------------------------------
 # HTTP server
@@ -1258,6 +1666,18 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/settings":
                 self._json(200, {"settings": _settings_payload(state)})
+                return
+            if path == "/api/sessions":
+                self._json(200, {"sessions": desktop_sessions.list_sessions(state)})
+                return
+            session_match = re.fullmatch(r"/api/sessions/([^/]+)", path)
+            if session_match:
+                sid = urllib.parse.unquote(session_match.group(1))
+                session = desktop_sessions.load_session(state, sid)
+                if session is None:
+                    self._error(404, "会话不存在或已被删除。")
+                    return
+                self._json(200, {"session": desktop_sessions.session_detail(session)})
                 return
             if path == "/api/runs":
                 self._json(200, {"runs": [_run_payload(r) for r in svc.list_runs()]})
@@ -1468,14 +1888,31 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 svc.save_gui_policy(svc.default_gui_policy(), state.config)
                 self._json(200, policy_payload(state))
                 return
+            if path == "/api/llm/test":
+                self._json(200, test_llm_settings(state, self._read_json()))
+                return
             if path == "/api/settings":
                 self._json(200, {"settings": update_settings(state, self._read_json())})
+                return
+            if path == "/api/sessions/delete":
+                payload = self._read_json()
+                sid = str(payload.get("id") or "").strip()
+                if not desktop_sessions.delete_session(state, sid):
+                    raise svc.GuiError("会话不存在或已被删除。")
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "id": sid,
+                        "sessions": desktop_sessions.list_sessions(state),
+                    },
+                )
                 return
             if path == "/api/agent/run":
                 self._json(
                     200,
                     self._run_job(
-                        "正在先脱敏，再分析…",
+                        "正在处理分析任务…",
                         agent_run,
                         state,
                         self._read_json(),
@@ -1485,6 +1922,31 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/shutdown":
                 self._json(200, {"ok": True, "pid": os.getpid()})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            if path == "/api/workspace/reveal":
+                payload = self._read_json()
+                self._json(
+                    200,
+                    reveal_workspace_file(state, str(payload.get("path") or "")),
+                )
+                return
+            if path == "/api/workspace/delete":
+                payload = self._read_json()
+                self._json(
+                    200,
+                    delete_workspace_file(state, str(payload.get("path") or "")),
+                )
+                return
+            if path == "/api/workspace/rename":
+                payload = self._read_json()
+                self._json(
+                    200,
+                    rename_workspace_file(
+                        state,
+                        str(payload.get("path") or ""),
+                        str(payload.get("new_name") or ""),
+                    ),
+                )
                 return
             if path == "/api/workspace/upload":
                 data = self._read_body(MAX_UPLOAD_BYTES)

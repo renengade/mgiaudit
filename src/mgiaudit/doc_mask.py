@@ -384,14 +384,16 @@ def _draw_fitted_text(page: Any, rect: Any, text: str) -> None:
     )
 
 
-def inspect_pdf(data: bytes) -> dict[str, Any]:
+def inspect_pdf(data: bytes, include_page_texts: bool = False) -> dict[str, Any]:
     doc = _open_pdf(data)
     segments: list[dict[str, Any]] = []
     texts: list[str] = []
+    page_texts: list[tuple[int, str]] = []
     try:
         for page_idx, page in enumerate(doc, 1):
             text = page.get_text("text")
             texts.append(text)
+            page_texts.append((page_idx, text))
             cleaned = text.strip()
             if cleaned:
                 segments.append(
@@ -404,13 +406,16 @@ def inspect_pdf(data: bytes) -> dict[str, Any]:
     finally:
         doc.close()
     full_text = "\n".join(texts)
-    return {
+    info = {
         "file_type": "pdf",
         "segments": segments,
         "segment_count": len(segments),
         "text": full_text,
         "candidates": _auto_candidates(full_text),
     }
+    if include_page_texts:
+        info["_page_texts"] = page_texts
+    return info
 
 
 def _field_matches(
@@ -617,11 +622,13 @@ def restore_pdf(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def inspect_document(data: bytes, file_type: str) -> dict[str, Any]:
+def inspect_document(
+    data: bytes, file_type: str, include_page_texts: bool = False
+) -> dict[str, Any]:
     if file_type == "word":
         return inspect_docx(data)
     if file_type == "pdf":
-        return inspect_pdf(data)
+        return inspect_pdf(data, include_page_texts=include_page_texts)
     raise RuntimeError(f"暂不支持该文档类型：{file_type}")
 
 

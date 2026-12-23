@@ -10,9 +10,21 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_WORKSPACE = Path.home() / "mgiaudit-workspace"
+DEFAULT_UI = {"font_size": 13.5, "font_family": "sans"}
+DEFAULT_PREFERENCES = {
+    "language": "zh",
+    "theme": "everforest",
+    "zoom": 1.0,
+    "send_shortcut": "enter",
+    "composer_max_lines": 8,
+    "history_enabled": True,
+    "queue_enabled": True,
+    "restore_failed_draft": True,
+    "preview_rows": 6,
+}
 DEFAULT_LLM = {
-    "base_url": "https://api.deepseek.com/v1",
-    "model": "deepseek-chat",
+    "base_url": "https://opencode.ai/inference/go/openai/v1",
+    "model": "deepseek-v4.1-flash",
     "api_key": "",
     "temperature": 0.2,
     "timeout": 120.0,
@@ -49,6 +61,8 @@ def default_settings() -> dict[str, Any]:
         "version": 1,
         "workspace_dir": str(DEFAULT_WORKSPACE),
         "close_behavior": "background",  # background | quit
+        "ui": dict(DEFAULT_UI),
+        "preferences": dict(DEFAULT_PREFERENCES),
         "llm": dict(DEFAULT_LLM),
     }
 
@@ -67,6 +81,10 @@ def load_settings() -> dict[str, Any]:
         settings["workspace_dir"] = raw["workspace_dir"].strip()
     if raw.get("close_behavior") in {"background", "quit"}:
         settings["close_behavior"] = raw["close_behavior"]
+    settings["ui"] = _normalise_ui(raw.get("ui") if isinstance(raw.get("ui"), dict) else {})
+    settings["preferences"] = _normalise_preferences(
+        raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
+    )
     llm = dict(DEFAULT_LLM)
     if isinstance(raw.get("llm"), dict):
         for key in DEFAULT_LLM:
@@ -74,6 +92,62 @@ def load_settings() -> dict[str, Any]:
                 llm[key] = raw["llm"][key]
     settings["llm"] = _normalise_llm(llm)
     return settings
+
+
+def _normalise_ui(raw: dict[str, Any]) -> dict[str, Any]:
+    default_size = float(DEFAULT_UI["font_size"])
+    try:
+        size = float(raw.get("font_size", default_size))
+    except (TypeError, ValueError):
+        size = default_size
+    if not (11.0 <= size <= 20.0):
+        size = default_size
+    family = str(raw.get("font_family") or DEFAULT_UI["font_family"]).lower()
+    if family not in {"sans", "mono"}:
+        family = "sans"
+    return {"font_size": round(size, 2), "font_family": family}
+
+
+def _normalise_preferences(raw: dict[str, Any]) -> dict[str, Any]:
+    def _bool(key: str) -> bool:
+        value = raw.get(key, DEFAULT_PREFERENCES[key])
+        return value if isinstance(value, bool) else bool(DEFAULT_PREFERENCES[key])
+
+    def _clamped_int(key: str, low: int, high: int) -> int:
+        try:
+            value = int(raw.get(key, DEFAULT_PREFERENCES[key]))
+        except (TypeError, ValueError):
+            value = int(DEFAULT_PREFERENCES[key])
+        return max(low, min(high, value))
+
+    language = str(raw.get("language") or DEFAULT_PREFERENCES["language"]).lower()
+    if language not in {"zh", "en"}:
+        language = "zh"
+    theme = str(raw.get("theme") or DEFAULT_PREFERENCES["theme"]).lower()
+    if theme not in {"everforest", "opencode", "light"}:
+        theme = "everforest"
+    try:
+        zoom = float(raw.get("zoom", DEFAULT_PREFERENCES["zoom"]))
+    except (TypeError, ValueError):
+        zoom = float(DEFAULT_PREFERENCES["zoom"])
+    if not (0.8 <= zoom <= 1.5):
+        zoom = float(DEFAULT_PREFERENCES["zoom"])
+    send_shortcut = str(
+        raw.get("send_shortcut") or DEFAULT_PREFERENCES["send_shortcut"]
+    ).lower()
+    if send_shortcut not in {"enter", "ctrl_enter"}:
+        send_shortcut = "enter"
+    return {
+        "language": language,
+        "theme": theme,
+        "zoom": round(zoom, 2),
+        "send_shortcut": send_shortcut,
+        "composer_max_lines": _clamped_int("composer_max_lines", 2, 16),
+        "history_enabled": _bool("history_enabled"),
+        "queue_enabled": _bool("queue_enabled"),
+        "restore_failed_draft": _bool("restore_failed_draft"),
+        "preview_rows": _clamped_int("preview_rows", 2, 20),
+    }
 
 
 def _normalise_llm(raw: dict[str, Any]) -> dict[str, Any]:
@@ -103,6 +177,8 @@ def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "close_behavior": settings.get("close_behavior")
         if settings.get("close_behavior") in {"background", "quit"}
         else "background",
+        "ui": _normalise_ui(settings.get("ui") or {}),
+        "preferences": _normalise_preferences(settings.get("preferences") or {}),
         "llm": _normalise_llm(settings.get("llm") or {}),
     }
     path = settings_path()
@@ -130,6 +206,12 @@ def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     return {
         "workspace_dir": str(settings.get("workspace_dir") or DEFAULT_WORKSPACE),
         "close_behavior": settings.get("close_behavior", "background"),
+        "ui": _normalise_ui(settings.get("ui") if isinstance(settings.get("ui"), dict) else {}),
+        "preferences": _normalise_preferences(
+            settings.get("preferences")
+            if isinstance(settings.get("preferences"), dict)
+            else {}
+        ),
         "llm": llm,
     }
 
@@ -163,6 +245,7 @@ def workspace_layout(workspace_dir: str | Path) -> dict[str, Path]:
         "runs": root / "runs",
         "keys": root / "keys",
         "analysis": root / "analysis",
+        "sessions": root / "sessions",
     }
     for path in dirs.values():
         path.mkdir(parents=True, exist_ok=True)

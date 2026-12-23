@@ -325,6 +325,16 @@ def test_policy_audit_and_workspace_settings(desktop_server):
     status, _h, raw = _request(base, "/api/audit?limit=50")
     audit = json.loads(raw.decode())
     assert status == 200 and any(e.get("event") == "gui_mask" for e in audit["events"])
+    assert "runs" not in audit
+    assert all(
+        e.get("event") in {"gui_mask", "gui_restore", "gui_restore_processed"}
+        for e in audit["events"]
+    )
+    # Non mask/restore events stay in the raw log but are not shown in the settings page.
+    desktop_app.svc.record_gui_audit(_state.config, "gui_run_delete", run_id="hidden")
+    status, _h, raw = _request(base, "/api/audit?limit=50")
+    filtered = json.loads(raw.decode())["events"]
+    assert all(e.get("event") != "gui_run_delete" for e in filtered)
     status, _h, audit_bytes = _request(base, "/api/audit/download")
     assert status == 200 and b"gui_mask" in audit_bytes
 
@@ -338,6 +348,18 @@ def test_policy_audit_and_workspace_settings(desktop_server):
             {
                 "workspace_dir": str(workspace2),
                 "close_behavior": "quit",
+                "ui": {"font_size": 15.5, "font_family": "mono"},
+                "preferences": {
+                    "language": "en",
+                    "theme": "opencode",
+                    "zoom": 1.15,
+                    "send_shortcut": "ctrl_enter",
+                    "composer_max_lines": 12,
+                    "history_enabled": False,
+                    "queue_enabled": False,
+                    "restore_failed_draft": False,
+                    "preview_rows": 9,
+                },
                 "llm": {
                     "base_url": "https://api.deepseek.com/v1",
                     "model": "deepseek-chat",
@@ -353,12 +375,27 @@ def test_policy_audit_and_workspace_settings(desktop_server):
     assert status == 200, updated
     assert updated["workspace_dir"] == str(workspace2)
     assert updated["close_behavior"] == "quit"
+    assert updated["ui"] == {"font_size": 15.5, "font_family": "mono"}
+    assert updated["preferences"] == {
+        "language": "en",
+        "theme": "opencode",
+        "zoom": 1.15,
+        "send_shortcut": "ctrl_enter",
+        "composer_max_lines": 12,
+        "history_enabled": False,
+        "queue_enabled": False,
+        "restore_failed_draft": False,
+        "preview_rows": 9,
+    }
     assert updated["llm"]["has_api_key"] is True
     assert "api_key" not in updated["llm"]
     assert updated["llm"]["model"] == "deepseek-chat"
     saved = json.loads((home / "settings.json").read_text(encoding="utf-8"))
     assert saved["llm"]["api_key"] == "sk-test-secret"
     assert saved["close_behavior"] == "quit"
+    assert saved["ui"] == {"font_size": 15.5, "font_family": "mono"}
+    assert saved["preferences"]["theme"] == "opencode"
+    assert saved["preferences"]["zoom"] == 1.15
     assert (workspace2 / "runs").is_dir() and (workspace2 / "downloads").is_dir()
     # New runs go to the new workspace; old workspace runs are no longer listed.
     status, _h, raw = _request(base, "/api/runs")
@@ -479,6 +516,7 @@ def test_agent_masks_first_then_analyzes_with_mock(desktop_server):
                 "question": "按部门汇总金额",
                 "mock": True,
                 "mode": "code",
+                "mask_first": True,
             },
             ensure_ascii=False,
         ).encode(),
@@ -493,8 +531,9 @@ def test_agent_masks_first_then_analyzes_with_mock(desktop_server):
     assert analysis["mode"] == "code" and analysis["provider"] == "mock"
     assert analysis["narratives"]
     assert analysis["result_preview"]["columns"]
-    assert analysis["report_path"].startswith("downloads/")
-    assert (workspace / analysis["report_path"]).is_file()
+    assert not analysis.get("report_path")
+    assert not analysis.get("report_name")
+    assert not list(workspace.rglob("*分析报告*"))
     assert not any(
         "⟦T:" in str(cell) for row in analysis["result_preview"]["rows"] for cell in row
     )
@@ -502,16 +541,70 @@ def test_agent_masks_first_then_analyzes_with_mock(desktop_server):
     status, _h, raw = _request(base, "/api/workspace/files")
     files = json.loads(raw.decode())["files"]
     assert any(item["kind"] == "masked" for item in files)
-    assert any(item["kind"] == "report" for item in files)
+    assert not any(item["kind"] == "report" for item in files)
 
     status, _h, raw = _request(
         base,
         "/api/agent/run",
         method="POST",
-        data=json.dumps({"paths": [], "question": "q", "mock": True}).encode(),
+        data=json.dumps(
+            {"paths": [], "question": "请介绍一下 mgiaudit", "mock": True}
+        ).encode(),
         headers={"Content-Type": "application/json"},
     )
-    assert status == 400
+    assert status == 200, raw.decode()
+    qa = json.loads(raw.decode())
+    assert qa["kind"] == "qa" and qa["masked"] is None
+    assert qa["qa"]["provider"] == "mock"
+    assert qa["qa"]["answer"]
+    assert qa["analysis"]["report_path"] == ""
+    assert qa["session"]["messages"][-1]["kind"] == "qa"
+    assert qa["session"]["messages"][-1]["analysis"] is None
+
+
+def test_agent_direct_analysis_skips_premask_by_default(desktop_server):
+    base, _state, workspace, _home = desktop_server
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/upload",
+        method="POST",
+        data=_xlsx_bytes(),
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("已脱敏数据_masked.xlsx"),
+        },
+    )
+    uploaded = json.loads(raw.decode())
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "paths": [uploaded["path"]],
+                "question": "按部门汇总金额",
+                "mock": True,
+                "mode": "code",
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    result = json.loads(raw.decode())
+    assert status == 200, result
+    # Default mode analyses the current (possibly already masked) file directly
+    # without generating another masked workbook copy.
+    assert result["masked"] is None
+    analysis = result["analysis"]
+    assert not analysis.get("report_path")
+    assert not analysis.get("report_name")
+    assert not list(workspace.rglob("*分析报告*"))
+    assert analysis["narratives"]
+    assert analysis["result_preview"]["columns"]
+    status, _h, raw = _request(base, "/api/workspace/files")
+    files = json.loads(raw.decode())["files"]
+    assert not any(item["kind"] == "masked" for item in files)
+    assert not any(item["kind"] == "report" for item in files)
 
 
 def test_settings_module_roundtrip(tmp_path, monkeypatch):
@@ -519,14 +612,81 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     settings = desktop_settings.load_settings()
     assert settings["close_behavior"] == "background"
     assert settings["llm"]["mode"] == "code"
+    assert settings["ui"] == {"font_size": 13.5, "font_family": "sans"}
+    assert settings["preferences"] == {
+        "language": "zh",
+        "theme": "everforest",
+        "zoom": 1.0,
+        "send_shortcut": "enter",
+        "composer_max_lines": 8,
+        "history_enabled": True,
+        "queue_enabled": True,
+        "restore_failed_draft": True,
+        "preview_rows": 6,
+    }
     settings["close_behavior"] = "quit"
+    settings["ui"]["font_size"] = 16.0
+    settings["ui"]["font_family"] = "mono"
+    settings["preferences"]["language"] = "en"
+    settings["preferences"]["theme"] = "light"
+    settings["preferences"]["zoom"] = 1.25
+    settings["preferences"]["send_shortcut"] = "ctrl_enter"
+    settings["preferences"]["composer_max_lines"] = 10
+    settings["preferences"]["history_enabled"] = False
+    settings["preferences"]["queue_enabled"] = False
+    settings["preferences"]["restore_failed_draft"] = False
+    settings["preferences"]["preview_rows"] = 10
     settings["llm"]["api_key"] = "sk-secret"
     settings["llm"]["model"] = "deepseek-chat"
     saved = desktop_settings.save_settings(settings)
     loaded = desktop_settings.load_settings()
     assert loaded["close_behavior"] == "quit"
+    assert loaded["ui"] == {"font_size": 16.0, "font_family": "mono"}
+    assert loaded["preferences"] == {
+        "language": "en",
+        "theme": "light",
+        "zoom": 1.25,
+        "send_shortcut": "ctrl_enter",
+        "composer_max_lines": 10,
+        "history_enabled": False,
+        "queue_enabled": False,
+        "restore_failed_draft": False,
+        "preview_rows": 10,
+    }
     assert loaded["llm"]["api_key"] == "sk-secret"
+    normalized = desktop_settings.save_settings(
+        {
+            **loaded,
+            "ui": {"font_size": 999, "font_family": "serif"},
+            "preferences": {
+                "language": "xx",
+                "theme": "neon",
+                "zoom": 9.0,
+                "send_shortcut": "space",
+                "composer_max_lines": 99,
+                "history_enabled": "not-bool",
+                "queue_enabled": None,
+                "restore_failed_draft": 0,
+                "preview_rows": 0,
+            },
+        }
+    )
+    assert normalized["ui"] == {"font_size": 13.5, "font_family": "sans"}
+    assert normalized["preferences"] == {
+        "language": "zh",
+        "theme": "everforest",
+        "zoom": 1.0,
+        "send_shortcut": "enter",
+        "composer_max_lines": 16,
+        "history_enabled": True,
+        "queue_enabled": True,
+        "restore_failed_draft": True,
+        "preview_rows": 2,
+    }
     public = desktop_settings.public_settings(saved)
+    assert public["ui"] == {"font_size": 16.0, "font_family": "mono"}
+    assert public["preferences"]["language"] == "en"
+    assert public["preferences"]["theme"] == "light"
     assert public["llm"]["has_api_key"] is True and "api_key" not in public["llm"]
     assert oct((tmp_path / "home" / "settings.json").stat().st_mode & 0o777) == "0o600"
     workspace = tmp_path / "ws"
@@ -534,4 +694,287 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     assert path == workspace.resolve()
     layout = desktop_settings.apply_workspace({"workspace_dir": str(workspace)})
     assert layout["downloads"] == workspace.resolve() / "downloads"
+    assert layout["sessions"].is_dir()
     assert layout["uploads"].is_dir() and layout["keys"].is_dir()
+
+
+def test_workspace_file_actions_and_llm_connection_test(desktop_server, monkeypatch):
+    base, _state, workspace, _home = desktop_server
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/upload",
+        method="POST",
+        data=b"abc",
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("待整理.txt"),
+        },
+    )
+    uploaded = json.loads(raw.decode())
+    rel = uploaded["path"]
+    assert status == 200 and rel.startswith("uploads/")
+
+    monkeypatch.setenv("MGIAUDIT_DISABLE_OPEN", "1")
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/reveal",
+        method="POST",
+        data=json.dumps({"path": rel}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    revealed = json.loads(raw.decode())
+    assert status == 200 and revealed["ok"] is True and revealed["opened"] is False
+
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/rename",
+        method="POST",
+        data=json.dumps({"path": rel, "new_name": "已整理.txt"}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    renamed = json.loads(raw.decode())
+    assert status == 200 and renamed["name"] == "已整理.txt"
+    assert (workspace / renamed["path"]).is_file()
+    assert not (workspace / rel).exists()
+
+    for bad_name in ("../逃逸.txt", "a/b.txt", "", "bad:name.txt", "trail."):
+        status, _h, raw = _request(
+            base,
+            "/api/workspace/rename",
+            method="POST",
+            data=json.dumps({"path": renamed["path"], "new_name": bad_name}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 400
+
+    # Omitting the extension keeps the original suffix.
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/rename",
+        method="POST",
+        data=json.dumps({"path": renamed["path"], "new_name": "纯文件名"}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    renamed = json.loads(raw.decode())
+    assert status == 200 and renamed["name"] == "纯文件名.txt"
+    assert (workspace / renamed["path"]).is_file()
+
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/delete",
+        method="POST",
+        data=json.dumps({"path": renamed["path"]}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    deleted = json.loads(raw.decode())
+    assert status == 200 and deleted["ok"] is True
+    assert not (workspace / renamed["path"]).exists()
+
+    # Paths outside uploads/downloads cannot be mutated through the file menu API.
+    (workspace / "keys").mkdir(parents=True, exist_ok=True)
+    (workspace / "keys" / "keep.txt").write_text("protected", encoding="utf-8")
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/delete",
+        method="POST",
+        data=json.dumps({"path": "keys/keep.txt"}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 400 and (workspace / "keys" / "keep.txt").is_file()
+
+    # LLM connection test: mock mode passes without network.
+    status, _h, raw = _request(
+        base,
+        "/api/llm/test",
+        method="POST",
+        data=json.dumps(
+            {"base_url": "https://example.invalid/v1", "model": "m", "mock": True}
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    mock_result = json.loads(raw.decode())
+    assert status == 200 and mock_result["ok"] is True
+
+    # Non-mock without a key reports a friendly failure instead of saving.
+    status, _h, raw = _request(
+        base,
+        "/api/llm/test",
+        method="POST",
+        data=json.dumps(
+            {"base_url": "https://example.invalid/v1", "model": "m", "mock": False}
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    no_key = json.loads(raw.decode())
+    assert status == 200 and no_key["ok"] is False and "API Key" in no_key["message"]
+
+    import mgiaudit.llm_client as llm_client
+
+    calls = {}
+
+    def fake_test(base_url, api_key, model, timeout=20.0):
+        calls.update(base_url=base_url, api_key=api_key, model=model, timeout=timeout)
+        return {"latency_ms": 12, "reply": "OK"}
+
+    monkeypatch.setattr(llm_client, "test_llm_connection", fake_test)
+    status, _h, raw = _request(
+        base,
+        "/api/llm/test",
+        method="POST",
+        data=json.dumps(
+            {
+                "base_url": "https://opencode.ai/inference/go/openai/v1",
+                "model": "deepseek-v4.1-flash",
+                "api_key": "sk-test",
+                "timeout": 15,
+                "mock": False,
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    passed = json.loads(raw.decode())
+    assert status == 200 and passed["ok"] is True and "12 ms" in passed["message"]
+    assert calls == {
+        "base_url": "https://opencode.ai/inference/go/openai/v1",
+        "api_key": "sk-test",
+        "model": "deepseek-v4.1-flash",
+        "timeout": 15.0,
+    }
+
+
+def test_opencode_connection_headers_and_probe(monkeypatch):
+    from mgiaudit import llm_client
+
+    headers = llm_client._connection_headers(
+        "https://opencode.ai/inference/go/openai/v1", "sk-test"
+    )
+    assert headers["Authorization"] == "Bearer sk-test"
+    assert headers["User-Agent"].startswith("mgiaudit/")
+    assert headers["x-opencode-session"]
+    again = llm_client._connection_headers(
+        "https://opencode.ai/inference/go/openai/v1", "sk-test"
+    )
+    assert again["x-opencode-session"] == headers["x-opencode-session"]
+
+    other = llm_client._connection_headers("https://example.com/v1", "sk-test")
+    assert "x-opencode-session" not in other
+
+    captured = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {"choices": [{"message": {"content": "OK"}}]}
+            ).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["headers"] = dict(request.header_items())
+        captured["payload"] = json.loads(request.data.decode("utf-8"))
+        return FakeResponse()
+
+    monkeypatch.setattr(llm_client.urllib.request, "urlopen", fake_urlopen)
+    result = llm_client.test_llm_connection(
+        "https://opencode.ai/inference/go/openai/v1", "sk-test", "deepseek-v4.1-flash"
+    )
+    assert result["reply"] == "OK"
+    assert isinstance(result["latency_ms"], int)
+    assert captured["url"].endswith("/chat/completions")
+    assert captured["payload"]["model"] == "deepseek-v4.1-flash"
+    assert any(k.lower() == "x-opencode-session" for k in captured["headers"])
+
+
+def test_agent_sessions_persist_multi_turn_and_delete(desktop_server):
+    base, _state, workspace, _home = desktop_server
+    status, _h, raw = _request(
+        base,
+        "/api/workspace/upload",
+        method="POST",
+        data=_xlsx_bytes(),
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("会话数据.xlsx"),
+        },
+    )
+    uploaded = json.loads(raw.decode())
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "paths": [uploaded["path"]],
+                "question": "按部门汇总金额",
+                "mock": True,
+                "mode": "code",
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    first = json.loads(raw.decode())
+    assert status == 200, first
+    session_id = first["session_id"]
+    assert session_id.startswith("ses_")
+    assert first["session"]["title"] == "按部门汇总金额"
+    assert len(first["session"]["messages"]) == 2
+    assert first["session"]["messages"][0]["role"] == "user"
+    assert first["session"]["messages"][0]["files"][0]["path"].endswith("会话数据.xlsx")
+    assert first["session"]["messages"][1]["kind"] == "analysis"
+    assert not first["session"]["messages"][1]["analysis"].get("report_path")
+    assert not list(workspace.rglob("*分析报告*"))
+    session_file = workspace / "sessions" / f"{session_id}.json"
+    assert session_file.is_file()
+
+    # Follow-up turn in the same interactive session keeps the full transcript.
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "paths": [],
+                "question": "再解释一下上面的结论",
+                "mock": True,
+                "mode": "code",
+                "session_id": session_id,
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    second = json.loads(raw.decode())
+    assert status == 200, second
+    assert second["session_id"] == session_id
+    assert second["kind"] == "qa"
+    assert len(second["session"]["messages"]) == 4
+    assert second["session"]["title"] == "按部门汇总金额"
+    assert second["session"]["files"] == []
+
+    status, _h, raw = _request(base, "/api/sessions")
+    listed = json.loads(raw.decode())["sessions"]
+    assert [item["id"] for item in listed] == [session_id]
+    assert listed[0]["message_count"] == 4
+
+    status, _h, raw = _request(base, f"/api/sessions/{session_id}")
+    detail = json.loads(raw.decode())["session"]
+    assert status == 200 and len(detail["messages"]) == 4
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/delete",
+        method="POST",
+        data=json.dumps({"id": session_id}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    deleted = json.loads(raw.decode())
+    assert status == 200 and deleted["sessions"] == []
+    assert not session_file.exists()
+    status, _h, raw = _request(base, f"/api/sessions/{session_id}")
+    assert status == 404

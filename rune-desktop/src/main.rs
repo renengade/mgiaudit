@@ -7,19 +7,30 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    App, AppHandle, AppSpec, Color, Curve, Cursor, Cx, Easing, El, Icon, Key, KeyEvent, Live,
-    ScrollSpec, Shape, Spring, TextEdit, TextStyle, Transition,
-    Tx, canvas_with, col, el, icon, row, spacer, text, text_input,
+    Align, App, AppHandle, AppSpec, Color, Curve, Cursor, Cx, Easing, El, Icon, Key, KeyEvent,
+    Live, LiveRev, Phase, ScrollSpec, Side, Spring, TextEdit, TextStyle, Transition, Tx,
+    auto_grow, canvas_with, canvas_with_live, col, el, icon, row, spacer, text, text_input,
 };
 use rune_theme_opencode::{FAMILIES as OC_FAMILIES, FONTS as OC_FONTS, icons as ic};
 use serde_json::{Value, json};
+
+mod session_runtime;
+mod wordmark;
+
+use session_runtime::{
+    COMPOSER_MAX_LINES, COMPOSER_MIN_LINES, PromptHistory, QueuedPrompt, RunPhase, TaskDraft,
+    arrow_up, is_stop_shortcut, push_unique_file,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
@@ -31,21 +42,33 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [(Page, &'static str, &'static str); 5] = [
-        (Page::Task, "新建", "Agent"),
-        (Page::Mask, "脱敏", "Mask"),
-        (Page::Restore, "还原", "Restore"),
-        (Page::Files, "下载", "Files"),
-        (Page::Settings, "设置", "Settings"),
-    ];
-
     fn labels(self) -> (&'static str, &'static str) {
-        Self::ALL
-            .into_iter()
-            .find(|(p, _, _)| *p == self)
-            .map(|(_, a, b)| (a, b))
-            .unwrap_or(("", ""))
+        if ui_language_en() {
+            match self {
+                Page::Task => ("LLM", "LLM"),
+                Page::Mask => ("Mask", "Mask"),
+                Page::Restore => ("Restore", "Restore"),
+                Page::Files => ("Downloads", "Files"),
+                Page::Settings => ("Settings", "Settings"),
+            }
+        } else {
+            match self {
+                Page::Task => ("LLM", "LLM"),
+                Page::Mask => ("脱敏", "Mask"),
+                Page::Restore => ("还原", "Restore"),
+                Page::Files => ("下载", "Files"),
+                Page::Settings => ("设置", "Settings"),
+            }
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsSection {
+    Workspace,
+    Api,
+    Preferences,
+    Audit,
 }
 
 struct DocField {
@@ -59,15 +82,20 @@ enum PickerPurpose {
     Excel,
     Doc,
     Folder,
+    Processed,
 }
 
 impl PickerPurpose {
     fn title(self) -> &'static str {
         match self {
-            Self::Task => "选择分析数据文件",
-            Self::Excel => "选择 Excel 工作簿",
-            Self::Doc => "选择 Word / PDF 文档",
-            Self::Folder => "选择本地工作区文件夹",
+            Self::Task => tr("选择分析数据文件", "Choose a data file"),
+            Self::Excel => tr("选择 Excel 工作簿", "Choose an Excel workbook"),
+            Self::Doc => tr("选择 Word / PDF 文档", "Choose a Word / PDF document"),
+            Self::Folder => tr("选择本地工作区文件夹", "Choose a workspace folder"),
+            Self::Processed => tr(
+                "选择要还原的表格文件（.xlsx）",
+                "Choose a processed workbook (.xlsx) to restore",
+            ),
         }
     }
 
@@ -82,6 +110,7 @@ impl PickerPurpose {
             Self::Excel => matches!(ext.as_str(), "xlsx" | "xls"),
             Self::Doc => matches!(ext.as_str(), "docx" | "pdf"),
             Self::Folder => false,
+            Self::Processed => ext == "xlsx",
         }
     }
 }
@@ -100,6 +129,13 @@ struct PickerState {
     path_edit: TextEdit,
     entries: Vec<PickerEntry>,
     error: Option<String>,
+}
+
+#[derive(Clone)]
+struct FileMenuTarget {
+    idx: usize,
+    path: String,
+    name: String,
 }
 
 #[derive(Clone)]
@@ -139,7 +175,16 @@ struct State {
     settings: Value,
     task_question: TextEdit,
     task_files: Vec<(String, String)>,
-    task_result: Option<Value>,
+    task_history: PromptHistory,
+    task_drafts: HashMap<String, TaskDraft>,
+    task_queue: VecDeque<QueuedPrompt>,
+    task_phase: RunPhase,
+    task_pending: Option<QueuedPrompt>,
+    sessions: Vec<Value>,
+    current_session_id: Option<String>,
+    session_messages: Vec<Value>,
+    task_mask_first: bool,
+    settings_section: SettingsSection,
     excel: Option<Value>,
     excel_states: Value,
     excel_output: TextEdit,
@@ -154,10 +199,14 @@ struct State {
     doc_output: TextEdit,
     mask_result: Option<Value>,
     restore_result: Option<Value>,
+    processed: Option<Value>,
+    processed_output: TextEdit,
+    processed_run: Option<String>,
     workspace: TextEdit,
     sidebar_open: bool,
     sidebar_w: Live<f32>,
     picker: Option<PickerState>,
+    picker_direct_workspace: bool,
     recent_dir: PathBuf,
     pipeline_modal: bool,
     help_modal: bool,
@@ -171,12 +220,27 @@ struct State {
     api_mode: String,
     api_mock: bool,
     api_loaded: bool,
-    wordmark_anim_active: bool,
-    wordmark_anim_start: Option<f64>,
-    wordmark_anim_tick: i64,
-    wordmark_anim_t: f32,
-    wordmark_anim_seed: u32,
-    wordmark_hover: bool,
+    ui_font_size: TextEdit,
+    ui_font_family: String,
+    ui_loaded: bool,
+    pref_language: String,
+    pref_theme: String,
+    pref_zoom: f64,
+    pref_send_shortcut: String,
+    pref_max_lines: usize,
+    pref_history_enabled: bool,
+    pref_queue_enabled: bool,
+    pref_restore_draft: bool,
+    pref_preview_rows: usize,
+    api_test_ok: Option<bool>,
+    api_test_sig: Option<String>,
+    api_test_msg: String,
+    file_menu: Option<FileMenuTarget>,
+    rename_target: Option<FileMenuTarget>,
+    rename_edit: TextEdit,
+    delete_target: Option<FileMenuTarget>,
+    wm_board: Rc<RefCell<wordmark::WmBoard>>,
+    wm_rev: LiveRev,
 }
 
 impl State {
@@ -199,7 +263,16 @@ impl State {
             settings: json!({}),
             task_question: TextEdit::default(),
             task_files: Vec::new(),
-            task_result: None,
+            task_history: PromptHistory::default(),
+            task_drafts: HashMap::new(),
+            task_queue: VecDeque::new(),
+            task_phase: RunPhase::Idle,
+            task_pending: None,
+            sessions: Vec::new(),
+            current_session_id: None,
+            session_messages: Vec::new(),
+            task_mask_first: false,
+            settings_section: SettingsSection::Workspace,
             excel: None,
             excel_states: json!({}),
             excel_output: TextEdit::default(),
@@ -214,10 +287,14 @@ impl State {
             doc_output: TextEdit::default(),
             mask_result: None,
             restore_result: None,
+            processed: None,
+            processed_output: TextEdit::default(),
+            processed_run: None,
             workspace: TextEdit::default(),
             sidebar_open: true,
             sidebar_w: Live::new(SIDEBAR_W),
             picker: None,
+            picker_direct_workspace: false,
             recent_dir: default_picker_dir(),
             pipeline_modal: false,
             help_modal: false,
@@ -231,12 +308,27 @@ impl State {
             api_mode: "code".to_owned(),
             api_mock: false,
             api_loaded: false,
-            wordmark_anim_active: false,
-            wordmark_anim_start: None,
-            wordmark_anim_tick: -1,
-            wordmark_anim_t: 0.0,
-            wordmark_anim_seed: 0,
-            wordmark_hover: false,
+            ui_font_size: TextEdit::default(),
+            ui_font_family: "sans".to_owned(),
+            ui_loaded: false,
+            pref_language: "zh".to_owned(),
+            pref_theme: "everforest".to_owned(),
+            pref_zoom: 1.0,
+            pref_send_shortcut: "enter".to_owned(),
+            pref_max_lines: 8,
+            pref_history_enabled: true,
+            pref_queue_enabled: true,
+            pref_restore_draft: true,
+            pref_preview_rows: 6,
+            api_test_ok: None,
+            api_test_sig: None,
+            api_test_msg: String::new(),
+            file_menu: None,
+            rename_target: None,
+            rename_edit: TextEdit::default(),
+            delete_target: None,
+            wm_board: Rc::new(RefCell::new(wordmark::WmBoard::new())),
+            wm_rev: LiveRev::new(),
         };
         if !state.base_url.is_empty() {
             match fetch_refresh(&state.base_url) {
@@ -253,18 +345,23 @@ impl State {
             .cloned()
             .unwrap_or_default();
         self.settings = value["boot"]["settings"].clone();
+        apply_ui_preferences(&self.settings);
         if let Some(ws) = self.settings["workspace_dir"].as_str() {
             self.workspace.replace_text(ws);
+        }
+        if !self.ui_loaded {
+            self.sync_preference_fields();
+            self.ui_loaded = true;
         }
         if !self.api_loaded {
             let llm = &self.settings["llm"];
             self.api_base_url.replace_text(
                 llm["base_url"]
                     .as_str()
-                    .unwrap_or("https://api.deepseek.com/v1"),
+                    .unwrap_or("https://opencode.ai/inference/go/openai/v1"),
             );
             self.api_model
-                .replace_text(llm["model"].as_str().unwrap_or("deepseek-chat"));
+                .replace_text(llm["model"].as_str().unwrap_or("deepseek-v4.1-flash"));
             self.api_temperature.replace_text(
                 &format!("{:.2}", llm["temperature"].as_f64().unwrap_or(0.2)),
             );
@@ -275,6 +372,10 @@ impl State {
             self.api_loaded = true;
         }
         self.files = value["files"]["files"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        self.sessions = value["boot"]["sessions"]
             .as_array()
             .cloned()
             .unwrap_or_default();
@@ -296,6 +397,18 @@ impl State {
     where
         J: FnOnce(String) -> Result<Value, String> + Send + 'static,
         D: FnOnce(&mut State, Value) + Send + 'static,
+    {
+        self.spawn_job_full(msg, show_progress, job, move |s, result| {
+            if let Ok(value) = result {
+                done(s, value);
+            }
+        });
+    }
+
+    fn spawn_job_full<J, D>(&mut self, msg: &str, show_progress: bool, job: J, done: D)
+    where
+        J: FnOnce(String) -> Result<Value, String> + Send + 'static,
+        D: FnOnce(&mut State, Result<Value, String>) + Send + 'static,
     {
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
@@ -331,25 +444,16 @@ impl State {
                 match res {
                     Ok(value) => {
                         s.error = None;
-                        done(s, value);
+                        done(s, Ok(value));
                     }
                     Err(err) => {
-                        s.error = Some(err);
+                        s.error = Some(err.clone());
+                        done(s, Err(err));
                     }
                 }
                 tx.instant();
             });
         });
-    }
-
-    fn play_wordmark_animation(&mut self, tx: &mut Tx) {
-        self.wordmark_anim_active = true;
-        self.wordmark_anim_start = None;
-        self.wordmark_anim_tick = -1;
-        self.wordmark_anim_t = 0.0;
-        self.wordmark_anim_seed = self.wordmark_anim_seed.wrapping_add(1);
-        tx.wake_after(Duration::ZERO);
-        tx.instant();
     }
 
     fn toggle_pause_job(&mut self, tx: &mut Tx) {
@@ -364,6 +468,10 @@ impl State {
     }
 
     fn cancel_active_job(&mut self, tx: &mut Tx) {
+        if self.task_phase.active() {
+            self.stop_agent(tx);
+            return;
+        }
         let Some(job) = self.active_job.take() else {
             return;
         };
@@ -388,7 +496,56 @@ impl State {
         );
     }
 
+    fn draft_key(&self) -> String {
+        self.current_session_id
+            .clone()
+            .unwrap_or_else(|| "__new__".to_owned())
+    }
+
+    fn save_current_draft(&mut self) {
+        let key = self.draft_key();
+        let draft = TaskDraft {
+            question: self.task_question.text.clone(),
+            files: self.task_files.clone(),
+        };
+        if draft.is_empty() {
+            self.task_drafts.remove(&key);
+        } else {
+            self.task_drafts.insert(key, draft);
+        }
+    }
+
+    fn apply_draft(&mut self, draft: Option<TaskDraft>) {
+        let draft = draft.unwrap_or_default();
+        self.task_question.replace_text(&draft.question);
+        self.task_files = draft.files;
+        self.task_popup_index = 0;
+        self.task_popup_dismissed.clear();
+        self.task_history.reset();
+    }
+
+    fn restore_composer_for_session(
+        &mut self,
+        session_id: &str,
+        fallback_files: Vec<(String, String)>,
+    ) {
+        if let Some(draft) = self.task_drafts.get(session_id).cloned() {
+            self.apply_draft(Some(draft));
+        } else if fallback_files.is_empty() {
+            self.apply_draft(None);
+        } else {
+            self.apply_draft(Some(TaskDraft {
+                question: String::new(),
+                files: fallback_files,
+            }));
+        }
+    }
+
     fn begin_upload_task(&mut self, path: PathBuf) {
+        if self.task_phase.active() {
+            self.error = Some("请先停止当前生成，再上传新文件。".into());
+            return;
+        }
         let Some(filename) = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -406,33 +563,470 @@ impl State {
             |s, value| {
                 let rel = as_str(&value, "path");
                 let name = as_str(&value, "name");
-                s.task_files.push((rel, name.clone()));
-                s.notice = Some(format!("已上传 {name}，输入需求后点击“发送”。"));
+                let added = push_unique_file(&mut s.task_files, rel, name.clone());
+                s.notice = Some(if added {
+                    if ui_language_en() {
+                        format!("Attached {name}; type your question and press Send.")
+                    } else {
+                        format!("已添加附件 {name}，输入问题后点击“发送”。")
+                    }
+                } else if ui_language_en() {
+                    format!("{name} is already attached.")
+                } else {
+                    format!("{name} 已在附件列表中。")
+                });
             },
         );
     }
 
-    fn begin_agent(&mut self) {
-        let question = self.task_question.text.trim().to_owned();
-        if question.is_empty() {
-            self.error = Some("请输入分析需求。".into());
+    fn reset_task_draft(&mut self) {
+        self.current_session_id = None;
+        self.session_messages.clear();
+        self.task_pending = None;
+        self.task_phase = RunPhase::Idle;
+        self.task_queue.clear();
+        self.task_question.replace_text("");
+        self.task_files.clear();
+        self.error = None;
+        self.task_popup_index = 0;
+        self.task_popup_dismissed.clear();
+        self.task_history.reset();
+    }
+
+    fn start_new_session(&mut self, tx: &mut Tx) {
+        if self.task_phase.active() {
+            self.error = Some("请先停止当前生成，再新建会话。".into());
             return;
         }
-        if self.task_files.is_empty() {
-            self.error = Some("请先添加一个数据文件（.xlsx / .xls / .csv）。".into());
+        if self.busy {
             return;
         }
-        let paths: Vec<String> = self.task_files.iter().map(|(path, _)| path.clone()).collect();
-        let payload = json!({"paths": paths, "question": question});
-        self.spawn_job(
-            "正在先脱敏，再基于脱敏数据分析…",
-            move |base| post_json(&base, "/api/agent/run", &payload),
+        self.save_current_draft();
+        let same_new = self.current_session_id.is_none();
+        self.current_session_id = None;
+        self.session_messages.clear();
+        self.task_pending = None;
+        self.task_phase = RunPhase::Idle;
+        self.error = None;
+        self.notice = None;
+        if same_new {
+            self.task_drafts.remove("__new__");
+            self.apply_draft(None);
+        } else {
+            let draft = self.task_drafts.get("__new__").cloned();
+            self.apply_draft(draft);
+        }
+        self.page = Page::Task;
+        tx.color_motion(Spring::new(0.18, 0.0));
+        tx.motion(Spring::new(0.26, 0.0));
+        tx.instant();
+    }
+
+    fn select_session(&mut self, session_id: String) {
+        if self.busy || self.task_phase.active() {
+            return;
+        }
+        self.save_current_draft();
+        let path = format!("/api/sessions/{session_id}");
+        self.spawn_job_with(
+            "正在加载会话…",
+            false,
+            move |base| get_json(&base, &path),
             |s, value| {
-                s.task_result = Some(value);
-                s.notice = Some("分析完成；脱敏副本与报告已保存到本地工作区。".into());
+                let Some(session) = value.get("session") else {
+                    s.error = Some("会话数据格式错误。".into());
+                    return;
+                };
+                let sid = as_str(session, "id");
+                if sid.is_empty() {
+                    s.error = Some("会话不存在或已被删除。".into());
+                    return;
+                }
+                s.current_session_id = Some(sid.clone());
+                let messages = session["messages"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                for msg in &messages {
+                    if as_str(msg, "role") == "user" {
+                        let content = as_str(msg, "content");
+                        if !content.is_empty() {
+                            s.task_history.add(&content);
+                        }
+                    }
+                }
+                s.session_messages = messages;
+                let fallback_files = session["files"]
+                    .as_array()
+                    .map(|files| {
+                        files
+                            .iter()
+                            .filter_map(|item| {
+                                let path = item.get("path").and_then(Value::as_str)?;
+                                let name = item
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(path);
+                                Some((path.to_owned(), name.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                s.restore_composer_for_session(&sid, fallback_files);
+                s.task_pending = None;
+                s.task_phase = RunPhase::Idle;
+                s.error = None;
+                s.notice = None;
+                s.page = Page::Task;
+            },
+        );
+    }
+
+    fn delete_session(&mut self, session_id: String) {
+        if self.busy || self.task_phase.active() {
+            return;
+        }
+        let payload = json!({"id": session_id});
+        let removed_current = self.current_session_id.as_deref() == Some(session_id.as_str());
+        let removed_key = session_id.clone();
+        self.spawn_job_with(
+            "正在删除会话…",
+            false,
+            move |base| post_json(&base, "/api/sessions/delete", &payload),
+            move |s, value| {
+                s.sessions = value["sessions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if removed_current {
+                    s.task_drafts.remove(&removed_key);
+                    s.reset_task_draft();
+                    let draft = s.task_drafts.get("__new__").cloned();
+                    s.apply_draft(draft);
+                    s.page = Page::Task;
+                }
+                s.notice = Some("会话已删除。".into());
+            },
+        );
+    }
+
+    fn apply_workspace_selection(&mut self, path: PathBuf, tx: &mut Tx) {
+        let workspace = path.to_string_lossy().to_string();
+        let payload = json!({"workspace_dir": workspace});
+        self.spawn_job(
+            "正在切换工作区…",
+            move |base| put_json(&base, "/api/settings", &payload),
+            move |s, value| {
+                s.settings = value["settings"].clone();
+                apply_ui_preferences(&s.settings);
+                if let Some(ws) = s.settings["workspace_dir"].as_str() {
+                    s.workspace.replace_text(ws);
+                }
+                s.task_drafts.clear();
+                s.task_history = PromptHistory::default();
+                s.reset_task_draft();
+                s.sessions.clear();
+                s.page = Page::Task;
+                s.notice = Some(format!("已切换工作目录：{workspace}"));
                 s.refresh_all();
             },
         );
+        tx.instant();
+    }
+
+    fn task_ready(&self) -> bool {
+        !self.task_question.text.trim().is_empty()
+    }
+
+    fn task_stopping(&self) -> bool {
+        self.task_phase.active() && !self.task_ready()
+    }
+
+    fn task_input_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if is_stop_shortcut(ev) && self.task_phase.active() {
+            self.stop_agent(tx);
+            return true;
+        }
+        if ui_history_enabled()
+            && let Some(up) = arrow_up(ev)
+            && self.task_history.step(&mut self.task_question, up)
+        {
+            self.task_popup_index = 0;
+            self.task_popup_dismissed.clear();
+            tx.instant();
+            return true;
+        }
+        false
+    }
+
+    fn begin_agent(&mut self) {
+        self.submit_task_prompt();
+    }
+
+    fn submit_task_prompt(&mut self) {
+        let question = self.task_question.text.trim().to_owned();
+        if question.is_empty() {
+            self.error = Some("请输入问题或分析需求。".into());
+            return;
+        }
+        let prompt = QueuedPrompt {
+            question,
+            files: self.task_files.clone(),
+            mask_first: self.task_mask_first,
+            session_id: self.current_session_id.clone(),
+        };
+        if self.task_phase == RunPhase::Stopping {
+            return;
+        }
+        if self.task_phase.active() {
+            if !ui_queue_enabled() {
+                self.error = Some(
+                    tr(
+                        "当前正在生成回答，排队功能已关闭；请等待完成或先停止。",
+                        "A response is running and queueing is disabled; wait or stop it first.",
+                    )
+                    .to_owned(),
+                );
+                return;
+            }
+            self.task_queue.push_back(prompt);
+            self.task_question.replace_text("");
+            self.task_files.clear();
+            self.task_popup_index = 0;
+            self.task_popup_dismissed.clear();
+            self.task_history.reset();
+            self.save_current_draft();
+            self.notice = Some(if ui_language_en() {
+                format!(
+                    "Queued ({}); sends automatically after the current answer.",
+                    self.task_queue.len()
+                )
+            } else {
+                format!(
+                    "已加入排队（{} 条），当前回答完成后自动发送。",
+                    self.task_queue.len()
+                )
+            });
+            return;
+        }
+        if self.busy {
+            self.error = Some("当前有其他任务进行中，请稍候。".into());
+            return;
+        }
+        self.dispatch_agent_prompt(prompt);
+    }
+
+    fn dispatch_agent_prompt(&mut self, mut prompt: QueuedPrompt) {
+        if prompt.session_id.is_none() {
+            prompt.session_id = self.current_session_id.clone();
+        }
+        let session_id = prompt.session_id.clone();
+        let paths: Vec<String> = prompt.files.iter().map(|(path, _)| path.clone()).collect();
+        let has_files = !paths.is_empty();
+        let mask_first = prompt.mask_first;
+        let payload = json!({
+            "paths": paths,
+            "question": prompt.question,
+            "mask_first": mask_first,
+            "session_id": session_id,
+        });
+        self.task_history.add(&prompt.question);
+        self.task_question.replace_text("");
+        self.task_files.clear();
+        self.task_mask_first = mask_first;
+        self.task_popup_index = 0;
+        self.task_popup_dismissed.clear();
+        self.task_history.reset();
+        self.task_phase = RunPhase::Running;
+        // Ensure the cleared composer is not saved as the session draft.
+        let draft_key = self.draft_key();
+        self.task_drafts.remove(&draft_key);
+        let optimistic_id = format!("pending-{}", self.job_seq.wrapping_add(1));
+        let files_json: Vec<Value> = prompt
+            .files
+            .iter()
+            .map(|(path, name)| json!({"path": path, "name": name}))
+            .collect();
+        self.session_messages.push(json!({
+            "id": optimistic_id,
+            "role": "user",
+            "content": prompt.question,
+            "files": files_json,
+            "pending": true,
+        }));
+        self.task_pending = Some(prompt);
+        let busy_msg = if !has_files {
+            tr("正在生成回答…", "Generating answer…")
+        } else if mask_first {
+            tr(
+                "正在先脱敏，再基于脱敏数据回答…",
+                "Masking first, then answering from masked data…",
+            )
+        } else {
+            tr(
+                "正在基于当前文件回答…",
+                "Answering from the current file…",
+            )
+        };
+        self.spawn_job_full(
+            busy_msg,
+            true,
+            move |base| post_json(&base, "/api/agent/run", &payload),
+            |s, result| match result {
+                Ok(value) => s.finish_agent_success(value),
+                Err(err) => s.finish_agent_failure(err),
+            },
+        );
+    }
+
+    fn finish_agent_success(&mut self, value: Value) {
+        let is_qa = value["kind"].as_str() == Some("qa");
+        let saved_masked = value["masked"].is_object();
+        if let Some(session) = value.get("session") {
+            let sid = as_str(session, "id");
+            if !sid.is_empty() {
+                self.current_session_id = Some(sid);
+            }
+            self.session_messages = session["messages"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        } else if self
+            .session_messages
+            .last()
+            .is_some_and(|msg| as_str(msg, "id").starts_with("pending-"))
+        {
+            self.session_messages.pop();
+        }
+        self.task_pending = None;
+        self.task_phase = RunPhase::Idle;
+        self.error = None;
+        self.notice = Some(if is_qa {
+            tr("回答完成。", "Answer complete.").into()
+        } else if saved_masked {
+            tr(
+                "回答完成；脱敏副本已保存到本地工作区。",
+                "Answer complete; masked copy saved to the workspace.",
+            )
+            .into()
+        } else {
+            tr("回答完成。", "Answer complete.").into()
+        });
+        if let Some(next) = self.task_queue.pop_front() {
+            self.dispatch_agent_prompt(next);
+        } else {
+            self.refresh_all();
+        }
+    }
+
+    fn finish_agent_failure(&mut self, err: String) {
+        let failed_prompt = self.task_pending.take();
+        self.task_phase = RunPhase::Idle;
+        if self
+            .session_messages
+            .last()
+            .is_some_and(|msg| as_str(msg, "id").starts_with("pending-"))
+        {
+            self.session_messages.pop();
+        }
+        if let Some(prompt) = failed_prompt {
+            self.task_history.remove(&prompt.question);
+            if ui_restore_failed_draft()
+                && self.task_question.text.trim().is_empty()
+                && self.task_files.is_empty()
+            {
+                self.task_question.replace_text(&prompt.question);
+                self.task_files = prompt.files;
+                self.task_mask_first = prompt.mask_first;
+            }
+        }
+        self.error = Some(err);
+        self.notice = Some(
+            tr(
+                "发送失败，问题已放回输入框。",
+                "Send failed; the prompt was put back in the composer.",
+            )
+            .to_owned(),
+        );
+    }
+
+    fn stop_agent(&mut self, tx: &mut Tx) {
+        if !self.task_phase.active() {
+            return;
+        }
+        self.task_phase = RunPhase::Stopping;
+        if let Some(job) = self.active_job.take() {
+            send_job_control_async(self.base_url.clone(), job.id, "cancel", 20);
+        }
+        self.job_seq = self.job_seq.wrapping_add(1);
+        self.busy = false;
+        self.busy_msg.clear();
+        self.job_elapsed.clear();
+        self.task_phase = RunPhase::Idle;
+        if self
+            .session_messages
+            .last()
+            .is_some_and(|msg| as_str(msg, "id").starts_with("pending-"))
+        {
+            self.session_messages.pop();
+        }
+        let pending = self.task_pending.take();
+        let queued = self.task_queue.len();
+        self.task_queue.clear();
+        if let Some(prompt) = pending {
+            self.task_history.remove(&prompt.question);
+            if ui_restore_failed_draft()
+                && self.task_question.text.trim().is_empty()
+                && self.task_files.is_empty()
+            {
+                self.task_question.replace_text(&prompt.question);
+                self.task_files = prompt.files;
+                self.task_mask_first = prompt.mask_first;
+            }
+        }
+        let restored = ui_restore_failed_draft();
+        self.notice = Some(if ui_language_en() {
+            if queued > 0 {
+                if restored {
+                    format!("Stopped generation and cleared {queued} queued prompts; prompt restored.")
+                } else {
+                    format!("Stopped generation and cleared {queued} queued prompts.")
+                }
+            } else if restored {
+                "Stopped generation; prompt restored to the composer.".into()
+            } else {
+                "Stopped generation.".into()
+            }
+        } else if queued > 0 {
+            if restored {
+                format!("已停止生成，并清空 {queued} 条排队消息；问题已放回输入框。")
+            } else {
+                format!("已停止生成，并清空 {queued} 条排队消息。")
+            }
+        } else if restored {
+            "已停止生成，问题已放回输入框。".into()
+        } else {
+            "已停止生成。".into()
+        });
+        tx.instant();
+    }
+
+    fn remove_queued_prompt(&mut self, idx: usize) {
+        if idx < self.task_queue.len() {
+            self.task_queue.remove(idx);
+            self.notice = Some(if ui_language_en() {
+                format!("Removed from queue; {} left.", self.task_queue.len())
+            } else {
+                format!("已从队列移除，剩余 {} 条。", self.task_queue.len())
+            });
+        }
+    }
+
+    fn clear_queued_prompts(&mut self) {
+        if !self.task_queue.is_empty() {
+            self.task_queue.clear();
+            self.notice = Some(tr("已清空排队消息。", "Queued prompts cleared.").into());
+        }
     }
 
     fn pick_task_file(&mut self) {
@@ -517,6 +1111,7 @@ impl State {
             PickerPurpose::Task => self.begin_upload_task(path),
             PickerPurpose::Excel => self.begin_inspect_excel(path),
             PickerPurpose::Doc => self.begin_inspect_doc(path),
+            PickerPurpose::Processed => self.begin_inspect_processed(path),
             PickerPurpose::Folder => {}
         }
     }
@@ -525,7 +1120,12 @@ impl State {
         let Some(picker) = self.picker.take() else {
             return;
         };
+        let direct = std::mem::take(&mut self.picker_direct_workspace);
         self.recent_dir = picker.cwd.clone();
+        if direct {
+            self.apply_workspace_selection(picker.cwd, tx);
+            return;
+        }
         self.workspace.replace_text(picker.cwd.to_string_lossy().as_ref());
         self.notice = Some(format!(
             "已选择工作区目录：{}，点击“保存并切换”生效。",
@@ -535,13 +1135,79 @@ impl State {
     }
 
     fn open_workspace_picker(&mut self) {
+        self.picker_direct_workspace = false;
         self.open_picker(PickerPurpose::Folder);
+    }
+
+    fn open_workspace_picker_direct(&mut self, tx: &mut Tx) {
+        self.picker_direct_workspace = true;
+        self.open_picker(PickerPurpose::Folder);
+        tx.instant();
     }
 
     fn apply_api_preset(&mut self, label: &str, base_url: &str, model: &str) {
         self.api_base_url.replace_text(base_url);
         self.api_model.replace_text(model);
-        self.notice = Some(format!("已填入 {label} 预设，填写 API Key 后点击“保存 API 设置”。"));
+        self.api_test_ok = None;
+        self.api_test_sig = None;
+        self.api_test_msg.clear();
+        self.notice = Some(format!("已填入 {label} 预设，填写 API Key 后先点击“测试连接”。"));
+    }
+
+    fn invalidate_api_test(&mut self) {
+        self.api_test_ok = None;
+        self.api_test_sig = None;
+        self.api_test_msg.clear();
+    }
+
+    fn api_test_signature(&self) -> String {
+        format!(
+            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}",
+            self.api_base_url.text.trim(),
+            self.api_model.text.trim(),
+            self.api_key.text.trim(),
+            self.api_mock,
+            self.api_mode
+        )
+    }
+
+    fn test_api_connection(&mut self) {
+        let base_url = self.api_base_url.text.trim().to_owned();
+        let model = self.api_model.text.trim().to_owned();
+        if base_url.is_empty() {
+            self.error = Some("请填写 API Base URL。".into());
+            return;
+        }
+        if model.is_empty() {
+            self.error = Some("请填写模型名称。".into());
+            return;
+        }
+        let payload = json!({
+            "base_url": base_url,
+            "model": model,
+            "api_key": self.api_key.text.trim(),
+            "timeout": self.api_timeout.text.trim().parse::<f64>().unwrap_or(20.0),
+            "mock": self.api_mock,
+        });
+        let sig = self.api_test_signature();
+        self.api_test_ok = None;
+        self.api_test_sig = None;
+        self.api_test_msg.clear();
+        self.spawn_job(
+            "正在测试 API 连接…",
+            move |base| post_json(&base, "/api/llm/test", &payload),
+            move |s, value| {
+                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let msg = as_str(&value, "message");
+                s.api_test_ok = Some(ok);
+                s.api_test_sig = Some(sig);
+                s.api_test_msg = if msg.is_empty() {
+                    if ok { "连接测试通过。".into() } else { "连接测试失败。".into() }
+                } else {
+                    msg
+                };
+            },
+        );
     }
 
     fn save_api_settings(&mut self) {
@@ -594,6 +1260,7 @@ impl State {
     }
 
     fn clear_api_key(&mut self) {
+        self.invalidate_api_test();
         let payload = json!({"llm": {"clear_api_key": true}});
         self.spawn_job(
             "正在清除 API Key…",
@@ -603,6 +1270,102 @@ impl State {
                 s.api_key.replace_text("");
                 s.notice = Some("API Key 已清除。".into());
             },
+        );
+    }
+
+    fn sync_preference_fields(&mut self) {
+        let ui = self.settings["ui"].clone();
+        let prefs = self.settings["preferences"].clone();
+        self.ui_font_size.replace_text(&format!(
+            "{:.1}",
+            ui["font_size"].as_f64().unwrap_or(13.5)
+        ));
+        self.ui_font_family = ui["font_family"]
+            .as_str()
+            .unwrap_or("sans")
+            .to_owned();
+        self.pref_language = prefs["language"].as_str().unwrap_or("zh").to_owned();
+        self.pref_theme = prefs["theme"]
+            .as_str()
+            .unwrap_or("everforest")
+            .to_owned();
+        self.pref_zoom = prefs["zoom"].as_f64().unwrap_or(1.0).clamp(0.8, 1.5);
+        self.pref_send_shortcut = prefs["send_shortcut"]
+            .as_str()
+            .unwrap_or("enter")
+            .to_owned();
+        self.pref_max_lines = prefs["composer_max_lines"]
+            .as_u64()
+            .unwrap_or(8)
+            .clamp(2, 16) as usize;
+        self.pref_history_enabled = prefs["history_enabled"].as_bool().unwrap_or(true);
+        self.pref_queue_enabled = prefs["queue_enabled"].as_bool().unwrap_or(true);
+        self.pref_restore_draft = prefs["restore_failed_draft"]
+            .as_bool()
+            .unwrap_or(true);
+        self.pref_preview_rows = prefs["preview_rows"]
+            .as_u64()
+            .unwrap_or(6)
+            .clamp(2, 20) as usize;
+    }
+
+    fn save_preferences(&mut self) {
+        let size = self
+            .ui_font_size
+            .text
+            .trim()
+            .parse::<f64>()
+            .unwrap_or(13.5)
+            .clamp(11.0, 20.0);
+        let family = if self.ui_font_family == "mono" {
+            "mono"
+        } else {
+            "sans"
+        };
+        let payload = json!({
+            "ui": {"font_size": size, "font_family": family},
+            "preferences": {
+                "language": self.pref_language,
+                "theme": self.pref_theme,
+                "zoom": self.pref_zoom,
+                "send_shortcut": self.pref_send_shortcut,
+                "composer_max_lines": self.pref_max_lines,
+                "history_enabled": self.pref_history_enabled,
+                "queue_enabled": self.pref_queue_enabled,
+                "restore_failed_draft": self.pref_restore_draft,
+                "preview_rows": self.pref_preview_rows,
+            }
+        });
+        self.spawn_job(
+            tr("正在保存偏好设置…", "Saving preferences…"),
+            move |base| put_json(&base, "/api/settings", &payload),
+            |s, value| {
+                s.settings = value["settings"].clone();
+                apply_ui_preferences(&s.settings);
+                s.sync_preference_fields();
+                s.notice = Some(tr("偏好设置已保存。", "Preferences saved.").to_owned());
+            },
+        );
+    }
+
+    fn reset_preference_defaults(&mut self) {
+        self.ui_font_size.replace_text("13.5");
+        self.ui_font_family = "sans".to_owned();
+        self.pref_language = "zh".to_owned();
+        self.pref_theme = "everforest".to_owned();
+        self.pref_zoom = 1.0;
+        self.pref_send_shortcut = "enter".to_owned();
+        self.pref_max_lines = 8;
+        self.pref_history_enabled = true;
+        self.pref_queue_enabled = true;
+        self.pref_restore_draft = true;
+        self.pref_preview_rows = 6;
+        self.notice = Some(
+            tr(
+                "已恢复默认偏好，点击“保存偏好设置”生效。",
+                "Defaults restored. Click “Save preferences” to apply.",
+            )
+            .to_owned(),
         );
     }
 
@@ -617,6 +1380,7 @@ impl State {
 
     fn close_picker_modal(&mut self, tx: &mut Tx) {
         self.picker = None;
+        self.picker_direct_workspace = false;
         tx.instant();
     }
 
@@ -837,6 +1601,189 @@ impl State {
                 let path = as_str(&value, "saved_path");
                 s.mask_result = Some(value);
                 s.notice = Some(format!("文档脱敏完成：{out}（{path}）"));
+                s.refresh_all();
+            },
+        );
+    }
+
+    fn close_file_menu(&mut self, tx: &mut Tx) {
+        self.file_menu = None;
+        tx.instant();
+    }
+
+    fn reveal_workspace_file(&mut self, path: String) {
+        let payload = json!({"path": path});
+        self.spawn_job_with(
+            "正在打开文件位置…",
+            false,
+            move |base| post_json(&base, "/api/workspace/reveal", &payload),
+            |s, value| {
+                if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                    let msg = value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("已打开文件位置。");
+                    s.notice = Some(msg.to_owned());
+                } else {
+                    s.error = Some(
+                        value
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("打开文件位置失败。")
+                            .to_owned(),
+                    );
+                }
+            },
+        );
+    }
+
+    fn open_rename_file(&mut self, target: FileMenuTarget, tx: &mut Tx) {
+        self.rename_edit.replace_text(&target.name);
+        self.rename_target = Some(target);
+        self.file_menu = None;
+        tx.instant();
+    }
+
+    fn close_rename_modal(&mut self, tx: &mut Tx) {
+        self.rename_target = None;
+        tx.instant();
+    }
+
+    fn confirm_rename_file(&mut self, tx: &mut Tx) {
+        let new_name = self.rename_edit.text.trim().to_owned();
+        if new_name.is_empty() {
+            self.error = Some("请输入新的文件名。".into());
+            tx.instant();
+            return;
+        }
+        let Some(target) = self.rename_target.take() else {
+            return;
+        };
+        let payload = json!({"path": target.path, "new_name": new_name});
+        self.spawn_job_with(
+            "正在重命名文件…",
+            false,
+            move |base| post_json(&base, "/api/workspace/rename", &payload),
+            |s, value| {
+                let name = as_str(&value, "name");
+                s.notice = Some(format!("已重命名为：{name}"));
+                s.refresh_all();
+            },
+        );
+        tx.instant();
+    }
+
+    fn open_delete_file(&mut self, target: FileMenuTarget, tx: &mut Tx) {
+        self.delete_target = Some(target);
+        self.file_menu = None;
+        tx.instant();
+    }
+
+    fn close_delete_modal(&mut self, tx: &mut Tx) {
+        self.delete_target = None;
+        tx.instant();
+    }
+
+    fn confirm_delete_file(&mut self, tx: &mut Tx) {
+        let Some(target) = self.delete_target.take() else {
+            return;
+        };
+        let payload = json!({"path": target.path});
+        self.spawn_job_with(
+            "正在删除文件…",
+            false,
+            move |base| post_json(&base, "/api/workspace/delete", &payload),
+            |s, value| {
+                let name = as_str(&value, "name");
+                s.notice = Some(format!("已删除文件：{name}"));
+                s.refresh_all();
+            },
+        );
+        tx.instant();
+    }
+
+    fn pick_processed_file(&mut self) {
+        self.open_picker(PickerPurpose::Processed);
+    }
+
+    fn begin_inspect_processed(&mut self, path: PathBuf) {
+        let Some(filename) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+        else {
+            self.error = Some("无法读取文件名。".into());
+            return;
+        };
+        self.processed = None;
+        self.processed_run = None;
+        let msg = format!("正在匹配脱敏记录 {filename}…");
+        self.spawn_job(
+            &msg,
+            move |base| {
+                let data =
+                    std::fs::read(&path).map_err(|err| format!("读取文件失败：{err}"))?;
+                post_bytes(&base, "/api/restore/processed/inspect", &filename, &data)
+            },
+            |s, value| {
+                if let Some(out) = value.get("output_name").and_then(Value::as_str) {
+                    s.processed_output.replace_text(out);
+                }
+                let first = value
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .and_then(|runs| runs.first())
+                    .map(|run| as_str(run, "id"))
+                    .filter(|id| !id.is_empty());
+                let count = value
+                    .get("runs")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                s.processed_run = first;
+                s.notice = Some(if count > 0 {
+                    format!("已匹配到 {count} 条历史脱敏记录，请选择对应记录后开始还原。")
+                } else {
+                    "未匹配到历史脱敏记录，请确认文件来自本机脱敏副本或包含可还原标记。".into()
+                });
+                s.processed = Some(value);
+            },
+        );
+    }
+
+    fn begin_restore_processed(&mut self) {
+        let Some(info) = self.processed.as_ref() else {
+            self.error = Some("请先选择要还原的表格文件。".into());
+            return;
+        };
+        let file_id = as_str(info, "file_id");
+        let run_id = self
+            .processed_run
+            .clone()
+            .or_else(|| {
+                info.get("runs")
+                    .and_then(Value::as_array)
+                    .and_then(|runs| runs.first())
+                    .map(|run| as_str(run, "id"))
+            })
+            .unwrap_or_default();
+        if file_id.is_empty() || run_id.is_empty() {
+            self.error = Some("请选择要匹配的脱敏原文件。".into());
+            return;
+        }
+        let output_name = self.processed_output.text.trim().to_owned();
+        let payload = json!({
+            "file_id": file_id,
+            "run_id": run_id,
+            "output_name": output_name,
+        });
+        self.spawn_job(
+            "正在按所选脱敏记录还原表格…",
+            move |base| post_json(&base, "/api/restore/processed/apply", &payload),
+            |s, value| {
+                let path = as_str(&value, "saved_path");
+                s.restore_result = Some(value);
+                s.notice = Some(format!("还原完成：{path}"));
                 s.refresh_all();
             },
         );
@@ -1099,15 +2046,39 @@ fn read_picker_entries(dir: &Path, purpose: PickerPurpose) -> Result<Vec<PickerE
 const TASK_COMMANDS: &[(&str, &str)] = &[
     ("/mask", "打开脱敏页，选择 Excel / Word / PDF"),
     ("/restore", "打开还原页，从本机 vault 还原"),
-    ("/analyze", "先脱敏再用当前模型分析任务"),
+    ("/analyze", "用当前模型基于文件回答问题（可切换为先脱敏再回答）"),
     ("/files", "打开下载页，查看生成文件"),
     ("/policy", "打开脱敏页调整逐列策略"),
-    ("/audit", "打开设置中的审计日志"),
+    ("/audit", "打开设置中的脱敏与还原日志"),
     ("/model", "打开设置配置模型 API 连接"),
     ("/workspace", "打开设置中的本地工作区"),
+    ("/prefs", "打开偏好设置：语言、主题、缩放与会话输入"),
     ("/clear", "清空当前输入与已添加文件"),
     ("/help", "查看 @ 与 / 使用帮助"),
 ];
+
+fn task_command_desc(cmd: &'static str) -> &'static str {
+    match cmd {
+        "/mask" => tr("打开脱敏页，选择 Excel / Word / PDF", "Open Mask to choose Excel / Word / PDF"),
+        "/restore" => tr("打开还原页，从本机 vault 还原", "Open Restore to restore from the local vault"),
+        "/analyze" => tr(
+            "用当前模型基于文件回答问题（可切换为先脱敏再回答）",
+            "Answer from the current file (optionally mask first)",
+        ),
+        "/files" => tr("打开下载页，查看生成文件", "Open Downloads to view generated files"),
+        "/policy" => tr("打开脱敏页调整逐列策略", "Open Mask to adjust per-column policy"),
+        "/audit" => tr("打开设置中的脱敏与还原日志", "Open the mask & restore log in Settings"),
+        "/model" => tr("打开设置配置模型 API 连接", "Open LLM API settings"),
+        "/workspace" => tr("打开设置中的本地工作区", "Open Workspace settings"),
+        "/prefs" => tr(
+            "打开偏好设置：语言、主题、缩放与会话输入",
+            "Open Preferences: language, theme, zoom and composer options",
+        ),
+        "/clear" => tr("清空当前输入与已添加文件", "Start a new session"),
+        "/help" => tr("查看 @ 与 / 使用帮助", "Show @ file and / command help"),
+        _ => "",
+    }
+}
 
 #[derive(Clone, Debug)]
 enum TaskTriggerKind {
@@ -1235,10 +2206,11 @@ fn task_suggestions(s: &State, trigger: &TaskTrigger) -> Vec<SuggestionItem> {
                 if !query.is_empty() && !name.starts_with(query) && !name.contains(query) {
                     continue;
                 }
+                let _ = desc;
                 out.push(SuggestionItem {
                     key: format!("suggest-cmd-{}", name),
                     title: (*cmd).to_owned(),
-                    detail: (*desc).to_owned(),
+                    detail: task_command_desc(cmd).to_owned(),
                     is_command: true,
                     action: SuggestionAction::Command(cmd),
                 });
@@ -1366,29 +2338,40 @@ impl State {
             "/files" => self.page = Page::Files,
             "/audit" => {
                 self.page = Page::Settings;
-                self.notice = Some("审计日志已移入“设置”页底部。".into());
+                self.settings_section = SettingsSection::Audit;
+                self.notice = None;
             }
             "/model" => {
                 self.page = Page::Settings;
-                self.notice = Some("可在“设置 → LLM API 连接”中自定义 Base URL、模型与 API Key。".into());
+                self.settings_section = SettingsSection::Api;
+                self.notice = None;
             }
             "/workspace" => {
                 self.page = Page::Settings;
-                self.notice = Some("可在“设置 → 本地工作区”中点击“浏览…”选择目录。".into());
+                self.settings_section = SettingsSection::Workspace;
+                self.notice = None;
+            }
+            "/prefs" => {
+                self.page = Page::Settings;
+                self.settings_section = SettingsSection::Preferences;
+                self.notice = None;
             }
             "/analyze" => {
                 if self.task_question.text.trim().is_empty() {
-                    self.notice = Some("请输入分析需求，然后点击“发送”开始分析。".into());
+                    self.notice = Some(
+                        tr(
+                            "请输入问题，然后点击“发送”。",
+                            "Type a question, then press Send.",
+                        )
+                        .into(),
+                    );
                 } else {
                     self.begin_agent();
                 }
             }
             "/clear" => {
-                self.task_question.replace_text("");
-                self.task_files.clear();
-                self.task_result = None;
-                self.error = None;
-                self.notice = Some("已清空当前会话。".into());
+                self.start_new_session(tx);
+                self.notice = Some(tr("已开始新会话。", "Started a new session.").into());
             }
             "/help" => self.help_modal = true,
             _ => {}
@@ -1432,11 +2415,19 @@ impl State {
                         if !self.task_files.iter().any(|(p, _)| p == &rel) {
                             self.task_files.push((rel, name.clone()));
                         }
-                        self.notice = Some(format!("已引用工作区文件 {name}。"));
+                        self.notice = Some(if ui_language_en() {
+                            format!("Referenced workspace file {name}.")
+                        } else {
+                            format!("已引用工作区文件 {name}。")
+                        });
                     } else if path.is_file() {
                         self.begin_upload_task(path);
                     } else {
-                        self.error = Some(format!("文件不存在：{}", path.display()));
+                        self.error = Some(if ui_language_en() {
+                        format!("File not found: {}", path.display())
+                    } else {
+                        format!("文件不存在：{}", path.display())
+                    });
                     }
                 } else if matches!(ext.as_str(), "docx" | "pdf") {
                     self.page = Page::Mask;
@@ -1707,13 +2698,13 @@ fn as_u64(value: &Value, key: &str) -> u64 {
 
 fn kind_label(kind: &str) -> &'static str {
     match kind {
-        "token" => "一致性 Token",
-        "text_redact" => "文本内嵌替换",
-        "affine" => "数值仿射",
-        "scale" => "比例缩放",
-        "date_shift" => "日期平移",
-        "keep" => "保留原值",
-        _ => "未知策略",
+        "token" => tr("一致性 Token", "Consistent token"),
+        "text_redact" => tr("文本内嵌替换", "Inline text redact"),
+        "affine" => tr("数值仿射", "Affine numeric"),
+        "scale" => tr("比例缩放", "Scaled numeric"),
+        "date_shift" => tr("日期平移", "Date shift"),
+        "keep" => tr("保留原值", "Keep original"),
+        _ => tr("未知策略", "Unknown policy"),
     }
 }
 
@@ -1732,264 +2723,79 @@ const SIDEBAR_W: f32 = 302.0;
 const SIDEBAR_COLLAPSED_W: f32 = 62.0;
 const TITLEBAR_H: f32 = 36.0;
 
-const WORDMARK_ANIM_DUR: f32 = 1.95;
-
-// `mgiaudit` in a 5x7 pin grid. The grid is rendered as independent pins so a click can pop the
-// letters apart and let them settle back, inspired by OpenCode Rune's new-session wordmark egg.
-const WORDMARK_GLYPHS: [[u8; 7]; 8] = [
-    // m
-    [0b00000, 0b00000, 0b11011, 0b10101, 0b10101, 0b10101, 0b10001],
-    // g
-    [0b00000, 0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
-    // i
-    [0b00100, 0b00000, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-    // a
-    [0b00000, 0b00000, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111],
-    // u
-    [0b00000, 0b00000, 0b10001, 0b10001, 0b10001, 0b10001, 0b01111],
-    // d
-    [0b00001, 0b00001, 0b01111, 0b10001, 0b10001, 0b10001, 0b01111],
-    // i
-    [0b00100, 0b00000, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-    // t
-    [0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00100, 0b00011],
-];
-
-const WM_COLS: f32 = 47.0;
-const WM_ROWS: f32 = 7.0;
-
-fn mix_color(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
-}
-
-fn scale_color(c: Color, factor: f32) -> Color {
-    Color {
-        r: (c.r * factor).clamp(0.0, 1.0),
-        g: (c.g * factor).clamp(0.0, 1.0),
-        b: (c.b * factor).clamp(0.0, 1.0),
-        a: c.a,
-    }
-}
-
-fn pin_hash(seed: u32, idx: u32) -> f32 {
-    let mut x = seed
-        .wrapping_mul(0x9E37_79B9)
-        .wrapping_add(idx.wrapping_mul(0x85EB_CA6B))
-        .wrapping_add(0x1656_67B1);
-    x ^= x >> 15;
-    x = x.wrapping_mul(0x2C1B_3C6D);
-    x ^= x >> 12;
-    x = x.wrapping_mul(0x297A_2D39);
-    x ^= x >> 15;
-    (x & 0x00FF_FFFF) as f32 / 16_777_215.0
-}
-
-fn ease_out_cubic(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    1.0 - (1.0 - x).powi(3)
-}
-
-fn ease_in_out(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    if x < 0.5 {
-        2.0 * x * x
-    } else {
-        1.0 - (-2.0 * x + 2.0).powi(2) / 2.0
-    }
-}
-
-fn ease_out_back(x: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
-    let c1 = 1.70158_f32;
-    let c3 = c1 + 1.0;
-    1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)
-}
-
-fn wordmark_flight(t: f32, delay: f32) -> f32 {
-    let t = (t - delay).max(0.0);
-    if t <= 0.0 {
-        0.0
-    } else if t < 0.26 {
-        1.12 * ease_out_cubic(t / 0.26)
-    } else if t < 0.94 {
-        let p = (t - 0.26) / 0.68;
-        1.12 - 0.24 * ease_in_out(p)
-    } else if t < 1.68 {
-        let p = (t - 0.94) / 0.74;
-        0.88 * (1.0 - ease_out_back(p))
-    } else {
-        0.0
-    }
-}
-
-fn wordmark_pin_shape(w: f32, h: f32, o: Pal, t: f32, seed: u32, hover: bool) -> Shape {
-    let margin_x = (w * 0.035).clamp(2.0, 16.0);
-    let margin_y = (h * 0.08).clamp(1.0, 12.0);
-    let pitch = ((w - margin_x * 2.0) / WM_COLS)
-        .min((h - margin_y * 2.0) / WM_ROWS)
-        .max(1.0);
-    let content_w = WM_COLS * pitch;
-    let content_h = WM_ROWS * pitch;
-    let ox = (w - content_w) * 0.5;
-    let oy = (h - content_h) * 0.5;
-    let gap = pitch * 0.20;
-    let block = (pitch - gap).max(0.6);
-    let radius = (block * 0.24).min(4.0);
-    let center_x = ox + content_w * 0.5;
-    let center_y = oy + content_h * 0.5;
-    let half_w = (content_w * 0.5).max(1.0);
-    let half_h = (content_h * 0.5).max(1.0);
-
-    let rest_base = mix_color(o.muted, o.fg_soft, if hover { 0.48 } else { 0.18 })
-        .alpha(if hover { 0.95 } else { 0.82 });
-
-    let mut shape = Shape::new();
-    let mut pin_idx = 0u32;
-    for (letter_idx, glyph) in WORDMARK_GLYPHS.iter().enumerate() {
-        let letter_col = letter_idx as f32 * 6.0;
-        for (row, mask) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if (mask >> (4 - col)) & 1 == 0 {
-                    continue;
-                }
-                let gx = letter_col + col as f32;
-                let gy = row as f32;
-                let x = ox + gx * pitch + gap * 0.5;
-                let y = oy + gy * pitch + gap * 0.5;
-                let r1 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(1));
-                let r2 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(2));
-                let r3 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(3));
-                let r4 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(4));
-                let r5 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(5));
-                let delay = r5 * 0.10 + (gx / WM_COLS) * 0.05;
-                let flight = if t > 0.0 {
-                    wordmark_flight(t, delay)
-                } else {
-                    0.0
-                };
-                let rest_shade = 0.90 + 0.18 * pin_hash(0, pin_idx);
-                let mut color = scale_color(rest_base, rest_shade);
-                if hover && t <= 0.0 {
-                    color = mix_color(color, o.fg_soft, 0.16);
-                }
-                if flight.abs() > 0.001 || t > 0.0 {
-                    let burst = (flight.abs() / 1.12).clamp(0.0, 1.0);
-                    let wave = if t > 1.22 && t < 1.88 {
-                        let col_norm = gx / WM_COLS;
-                        let sweep = ((t - 1.22) / 0.56).clamp(0.0, 1.0) * 1.15 - 0.08;
-                        (1.0 - (col_norm - sweep).abs() * 5.5).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    color = mix_color(color, o.accent, burst * 0.82);
-                    color = mix_color(color, o.accent_hover, wave * 0.88);
-                    color = mix_color(color, o.text, wave * burst * 0.25);
-                    color = color.alpha(1.0);
-                    let cx = x + block * 0.5;
-                    let cy = y + block * 0.5;
-                    if flight.abs() > 0.001 {
-                        let nx = (cx - center_x) / half_w;
-                        let ny = (cy - center_y) / half_h;
-                        let ang = ny.atan2(nx) + (r1 - 0.5) * 2.25;
-                        let mag = 2.1 + 3.6 * r2 + 0.8 * (nx.abs() + ny.abs());
-                        let dx = ang.cos() * mag * pitch * flight;
-                        let dy = ang.sin() * mag * pitch * flight * 0.82
-                            + (0.9 + 1.9 * r4) * pitch * flight.max(0.0).powf(1.35);
-                        let scale = (1.0 + 0.30 * flight).clamp(0.78, 1.38);
-                        let rot = (r3 * 2.0 - 1.0) * (2.4 + 0.9 * r4) * flight;
-                        let half = block * 0.5 * scale;
-                        let (sin_r, cos_r) = rot.sin_cos();
-                        let mut pts = [[0.0_f32; 2]; 4];
-                        for (i, (sx, sy)) in [
-                            (-1.0_f32, -1.0_f32),
-                            (1.0, -1.0),
-                            (1.0, 1.0),
-                            (-1.0, 1.0),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let lx = sx * half;
-                            let ly = sy * half;
-                            pts[i] = [
-                                cx + dx + lx * cos_r - ly * sin_r,
-                                cy + dy + lx * sin_r + ly * cos_r,
-                            ];
-                        }
-                        shape = shape.fill(pts.to_vec(), color);
-                    } else {
-                        shape = shape.rounded_rect([x, y, block, block], radius, color);
-                    }
-                } else {
-                    shape = shape.rounded_rect([x, y, block, block], radius, color);
-                }
-                pin_idx += 1;
-            }
-        }
-    }
-
-    // A pair of eyes peeks out of the `d` counter on hover (a nod to the lodger in OpenCode Rune).
-    let eyes_visible = hover && (t <= 0.0 || wordmark_flight(t, 0.0).abs() < 0.04);
-    if eyes_visible {
-        let d_col = 5.0 * 6.0;
-        let eye_size = (block * 0.48).max(1.0);
-        let eye_y = oy + 4.0 * pitch;
-        for eye_col in [1.35_f32, 2.65_f32] {
-            let eye_x = ox + (d_col + eye_col) * pitch;
-            shape = shape.rounded_rect(
-                [
-                    eye_x - eye_size * 0.5,
-                    eye_y - eye_size * 0.5,
-                    eye_size,
-                    eye_size,
-                ],
-                eye_size * 0.42,
-                o.text,
-            );
-        }
-    }
-    shape
-}
-
-fn wordmark_pin_el(s: &State, o: Pal) -> El {
-    let t = s.wordmark_anim_t;
-    let seed = s.wordmark_anim_seed;
-    let hover = s.wordmark_hover;
+fn wordmark_pin_el(s: &State, _o: Pal) -> El {
+    let colors = wordmark::WmColors::everforest();
+    let board = s.wm_board.clone();
     el().key("landing-wordmark")
         .role("button")
-        .label("mgiaudit 标志，点击播放动画")
+        .label("MGIAUDIT 标志：点击或拖动摇动点阵，悬停时眼睛会探出")
         .focusable(true)
-        .press_on_return()
         .hit()
         .cursor(Cursor::Pointer)
         .w_full()
         .max_w(660.0)
-        .h(106.0)
+        .h(120.0)
         .mb(30.0)
-        .on_hover_change(|s: &mut State, inside, tx| {
-            if s.wordmark_hover != inside {
-                s.wordmark_hover = inside;
-                tx.instant();
+        .on_hover_change(|s: &mut State, inside, tx: &mut Tx| {
+            let now = tx.clock();
+            {
+                let mut b = s.wm_board.borrow_mut();
+                if inside {
+                    b.pointer_enter(now);
+                } else {
+                    b.pointer_leave(now);
+                }
             }
+            s.wm_rev.bump();
+            tx.wake_after(Duration::ZERO);
         })
-        .on_press(|s: &mut State, tx: &mut Tx| s.play_wordmark_animation(tx))
+        .on_pointer_move_local(|s: &mut State, e, tx: &mut Tx| {
+            let now = tx.clock();
+            s.wm_board
+                .borrow_mut()
+                .pointer_move(f64::from(e.x), f64::from(e.y), now);
+            s.wm_rev.bump();
+            tx.wake_after(Duration::ZERO);
+        })
+        .on_drag(|s: &mut State, d, tx: &mut Tx| {
+            let now = tx.clock();
+            {
+                let mut b = s.wm_board.borrow_mut();
+                match d.phase {
+                    Phase::Down => b.pointer_down(f64::from(d.x), f64::from(d.y), now),
+                    Phase::Move => b.pointer_drag(f64::from(d.x), f64::from(d.y), now),
+                    Phase::Up => b.pointer_up(now),
+                }
+            }
+            s.wm_rev.bump();
+            tx.wake_after(Duration::ZERO);
+        })
+        .on_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            let press =
+                matches!(ev.key, Key::Enter) || matches!(&ev.key, Key::Text(t) if t == " ");
+            if press {
+                let now = tx.clock();
+                s.wm_board.borrow_mut().knock_center(now);
+                s.wm_rev.bump();
+                tx.wake_after(Duration::ZERO);
+            }
+            press
+        })
         .child(
-            canvas_with(move |[w, h], _scale| wordmark_pin_shape(w, h, o, t, seed, hover))
-                .key("landing-wordmark-canvas")
-                .w_full()
-                .h_full()
-                .a11y_hidden(),
+            canvas_with_live(&s.wm_rev, move |[w, h], _scale, shape| {
+                board.borrow_mut().draw_sized(w, h, shape, &colors)
+            })
+            .key("landing-wordmark-canvas")
+            .w_full()
+            .h_full()
+            .a11y_hidden(),
         )
 }
 
 fn wordmark_static_el(o: Pal) -> El {
-    canvas_with(move |[w, h], _scale| wordmark_pin_shape(w, h, o, 0.0, 0, false))
+    let face = o.muted;
+    let counter = o.faint.alpha(0.35);
+    canvas_with(move |[w, h], _scale| wordmark::flat_shape(w, h, face, counter))
 }
 
 static TARGET_ICON: Icon = Icon {
@@ -2045,60 +2851,230 @@ struct Pal {
 }
 
 fn pal() -> Pal {
-    let cream = Color::srgb(0xd3c6aa);
-    let green = Color::srgb(0xa7c080);
-    Pal {
-        root: Color::srgb(0x21282d),
-        panel: Color::srgb(0x2d353b),
-        surface: Color::srgb(0x353d43),
-        layer2: Color::srgb(0x3e454b),
-        input: Color::srgb(0x2d353b),
-        border: cream.alpha(0.13),
-        border_weak: cream.alpha(0.075),
-        text: cream,
-        fg_soft: Color::srgb(0xc5bba3),
-        muted: Color::srgb(0x96a093),
-        faint: Color::srgb(0x7a8176),
-        accent: green,
-        accent_hover: Color::srgb(0xb6cb95),
-        accent_ink: Color::srgb(0x1f272b),
-        hover: Color::srgb(0x2e3539),
-        pick_hover: Color::srgb(0x39433f),
-        success: green,
-        danger: Color::srgb(0xe67e80),
+    match ui_theme() {
+        1 => {
+            let ink = Color::srgb(0xf0f2f6);
+            Pal {
+                root: Color::srgb(0x111318),
+                panel: Color::srgb(0x181b22),
+                surface: Color::srgb(0x20242d),
+                layer2: Color::srgb(0x2a2f3a),
+                input: Color::srgb(0x171a21),
+                border: ink.alpha(0.14),
+                border_weak: ink.alpha(0.08),
+                text: ink,
+                fg_soft: Color::srgb(0xd3d8e2),
+                muted: Color::srgb(0x9aa3b2),
+                faint: Color::srgb(0x77808f),
+                accent: Color::srgb(0x6ea8fe),
+                accent_hover: Color::srgb(0x8bb8ff),
+                accent_ink: Color::srgb(0x0b1220),
+                hover: Color::srgb(0x232833),
+                pick_hover: Color::srgb(0x2b3342),
+                success: Color::srgb(0x7ee787),
+                danger: Color::srgb(0xff7b72),
+            }
+        }
+        2 => {
+            let ink = Color::srgb(0x2e3238);
+            Pal {
+                root: Color::srgb(0xe9e3d5),
+                panel: Color::srgb(0xf7f4ec),
+                surface: Color::srgb(0xfffdf8),
+                layer2: Color::srgb(0xe8e1d3),
+                input: Color::srgb(0xf2ede2),
+                border: ink.alpha(0.14),
+                border_weak: ink.alpha(0.08),
+                text: ink,
+                fg_soft: Color::srgb(0x414750),
+                muted: Color::srgb(0x5f6772),
+                faint: Color::srgb(0x848b95),
+                accent: Color::srgb(0x3f7d5a),
+                accent_hover: Color::srgb(0x4d946c),
+                accent_ink: Color::srgb(0xffffff),
+                hover: Color::srgb(0xe7e0d2),
+                pick_hover: Color::srgb(0xded7c8),
+                success: Color::srgb(0x3f7d5a),
+                danger: Color::srgb(0xc14b45),
+            }
+        }
+        _ => {
+            let cream = Color::srgb(0xd3c6aa);
+            let green = Color::srgb(0xa7c080);
+            Pal {
+                root: Color::srgb(0x21282d),
+                panel: Color::srgb(0x2d353b),
+                surface: Color::srgb(0x353d43),
+                layer2: Color::srgb(0x3e454b),
+                input: Color::srgb(0x2d353b),
+                border: cream.alpha(0.13),
+                border_weak: cream.alpha(0.075),
+                text: cream,
+                fg_soft: Color::srgb(0xc5bba3),
+                muted: Color::srgb(0x96a093),
+                faint: Color::srgb(0x7a8176),
+                accent: green,
+                accent_hover: Color::srgb(0xb6cb95),
+                accent_ink: Color::srgb(0x1f272b),
+                hover: Color::srgb(0x2e3539),
+                pick_hover: Color::srgb(0x39433f),
+                success: green,
+                danger: Color::srgb(0xe67e80),
+            }
+        }
     }
 }
 
+static UI_FONT_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f800000);
+static UI_FONT_MONO: AtomicBool = AtomicBool::new(false);
+static UI_THEME: AtomicU8 = AtomicU8::new(0);
+static UI_LANGUAGE_EN: AtomicBool = AtomicBool::new(false);
+static UI_ZOOM_BITS: AtomicU32 = AtomicU32::new(0x3f800000);
+static UI_SEND_ENTER_NEWLINE: AtomicBool = AtomicBool::new(false);
+static UI_COMPOSER_MAX_LINES: AtomicUsize = AtomicUsize::new(COMPOSER_MAX_LINES);
+static UI_HISTORY_ENABLED: AtomicBool = AtomicBool::new(true);
+static UI_QUEUE_ENABLED: AtomicBool = AtomicBool::new(true);
+static UI_RESTORE_FAILED_DRAFT: AtomicBool = AtomicBool::new(true);
+static UI_PREVIEW_ROWS: AtomicUsize = AtomicUsize::new(6);
+
+fn ui_theme() -> u8 {
+    UI_THEME.load(Ordering::Relaxed)
+}
+
+fn ui_dark() -> bool {
+    ui_theme() != 2
+}
+
+fn ui_language_en() -> bool {
+    UI_LANGUAGE_EN.load(Ordering::Relaxed)
+}
+
+fn tr(zh: &'static str, en: &'static str) -> &'static str {
+    if ui_language_en() { en } else { zh }
+}
+
+fn ui_zoom() -> f32 {
+    f32::from_bits(UI_ZOOM_BITS.load(Ordering::Relaxed)).clamp(0.8, 1.5)
+}
+
+fn ui_return_inserts_newline() -> bool {
+    UI_SEND_ENTER_NEWLINE.load(Ordering::Relaxed)
+}
+
+fn ui_composer_max_lines() -> usize {
+    UI_COMPOSER_MAX_LINES
+        .load(Ordering::Relaxed)
+        .clamp(COMPOSER_MIN_LINES, 16)
+}
+
+fn ui_history_enabled() -> bool {
+    UI_HISTORY_ENABLED.load(Ordering::Relaxed)
+}
+
+fn ui_queue_enabled() -> bool {
+    UI_QUEUE_ENABLED.load(Ordering::Relaxed)
+}
+
+fn ui_restore_failed_draft() -> bool {
+    UI_RESTORE_FAILED_DRAFT.load(Ordering::Relaxed)
+}
+
+fn ui_preview_rows() -> usize {
+    UI_PREVIEW_ROWS.load(Ordering::Relaxed).clamp(2, 20)
+}
+
+fn ui_font_scale() -> f32 {
+    f32::from_bits(UI_FONT_SCALE_BITS.load(Ordering::Relaxed)).clamp(0.85, 1.55)
+}
+
+fn ui_style(size: f32, weight: f32, line_height: f32, force_mono: bool) -> TextStyle {
+    let scale = ui_font_scale();
+    let style = TextStyle::new(size * scale, weight).lh(line_height * scale);
+    if force_mono || UI_FONT_MONO.load(Ordering::Relaxed) {
+        style.mono()
+    } else {
+        style
+    }
+}
+
+fn apply_ui_preferences(settings: &Value) {
+    let ui = &settings["ui"];
+    let size = ui["font_size"].as_f64().unwrap_or(13.5).clamp(11.0, 20.0) as f32;
+    let scale = (size / 13.5).clamp(0.85, 1.55);
+    UI_FONT_SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
+    let mono = ui["font_family"].as_str() == Some("mono");
+    UI_FONT_MONO.store(mono, Ordering::Relaxed);
+
+    let prefs = &settings["preferences"];
+    let language = prefs["language"].as_str().unwrap_or("zh");
+    UI_LANGUAGE_EN.store(language == "en", Ordering::Relaxed);
+    let theme = prefs["theme"].as_str().unwrap_or("everforest");
+    UI_THEME.store(
+        match theme {
+            "opencode" => 1,
+            "light" => 2,
+            _ => 0,
+        },
+        Ordering::Relaxed,
+    );
+    let zoom = prefs["zoom"].as_f64().unwrap_or(1.0).clamp(0.8, 1.5) as f32;
+    UI_ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
+    let send_newline = prefs["send_shortcut"].as_str() == Some("ctrl_enter");
+    UI_SEND_ENTER_NEWLINE.store(send_newline, Ordering::Relaxed);
+    let max_lines = prefs["composer_max_lines"]
+        .as_u64()
+        .unwrap_or(COMPOSER_MAX_LINES as u64)
+        .clamp(COMPOSER_MIN_LINES as u64, 16) as usize;
+    UI_COMPOSER_MAX_LINES.store(max_lines, Ordering::Relaxed);
+    UI_HISTORY_ENABLED.store(
+        prefs["history_enabled"].as_bool().unwrap_or(true),
+        Ordering::Relaxed,
+    );
+    UI_QUEUE_ENABLED.store(
+        prefs["queue_enabled"].as_bool().unwrap_or(true),
+        Ordering::Relaxed,
+    );
+    UI_RESTORE_FAILED_DRAFT.store(
+        prefs["restore_failed_draft"].as_bool().unwrap_or(true),
+        Ordering::Relaxed,
+    );
+    let rows = prefs["preview_rows"]
+        .as_u64()
+        .unwrap_or(6)
+        .clamp(2, 20) as usize;
+    UI_PREVIEW_ROWS.store(rows, Ordering::Relaxed);
+}
+
 fn f_body() -> TextStyle {
-    TextStyle::new(13.5, 400.0).lh(20.0)
+    ui_style(13.5, 400.0, 20.0, false)
 }
 
 fn f_label() -> TextStyle {
-    TextStyle::new(13.0, 500.0).lh(18.0)
+    ui_style(13.0, 500.0, 18.0, false)
 }
 
 fn f_small() -> TextStyle {
-    TextStyle::new(12.0, 400.0).lh(16.0)
+    ui_style(12.0, 400.0, 16.0, false)
 }
 
 fn f_title() -> TextStyle {
-    TextStyle::new(14.5, 600.0).lh(21.0)
+    ui_style(14.5, 600.0, 21.0, false)
 }
 
 fn f_heading() -> TextStyle {
-    TextStyle::new(21.0, 600.0).lh(29.0)
+    ui_style(21.0, 600.0, 29.0, false)
 }
 
 fn f_mono() -> TextStyle {
-    TextStyle::new(12.0, 400.0).lh(19.0).mono()
+    ui_style(12.0, 400.0, 19.0, true)
 }
 
 fn f_nav() -> TextStyle {
-    TextStyle::new(14.0, 400.0).lh(20.0)
+    ui_style(14.0, 400.0, 20.0, false)
 }
 
 fn f_input() -> TextStyle {
-    TextStyle::new(15.0, 400.0).lh(22.0)
+    ui_style(15.0, 400.0, 22.0, false)
 }
 
 fn ui_button(
@@ -2121,7 +3097,7 @@ fn ui_button(
             .child(
                 text(label.clone())
                     .font(if primary {
-                        TextStyle::new(13.5, 600.0).lh(18.0)
+                        ui_style(13.5, 600.0, 18.0, false)
                     } else {
                         f_label()
                     })
@@ -2131,7 +3107,7 @@ fn ui_button(
         row().child(
             text(label.clone())
                 .font(if primary {
-                    TextStyle::new(13.5, 600.0).lh(18.0)
+                    ui_style(13.5, 600.0, 18.0, false)
                 } else {
                     f_label()
                 })
@@ -2162,6 +3138,43 @@ fn ui_button(
         } else {
             o.text.alpha(0.10)
         })
+        .child(content)
+}
+
+fn ui_danger_button(
+    key: impl Into<String>,
+    label: impl Into<String>,
+    glyph: Option<&'static Icon>,
+    disabled: bool,
+    o: Pal,
+) -> El {
+    let key = key.into();
+    let label = label.into();
+    let ink = Color::WHITE;
+    let content = if let Some(glyph) = glyph {
+        row()
+            .gap(7.0)
+            .center_y()
+            .child(icon(glyph, 15.0).color(ink))
+            .child(text(label.clone()).font(f_label()).color(ink))
+    } else {
+        row().child(text(label.clone()).font(f_label()).color(ink))
+    };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .disabled(disabled)
+        .h(34.0)
+        .px(14.0)
+        .center()
+        .radius(9.0)
+        .fill(o.danger)
+        .opacity(if disabled { 0.55 } else { 1.0 })
+        .hover_fill(o.danger.brightness(1.12))
+        .press_fill(o.danger.brightness(0.88))
         .child(content)
 }
 
@@ -2261,6 +3274,22 @@ fn caption_button(
     label: &'static str,
     close: bool,
 ) -> El {
+    let dark = ui_dark();
+    let hover = if dark {
+        Color::WHITE.alpha(0.09)
+    } else {
+        Color::BLACK.alpha(0.08)
+    };
+    let press = if dark {
+        Color::WHITE.alpha(0.15)
+    } else {
+        Color::BLACK.alpha(0.14)
+    };
+    let ink = if dark {
+        Color::srgb(0xe4e4e4)
+    } else {
+        Color::srgb(0x30343b)
+    };
     el().key(key)
         .role("button")
         .label(label)
@@ -2274,18 +3303,18 @@ fn caption_button(
         .hover_fill(if close {
             Color::srgb(0xc42b1c)
         } else {
-            Color::WHITE.alpha(0.09)
+            hover
         })
         .press_fill(if close {
             Color::srgb(0xb32a1c)
         } else {
-            Color::WHITE.alpha(0.15)
+            press
         })
         .no_window_drag()
         .child(icon(glyph, 15.0).color(if close {
             Color::srgb(0xf0f0f0)
         } else {
-            Color::srgb(0xe4e4e4)
+            ink
         }))
 }
 
@@ -2310,20 +3339,24 @@ fn titlebar(o: Pal, maximized: bool) -> El {
         )
         .child(spacer())
         .child(
-            caption_button("win-min", &WIN_MIN, "最小化", false)
+            caption_button("win-min", &WIN_MIN, tr("最小化", "Minimize"), false)
                 .on_press(|_: &mut State, tx: &mut Tx| tx.minimize()),
         )
         .child(
             caption_button(
                 "win-max",
                 max_icon,
-                if maximized { "还原窗口" } else { "最大化" },
+                if maximized {
+                    tr("还原窗口", "Restore window")
+                } else {
+                    tr("最大化", "Maximize")
+                },
                 false,
             )
             .on_press(|_: &mut State, tx: &mut Tx| tx.toggle_maximized()),
         )
         .child(
-            caption_button("win-close", &WIN_CLOSE, "关闭窗口", true)
+            caption_button("win-close", &WIN_CLOSE, tr("关闭窗口", "Close window"), true)
                 .on_press(|_: &mut State, tx: &mut Tx| tx.close_window()),
         )
 }
@@ -2357,7 +3390,12 @@ fn nav_button(
         .press_fill(o.layer2)
         .hover_group()
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            if s.page != page {
+            if page == Page::Task {
+                s.start_new_session(tx);
+            } else if s.page != page {
+                if page == Page::Settings {
+                    s.settings_section = SettingsSection::Workspace;
+                }
                 s.page = page;
                 tx.color_motion(Spring::new(0.18, 0.0));
                 tx.motion(Spring::new(0.26, 0.0));
@@ -2410,7 +3448,11 @@ fn sidebar(s: &State, o: Pal) -> El {
                     } else {
                         &ic::SIDEBAR
                     },
-                    if expanded { "收起侧栏" } else { "展开侧栏" },
+                    if expanded {
+                        tr("收起侧栏", "Collapse sidebar")
+                    } else {
+                        tr("展开侧栏", "Expand sidebar")
+                    },
                     false,
                     o.faint,
                     o,
@@ -2428,11 +3470,9 @@ fn sidebar(s: &State, o: Pal) -> El {
         .px(if expanded { 10.0 } else { 8.0 })
         .pt(8.0);
     for (page, label, glyph) in [
-        (Page::Task, "新建", &ic::NEW_SESSION),
-        (Page::Mask, "脱敏", &ic::SHIELD),
-        (Page::Restore, "还原", &ic::ARROW_UNDO_DOWN),
-        (Page::Files, "下载", &ic::DOWNLOAD),
-        (Page::Settings, "设置", &ic::SETTINGS_GEAR),
+        (Page::Task, "LLM", &ic::NEW_SESSION),
+        (Page::Mask, tr("脱敏", "Mask"), &ic::SHIELD),
+        (Page::Restore, tr("还原", "Restore"), &ic::ARROW_UNDO_DOWN),
     ] {
         nav = nav.child(nav_button(page, label, glyph, o, s.page == page, expanded));
     }
@@ -2447,69 +3487,167 @@ fn sidebar(s: &State, o: Pal) -> El {
                 .px(20.0)
                 .gap(8.0)
                 .center_y()
-                .child(text("任务记录").font(f_nav()).color(o.faint).grow(1.0))
                 .child(
-                    text(format!("{}", s.runs.len()))
+                    text(tr("会话", "Sessions"))
+                        .font(f_nav())
+                        .color(o.faint)
+                        .grow(1.0),
+                )
+                .child(
+                    text(format!("{}", s.sessions.len()))
                         .font(f_small())
                         .color(o.faint.alpha(0.85)),
+                )
+                .child(
+                    ui_icon_button(
+                        "sidebar-new-session",
+                        &ic::PLUS,
+                        tr("新建会话", "New session"),
+                        s.busy,
+                        o.faint,
+                        o,
+                    )
+                    .size(26.0, 26.0)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
                 ),
         );
 
-        let mut runs_col = col().w_full().gap(2.0).px(10.0).pt(2.0);
-        for run in s.runs.iter().take(12) {
-            let id = as_str(run, "id");
-            let label = as_str(run, "masked_filename");
-            let source = as_str(run, "source_filename");
-            let name = if label.is_empty() { source } else { label };
-            let id_click = id.clone();
-            let name_for_label = name.clone();
-            runs_col = runs_col.child(
-                row()
-                    .key(format!("side-run-{id}"))
-                    .role("button")
-                    .label(name_for_label.clone())
-                    .focusable(true)
-                    .press_on_return()
-                    .cursor(Cursor::Pointer)
+        let mut sessions_col = col().w_full().gap(2.0).px(10.0).pt(2.0);
+        if s.sessions.is_empty() {
+            sessions_col = sessions_col.child(
+                col()
                     .w_full()
-                    .h(36.0)
-                    .px(12.0)
-                    .gap(11.0)
-                    .center_y()
-                    .radius(8.0)
-                    .fill(Color::TRANSPARENT)
-                    .hover_fill(o.hover)
-                    .press_fill(o.layer2)
-                    .hover_group()
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        s.page = Page::Restore;
-                        s.notice = Some(format!("已切换到还原记录：{id_click}"));
-                        tx.color_motion(Spring::new(0.18, 0.0));
-                        tx.motion(Spring::new(0.26, 0.0));
-                    })
-                    .child(icon(&ic::FILE_DOCUMENT, 17.0).color(o.faint).group_color(o.muted))
+                    .padding(12.0)
+                    .gap(3.0)
                     .child(
-                        text(name)
+                        text(tr("还没有会话", "No sessions yet"))
                             .font(f_label())
+                            .color(o.muted),
+                    )
+                    .child(
+                        text(tr(
+                            "在首页输入问题或引用文件，发送后会自动创建会话。",
+                            "Type a question or attach a file on the home screen to start a session.",
+                        ))
+                            .font(f_small())
                             .color(o.faint)
-                            .group_color(o.muted)
-                            .grow(1.0)
-                            .truncate(),
+                            .wrap(),
                     ),
             );
+        } else {
+            for (idx, session) in s.sessions.iter().take(60).enumerate() {
+                let id = as_str(session, "id");
+                if id.is_empty() {
+                    continue;
+                }
+                let title = as_str(session, "title");
+                let updated_raw = parsed_date(&as_str(session, "updated_at"));
+                let updated: String = updated_raw.chars().take(16).collect();
+                let count = as_u64(session, "message_count");
+                let active = s.current_session_id.as_deref() == Some(id.as_str());
+                let id_click = id.clone();
+                let id_del = id.clone();
+                let title_label = title.clone();
+                sessions_col = sessions_col.child(
+                    row()
+                        .key(format!("session-row-{idx}"))
+                        .w_full()
+                        .h(48.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(if active { o.hover } else { Color::TRANSPARENT })
+                        .hover_fill(o.hover)
+                        .child(
+                            row()
+                                .key(format!("session-{id}"))
+                                .role("button")
+                                .label(format!("{}：{title_label}", tr("会话", "Session")))
+                                .focusable(true)
+                                .press_on_return()
+                                .cursor(Cursor::Pointer)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .h(42.0)
+                                .px(8.0)
+                                .gap(10.0)
+                                .center_y()
+                                .radius(7.0)
+                                .hover_fill(o.hover)
+                                .press_fill(o.layer2)
+                                .hover_group()
+                                .on_press(move |s: &mut State| s.select_session(id_click.clone()))
+                                .child(
+                                    icon(&ic::COMMENT, 16.0)
+                                        .color(if active { o.accent } else { o.faint })
+                                        .group_color(o.muted),
+                                )
+                                .child(
+                                    col()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(1.0)
+                                        .child(
+                                            text(title)
+                                                .font(f_label())
+                                                .color(if active { o.text } else { o.muted })
+                                                .group_color(o.text)
+                                                .truncate(),
+                                        )
+                                        .child(
+                                            text(format!(
+                                                "{updated} · {count} {}",
+                                                tr("条", "msgs")
+                                            ))
+                                                .font(f_small())
+                                                .color(o.faint)
+                                                .truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            ui_icon_button(
+                                format!("session-del-{id}"),
+                                &ic::CLOSE_SMALL,
+                                tr("删除会话", "Delete session"),
+                                s.busy,
+                                o.faint,
+                                o,
+                            )
+                            .size(24.0, 24.0)
+                            .on_press(move |s: &mut State| s.delete_session(id_del.clone())),
+                        ),
+                );
+            }
         }
         inner = inner.child(
             col()
-                .key("sidebar-runs")
+                .key("sidebar-sessions")
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(runs_col),
+                .child(sessions_col),
         );
     } else {
         inner = inner.child(col().w_full().grow(1.0).min_h(0.0));
     }
+
+    inner = inner.child(
+        col()
+            .w_full()
+            .px(if expanded { 10.0 } else { 8.0 })
+            .pb(10.0)
+            .pt(6.0)
+            .child(nav_button(
+                Page::Settings,
+                tr("设置", "Settings"),
+                &ic::SETTINGS_GEAR,
+                o,
+                s.page == Page::Settings,
+                expanded,
+            )),
+    );
 
     el().key("sidebar")
         .h_full()
@@ -2586,6 +3724,88 @@ fn page_task(s: &State, o: Pal) -> El {
         .border(1.0, o.border_weak)
         .shadow(18.0, 40.0, Color::BLACK.alpha(0.22));
 
+    // Queued prompts (OpenCode Rune's queue face): visible above the draft while
+    // a response is running; each can be removed or the whole queue cleared.
+    if !s.task_queue.is_empty() {
+        let mut queue_box = col().w_full().gap(4.0).pb(8.0);
+        queue_box = queue_box.child(
+            row()
+                .w_full()
+                .h(24.0)
+                .px(2.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&ic::COMMENT, 14.0).color(o.accent))
+                .child(
+                    text(if ui_language_en() {
+                        format!("Queued · {}", s.task_queue.len())
+                    } else {
+                        format!("排队中 · {} 条", s.task_queue.len())
+                    })
+                        .font(f_small())
+                        .color(o.muted)
+                        .grow(1.0),
+                )
+                .child(
+                    row()
+                        .key("task-queue-clear")
+                        .role("button")
+                        .label(tr("清空排队消息", "Clear queued prompts"))
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .h(22.0)
+                        .px(7.0)
+                        .center_y()
+                        .radius(5.0)
+                        .hover_fill(o.hover)
+                        .press_fill(o.layer2)
+                        .on_press(|s: &mut State| s.clear_queued_prompts())
+                        .child(text(tr("清空", "Clear")).font(f_small()).color(o.faint)),
+                ),
+        );
+        for (idx, queued) in s.task_queue.iter().enumerate() {
+            let label = queued.question.clone();
+            let file_count = queued.files.len();
+            let detail = if file_count > 0 {
+                if ui_language_en() {
+                    format!("{file_count} attachments")
+                } else {
+                    format!("{file_count} 个附件")
+                }
+            } else {
+                tr("无附件", "No attachments").to_owned()
+            };
+            queue_box = queue_box.child(
+                row()
+                    .key(format!("task-queued-{idx}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(o.panel)
+                    .border(1.0, o.border_weak)
+                    .child(text(label).font(f_small()).color(o.fg_soft).grow(1.0).truncate())
+                    .child(text(detail).font(f_small()).color(o.faint))
+                    .child(
+                        ui_icon_button(
+                            format!("task-queued-rm-{idx}"),
+                            &ic::CLOSE_SMALL,
+                            format!("{} {idx}", tr("移除排队消息", "Remove queued prompt")),
+                            false,
+                            o.faint,
+                            o,
+                        )
+                        .size(22.0, 22.0)
+                        .on_press(move |s: &mut State| s.remove_queued_prompt(idx)),
+                    ),
+            );
+        }
+        composer = composer.child(queue_box);
+    }
+
     if !s.task_files.is_empty() {
         let mut chips = row().w_full().gap(6.0).flex_wrap().pb(8.0).px(2.0);
         for (idx, (path, name)) in s.task_files.iter().enumerate() {
@@ -2596,14 +3816,15 @@ fn page_task(s: &State, o: Pal) -> El {
                     ui_icon_button(
                         format!("task-rm-{idx}"),
                         &ic::CLOSE_SMALL,
-                        format!("移除 {name_for_label}"),
-                        s.busy,
+                        format!("{} {name_for_label}", tr("移除", "Remove")),
+                        s.task_phase.active(),
                         o.faint,
                         o,
                     )
                     .size(20.0, 20.0)
                     .on_press(move |s: &mut State| {
                         s.task_files.retain(|(p, _)| p != &path_remove);
+                        s.save_current_draft();
                     }),
                 ),
             );
@@ -2611,71 +3832,100 @@ fn page_task(s: &State, o: Pal) -> El {
         composer = composer.child(chips);
     }
 
-    let input = text_input(&s.task_question, f_input())
-        .key("task-question")
-        .label("分析需求")
-        .placeholder(
-            "输入需求，@ 引用当前目录文件，/ 调用命令…",
-            o.faint,
+    // Auto-growing prompt editor ported from OpenCode Rune's composer: grows
+    // from one line up to the preference max lines, then scrolls internally.
+    let shortcut_hint = if ui_return_inserts_newline() {
+        tr(
+            "Ctrl/⌘+Enter 发送，Enter 换行",
+            "Ctrl/⌘+Enter sends, Enter inserts newline",
         )
-        .color(o.text)
-        .w_full()
-        .h(82.0)
-        .px(6.0)
-        .pt(6.0)
-        .pb(10.0)
-        .radius(0.0)
-        .fill(Color::TRANSPARENT)
-        .border(0.0, Color::TRANSPARENT)
-        .focus_border(Color::TRANSPARENT)
-        .on_edit(|s: &mut State| s.task_edit_changed())
-        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
-            let Some((trigger, items)) = task_composer_suggestions(s) else {
-                return false;
-            };
-            match &ev.key {
-                Key::Down => {
-                    s.task_popup_index = (s.task_popup_index + 1) % items.len();
-                    tx.instant();
-                    true
+    } else {
+        tr(
+            "Enter 发送，Shift+Enter 换行",
+            "Enter sends, Shift+Enter inserts newline",
+        )
+    };
+    let placeholder_text = if ui_language_en() {
+        format!("Ask a question, @ files, / commands ({shortcut_hint})…")
+    } else {
+        format!("输入问题，@ 引用文件，/ 调用命令（{shortcut_hint}）…")
+    };
+    let input = auto_grow(
+        text_input(&s.task_question, f_input())
+            .key("task-question")
+            .label(tr("输入问题", "Prompt"))
+            .placeholder(placeholder_text, o.faint)
+            .color(o.text)
+            .w_full()
+            .min_h(24.0)
+            .px(6.0)
+            .pt(6.0)
+            .pb(10.0)
+            .radius(0.0)
+            .fill(Color::TRANSPARENT)
+            .border(0.0, Color::TRANSPARENT)
+            .focus_border(Color::TRANSPARENT)
+            .return_inserts_newline(ui_return_inserts_newline())
+            .on_edit(|s: &mut State| s.task_edit_changed())
+            .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                let Some((trigger, items)) = task_composer_suggestions(s) else {
+                    return false;
+                };
+                match &ev.key {
+                    Key::Down => {
+                        s.task_popup_index = (s.task_popup_index + 1) % items.len();
+                        tx.instant();
+                        true
+                    }
+                    Key::Up => {
+                        s.task_popup_index = if s.task_popup_index == 0 {
+                            items.len() - 1
+                        } else {
+                            s.task_popup_index - 1
+                        };
+                        tx.instant();
+                        true
+                    }
+                    Key::Enter | Key::Tab => {
+                        let idx = s.task_popup_index.min(items.len() - 1);
+                        let action = items[idx].action.clone();
+                        s.apply_suggestion(action, trigger.start, trigger.end, tx);
+                        true
+                    }
+                    Key::Escape => {
+                        s.task_popup_dismissed = trigger.token.clone();
+                        tx.instant();
+                        true
+                    }
+                    _ => false,
                 }
-                Key::Up => {
-                    s.task_popup_index = if s.task_popup_index == 0 {
-                        items.len() - 1
-                    } else {
-                        s.task_popup_index - 1
-                    };
-                    tx.instant();
-                    true
-                }
-                Key::Enter | Key::Tab => {
-                    let idx = s.task_popup_index.min(items.len() - 1);
-                    let action = items[idx].action.clone();
-                    s.apply_suggestion(action, trigger.start, trigger.end, tx);
-                    true
-                }
-                Key::Escape => {
-                    s.task_popup_dismissed = trigger.token.clone();
-                    tx.instant();
-                    true
-                }
-                _ => false,
-            }
-        })
-        .on_submit(|s: &mut State, _| s.begin_agent());
+            })
+            .on_input_key(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| s.task_input_key(ev, tx))
+            .on_submit(|s: &mut State, _| s.begin_agent()),
+        COMPOSER_MIN_LINES,
+        ui_composer_max_lines(),
+    );
 
     let suggestion_popup = task_composer_suggestions(s).map(|(trigger, items)| {
         let active = s.task_popup_index.min(items.len().saturating_sub(1));
         let is_files = matches!(trigger.kind, TaskTriggerKind::Files);
         let header_label = if is_files {
-            format!("@ 当前目录文件 · {}", s.recent_dir.display())
+            format!(
+                "{} · {}",
+                tr("@ 当前目录文件", "@ files in"),
+                s.recent_dir.display()
+            )
         } else {
-            "/ 可用命令".to_owned()
+            tr("/ 可用命令", "/ commands").to_owned()
         };
         let mut list = col()
             .key("task-suggestions")
             .role("listbox")
-            .label(if is_files { "当前目录文件" } else { "命令" })
+            .label(if is_files {
+                tr("当前目录文件", "Files in current folder")
+            } else {
+                tr("命令", "Commands")
+            })
             .w_full()
             .gap(2.0)
             .padding(6.0)
@@ -2751,19 +4001,40 @@ fn page_task(s: &State, o: Pal) -> El {
 
     let llm = &s.settings["llm"];
     let model_label = if llm["mock"].as_bool().unwrap_or(false) {
-        "本地 / Mock".to_owned()
+        tr("本地 / Mock", "Local / Mock").to_owned()
     } else if llm["has_api_key"].as_bool().unwrap_or(false) {
         format!(
             "{} · {}",
             llm["model"].as_str().unwrap_or("API"),
             if llm["mode"].as_str() == Some("direct") {
-                "直出"
+                tr("直出", "Direct")
             } else {
-                "代码"
+                tr("代码", "Code")
             }
         )
     } else {
-        "未配置 API".to_owned()
+        tr("未配置 API", "API not configured").to_owned()
+    };
+
+    let agent_active = s.task_phase.active();
+    let stopping = s.task_stopping();
+    let submit_label = if stopping {
+        tr("停止", "Stop")
+    } else {
+        tr("发送", "Send")
+    };
+    let submit_glyph = if stopping { &ic::STOP } else { &ic::ARROW_UP };
+    let submit_disabled = if stopping {
+        false
+    } else if agent_active {
+        !s.task_ready()
+    } else {
+        s.busy || !s.task_ready()
+    };
+    let submit_action: fn(&mut State, &mut Tx) = if stopping {
+        |s, tx| s.stop_agent(tx)
+    } else {
+        |s, _tx| s.begin_agent()
     };
 
     let toolbar = row()
@@ -2775,8 +4046,8 @@ fn page_task(s: &State, o: Pal) -> El {
             ui_icon_button(
                 "task-pick",
                 &ic::PLUS,
-                "上传文件",
-                s.busy,
+                tr("添加附件", "Attach file"),
+                s.busy || agent_active,
                 o.faint,
                 o,
             )
@@ -2786,7 +4057,37 @@ fn page_task(s: &State, o: Pal) -> El {
             ui_tool_button(
                 "task-pipeline",
                 &ic::SHIELD,
-                "先脱敏 · 再分析",
+                if s.task_mask_first {
+                    tr("先脱敏 · 再回答", "Mask first · answer")
+                } else {
+                    tr("直接分析", "Direct analysis")
+                },
+                o,
+            )
+            .on_press(|s: &mut State| {
+                s.task_mask_first = !s.task_mask_first;
+                s.notice = Some(if s.task_mask_first {
+                    tr(
+                        "已切换为“先脱敏 · 再回答”：发送时先生成脱敏副本。",
+                        "Switched to “Mask first · answer”: a masked copy is saved on send.",
+                    )
+                    .into()
+                } else {
+                    tr(
+                        "已切换为“直接分析”：直接分析当前文件，不再先生成脱敏副本。",
+                        "Switched to “Direct analysis”: current file is used directly without a new masked copy.",
+                    )
+                    .into()
+                });
+            }),
+        )
+        .child(
+            ui_icon_button(
+                "task-pipeline-info",
+                &ic::HELP,
+                tr("处理方式说明", "How it works"),
+                s.busy,
+                o.faint,
                 o,
             )
             .on_press(|s: &mut State, tx: &mut Tx| {
@@ -2798,10 +4099,8 @@ fn page_task(s: &State, o: Pal) -> El {
             ui_tool_button("task-model", &ic::MODELS, model_label, o)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.page = Page::Settings;
-                    s.notice = Some(
-                        "可在“设置 → LLM API 连接”中自定义 Base URL、模型与 API Key。"
-                            .into(),
-                    );
+                    s.settings_section = SettingsSection::Api;
+                    s.notice = None;
                     tx.color_motion(Spring::new(0.18, 0.0));
                     tx.motion(Spring::new(0.26, 0.0));
                 }),
@@ -2810,15 +4109,15 @@ fn page_task(s: &State, o: Pal) -> El {
         .child(
             ui_button(
                 "task-run",
-                if s.busy { "分析中…" } else { "发送" },
-                Some(&ic::ARROW_UP),
+                submit_label,
+                Some(submit_glyph),
                 true,
-                s.busy,
+                submit_disabled,
                 o,
             )
             .h(34.0)
             .px(15.0)
-            .on_press(|s: &mut State| s.begin_agent()),
+            .on_press(submit_action),
         );
 
     composer = composer.child(input);
@@ -2827,157 +4126,419 @@ fn page_task(s: &State, o: Pal) -> El {
     }
     composer = composer.child(toolbar);
 
-    if s.task_result.is_none() {
+    let ws_text = match s.settings["workspace_dir"].as_str() {
+        Some(ws) => format!("{} · {ws}", tr("本地工作区", "Workspace")),
+        None => tr("本地工作区", "Workspace").to_owned(),
+    };
+    let ws_row = row()
+        .key("task-workspace")
+        .role("button")
+        .label(format!("{}：{ws_text}", tr("选择本地工作目录", "Choose workspace folder")))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(34.0)
+        .mt(12.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(8.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(o.hover)
+        .press_fill(o.layer2)
+        .hover_group()
+        .on_press(|s: &mut State, tx: &mut Tx| s.open_workspace_picker_direct(tx))
+        .child(icon(&TARGET_ICON, 18.0).color(o.muted).group_color(o.text))
+        .child(
+            text(ws_text)
+                .font(f_label())
+                .color(o.muted)
+                .group_color(o.text)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(icon(&ic::CHEVRON_DOWN, 14.0).color(o.faint));
+
+    if s.session_messages.is_empty() && !s.task_phase.active() {
         let mut root = col().w_full().max_w(800.0).items_center();
-
         root = root.child(wordmark_pin_el(s, o));
-
-        let mut composer_area = col().w_full().max_w(760.0).child(composer);
-        let mut ws_row = row()
+        let composer_area = col()
             .w_full()
-            .mt(16.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .child(icon(&TARGET_ICON, 18.0).color(o.muted));
-        let ws_text = match s.settings["workspace"]["root"].as_str() {
-            Some(ws) => format!("本地工作区 · {ws}"),
-            None => "本地工作区".to_owned(),
-        };
-        ws_row = ws_row
-            .child(text(ws_text).font(f_label()).color(o.muted).grow(1.0).truncate())
-            .child(icon(&ic::CHEVRON_DOWN, 14.0).color(o.faint));
-        composer_area = composer_area.child(ws_row);
+            .max_w(760.0)
+            .items_center()
+            .child(composer)
+            .child(ws_row);
         root = root.child(composer_area);
         return root;
     }
 
-    let mut root = col().w_full().max_w(780.0).gap(14.0);
+    let current_title = s
+        .current_session_id
+        .as_deref()
+        .and_then(|id| {
+            s.sessions
+                .iter()
+                .find(|item| as_str(item, "id") == id)
+                .map(|item| as_str(item, "title"))
+        })
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| tr("新会话", "New session").to_owned());
+    let mut root = col()
+        .key("task-conversation")
+        .w_full()
+        .max_w(860.0)
+        .h_full()
+        .min_h(0.0)
+        .items_center()
+        .gap(0.0);
     root = root.child(
         row()
+            .key("session-header")
             .w_full()
-            .gap(12.0)
+            .h(46.0)
+            .px(8.0)
+            .gap(8.0)
             .center_y()
-            .child(file_badge(&ic::CIRCLE_CHECK_BOLD, o))
+            .child(icon(&ic::COMMENT, 16.0).color(o.muted))
             .child(
-                col()
-                    .gap(2.0)
+                text(current_title)
+                    .font(f_title())
+                    .color(o.text)
                     .grow(1.0)
-                    .child(text("分析完成").font(f_heading()).color(o.text))
-                    .child(
-                        text("脱敏副本与分析报告已保存到本地工作区，结果已按 vault 还原。")
-                            .font(f_body())
-                            .color(o.muted),
-                    ),
+                    .truncate(),
+            )
+            .child(
+                ui_button(
+                    "new-session-top",
+                    tr("新会话", "New session"),
+                    Some(&ic::PLUS),
+                    false,
+                    s.busy,
+                    o,
+                )
+                    .h(30.0)
+                    .px(10.0)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
             ),
     );
-    root = root.child(composer);
-
-    let result = s.task_result.as_ref().unwrap();
-    let masked = &result["masked"];
-    let analysis = &result["analysis"];
-    let mut out = ui_card(o)
+    let mut messages_col = col()
+        .key("session-messages-list")
+        .w_full()
+        .gap(16.0)
         .padding(16.0)
+        .items_center();
+    for (idx, message) in s.session_messages.iter().enumerate() {
+        messages_col = messages_col.child(session_message_row(idx, message, o));
+    }
+    if s.task_phase.active() {
+        messages_col = messages_col.child(agent_working_row(s, o));
+    }
+    root = root.child(
+        col()
+            .key("session-messages")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(messages_col),
+    );
+    root = root.child(
+        col()
+            .w_full()
+            .max_w(780.0)
+            .items_center()
+            .pt(8.0)
+            .pb(4.0)
+            .child(composer)
+            .child(ws_row),
+    );
+    root
+}
+
+fn agent_working_row(s: &State, o: Pal) -> El {
+    let label = if s.task_phase == RunPhase::Stopping {
+        tr("正在停止…", "Stopping…").to_owned()
+    } else if !s.busy_msg.is_empty() {
+        s.busy_msg.clone()
+    } else {
+        tr("正在生成回答…", "Generating answer…").to_owned()
+    };
+    let detail = if s.job_elapsed.is_empty() {
+        tr("处理中", "Working").to_owned()
+    } else {
+        format!("{} {}", tr("已用时", "Elapsed"), s.job_elapsed)
+    };
+    let spinner = el()
+        .key("agent-working-spin")
+        .size(18.0, 18.0)
+        .radius(9.0)
+        .border(2.0, o.accent.alpha(0.28))
         .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&ic::SHIELD, 16.0).color(o.accent))
+            el()
+                .absolute(7.0, 0.0)
+                .size(4.0, 4.0)
+                .radius(2.0)
+                .fill(o.accent),
+        )
+        .origin(0.5, 0.5)
+        .live_rotation(&s.spin_angle);
+    row()
+        .key("agent-working")
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .size(30.0, 30.0)
+                .center()
+                .radius(8.0)
+                .fill(o.panel)
+                .border(1.0, o.border_weak)
+                .child(icon(&ic::MODELS, 15.0).color(o.accent)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
                 .child(
-                    text(format!("脱敏副本：{}", as_str(masked, "output_name")))
-                        .font(f_title())
-                        .color(o.text),
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(spinner)
+                        .child(text(label).font(f_label()).color(o.text))
+                        .child(text(detail).font(f_small()).color(o.faint)),
+                )
+                .child(
+                    text(tr(
+                        "Esc 或 Ctrl+G 可停止本次生成；继续输入并发送会自动排队。",
+                        "Press Esc or Ctrl+G to stop; keep typing and sending to queue the next prompt.",
+                    ))
+                    .font(f_small())
+                    .color(o.faint),
                 ),
         )
         .child(
-            text(as_str(masked, "saved_path"))
-                .font(f_small())
-                .color(o.faint),
+            ui_button(
+                "agent-stop",
+                tr("停止", "Stop"),
+                Some(&ic::STOP),
+                false,
+                false,
+                o,
+            )
+                .h(30.0)
+                .px(11.0)
+                .on_press(|s: &mut State, tx: &mut Tx| s.stop_agent(tx)),
         )
-        .child(hairline("task-result-rule", o.border_weak))
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&ic::FILE_DOCUMENT, 15.0).color(o.muted))
-                .child(
-                    text(format!("分析报告：{}", as_str(analysis, "report_name")))
-                        .font(f_label())
-                        .color(o.text),
-                ),
-        )
-        .child(
-            text(as_str(analysis, "report_path"))
-                .font(f_small())
-                .color(o.faint),
-        );
-    if let Some(narratives) = analysis["narratives"].as_object() {
-        for (sheet, narrative) in narratives {
-            out = out.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .padding(12.0)
-                    .radius(8.0)
-                    .fill(o.input)
-                    .child(text(sheet.clone()).font(f_small()).color(o.faint))
-                    .child(
-                        text(narrative.as_str().unwrap_or("").to_owned())
-                            .font(f_body())
-                            .color(o.fg_soft)
-                            .w_full()
-                            .wrap(),
-                    ),
+}
+
+fn session_message_row(idx: usize, msg: &Value, o: Pal) -> El {
+    let role = as_str(msg, "role");
+    if role == "user" {
+        let content = as_str(msg, "content");
+        let mut bubble = col()
+            .key(format!("msg-user-{idx}"))
+            .max_w(620.0)
+            .gap(6.0)
+            .padding(12.0)
+            .radius(14.0)
+            .fill(o.layer2)
+            .border(1.0, o.border_weak)
+            .child(text(content).font(f_body()).color(o.text).wrap());
+        if let Some(files) = msg["files"].as_array()
+            && !files.is_empty()
+        {
+            let mut chips = row().gap(5.0).flex_wrap();
+            for file in files {
+                let name = as_str(file, "name");
+                if name.is_empty() {
+                    continue;
+                }
+                chips = chips.child(
+                    row()
+                        .h(24.0)
+                        .px(7.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(o.surface)
+                        .border(1.0, o.border_weak)
+                        .child(icon(&ic::FILE_DOCUMENT, 12.0).color(o.muted))
+                        .child(text(name).font(f_small()).color(o.muted).truncate()),
+                );
+            }
+            bubble = bubble.child(chips);
+        }
+        if msg.get("pending").and_then(Value::as_bool).unwrap_or(false) {
+            bubble = bubble.child(
+                text(tr("发送中…", "Sending…"))
+                    .font(f_small())
+                    .color(o.faint),
             );
         }
+        return row()
+            .key(format!("msg-row-{idx}"))
+            .w_full()
+            .child(spacer())
+            .child(bubble);
     }
-    if let Some(preview) = analysis["result_preview"].as_object() {
-        if let Some(columns) = preview.get("columns").and_then(Value::as_array) {
+    let kind = as_str(msg, "kind");
+    let content = as_str(msg, "content");
+    let mut block = col()
+        .key(format!("msg-assistant-{idx}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&ic::MODELS, 15.0).color(o.accent))
+                .child(
+                    text(if kind == "qa" {
+                        tr("mgiaudit · 回答", "mgiaudit · Answer")
+                    } else {
+                        tr("mgiaudit · 文件回答", "mgiaudit · File answer")
+                    })
+                    .font(f_small())
+                    .color(o.faint),
+                ),
+        )
+        .child(text(content).font(f_body()).color(o.fg_soft).w_full().wrap());
+    if kind == "analysis" {
+        let mut meta_lines = col()
+            .w_full()
+            .gap(4.0)
+            .padding(10.0)
+            .radius(8.0)
+            .fill(o.panel)
+            .border(1.0, o.border_weak);
+        let mut has_meta = false;
+        if let Some(masked) = msg["masked"].as_object() {
+            let name = masked.get("output_name").and_then(Value::as_str).unwrap_or("");
+            let path = masked.get("saved_path").and_then(Value::as_str).unwrap_or("");
+            if !name.is_empty() {
+                has_meta = true;
+                meta_lines = meta_lines.child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&ic::SHIELD, 14.0).color(o.muted))
+                        .child(
+                            text(format!("{}：{name}", tr("脱敏副本", "Masked copy")))
+                                .font(f_small())
+                                .color(o.muted)
+                                .truncate(),
+                        )
+                        .child(text(path.to_owned()).font(f_small()).color(o.faint).truncate()),
+                );
+            }
+        }
+        if let Some(analysis) = msg["analysis"].as_object() {
+            let errors = analysis
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .unwrap_or(0);
+            if errors > 0 {
+                has_meta = true;
+                meta_lines = meta_lines.child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&ic::WARNING, 14.0).color(o.danger))
+                        .child(
+                            text(if ui_language_en() {
+                                format!("{errors} notice(s) during analysis; check the file format or model reply.")
+                            } else {
+                                format!("分析过程中有 {errors} 条提示，可检查文件格式或模型返回。")
+                            })
+                                .font(f_small())
+                                .color(o.muted)
+                                .wrap(),
+                        ),
+                );
+            }
+        }
+        if has_meta {
+            block = block.child(meta_lines);
+        }
+        if let Some(preview) = msg["analysis"]["result_preview"].as_object()
+            && let Some(columns) = preview.get("columns").and_then(Value::as_array)
+        {
             let header = columns
                 .iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join("  │  ");
-            out = out.child(
-                col()
-                    .w_full()
-                    .gap(4.0)
-                    .padding(12.0)
-                    .radius(8.0)
-                    .fill(o.input)
-                    .child(
-                        text(format!(
-                            "还原后的结果预览（前 {} 行）",
-                            preview.get("rows").and_then(Value::as_array).map(|r| r.len()).unwrap_or(0)
-                        ))
+            let rows = preview
+                .get("rows")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let shown = rows.len().min(ui_preview_rows());
+            let mut table = col()
+                .w_full()
+                .gap(3.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(o.input)
+                .child(
+                    text(if ui_language_en() {
+                        format!("Restored result preview (first {shown} rows)")
+                    } else {
+                        format!("还原后的结果预览（前 {shown} 行）")
+                    })
                         .font(f_small())
                         .color(o.faint),
-                    )
-                    .child(text(header).font(f_mono()).color(o.text).wrap()),
-            );
-            if let Some(rows) = preview.get("rows").and_then(Value::as_array) {
-                for row_values in rows {
-                    let line = row_values
-                        .as_array()
-                        .map(|cells| {
-                            cells
-                                .iter()
-                                .map(|c| {
-                                    c.as_str()
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| c.to_string())
-                                })
-                                .collect::<Vec<_>>()
-                                .join("  │  ")
-                        })
-                        .unwrap_or_default();
-                    out = out.child(text(line).font(f_mono()).color(o.muted).wrap());
-                }
+                )
+                .child(text(header).font(f_mono()).color(o.text).wrap());
+            for row_values in rows.iter().take(shown) {
+                let line = row_values
+                    .as_array()
+                    .map(|cells| {
+                        cells
+                            .iter()
+                            .map(|cell| {
+                                cell.as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| cell.to_string())
+                            })
+                            .collect::<Vec<_>>()
+                            .join("  │  ")
+                    })
+                    .unwrap_or_default();
+                table = table.child(text(line).font(f_mono()).color(o.muted).wrap());
             }
+            block = block.child(table);
         }
+    } else if let Some(qa) = msg["qa"].as_object() {
+        let provider = qa.get("provider").and_then(Value::as_str).unwrap_or("");
+        let model = qa.get("model").and_then(Value::as_str).unwrap_or("");
+        let meta = match (provider, model) {
+            ("mock", _) => tr("离线 Mock 回答", "Offline Mock answer").to_owned(),
+            ("", "") => tr("直接回答", "Direct answer").to_owned(),
+            ("", m) => m.to_owned(),
+            (p, "") => p.to_owned(),
+            (p, m) => format!("{p} · {m}"),
+        };
+        block = block.child(text(meta).font(f_small()).color(o.faint));
     }
-    root = root.child(out);
-    root
+    row()
+        .key(format!("msg-row-{idx}"))
+        .w_full()
+        .gap(10.0)
+        .child(
+            col()
+                .size(30.0, 30.0)
+                .center()
+                .radius(8.0)
+                .fill(o.panel)
+                .border(1.0, o.border_weak)
+                .child(icon(&ic::MODELS, 15.0).color(o.accent)),
+        )
+        .child(block)
 }
 
 fn pick_tile(
@@ -3015,7 +4576,7 @@ fn pick_tile(
         )
         .child(
             text(title)
-                .font(TextStyle::new(14.5, 600.0).lh(21.0))
+                .font(ui_style(14.5, 600.0, 21.0, false))
                 .color(o.text),
         )
         .child(text(subtitle.into()).font(f_small()).color(o.faint))
@@ -3075,9 +4636,16 @@ fn mask_result_card(s: &State, o: Pal) -> Option<El> {
 fn page_mask(s: &State, o: Pal) -> El {
     let mut root = col().w_full().max_w(760.0).gap(14.0).pt(2.0);
     root = root
-        .child(text("选择脱敏文件").font(f_heading()).color(o.text))
         .child(
-            text("支持 Excel（.xlsx / .xls）、Word（.docx）与 PDF（.pdf，扫描版自动 OCR）。文件只在本机处理。")
+            text(tr("选择脱敏文件", "Choose a file to mask"))
+                .font(f_heading())
+                .color(o.text),
+        )
+        .child(
+            text(tr(
+                "支持 Excel（.xlsx / .xls）、Word（.docx）与 PDF（.pdf，扫描版自动 OCR）。文件只在本机处理。",
+                "Supports Excel (.xlsx / .xls), Word (.docx) and PDF (.pdf, scanned pages use OCR). Files stay on this device.",
+            ))
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
@@ -3089,8 +4657,8 @@ fn page_mask(s: &State, o: Pal) -> El {
                 .child(
                     pick_tile(
                         "pick-excel",
-                        "Excel 工作簿",
-                        ".xlsx / .xls · 逐列策略脱敏",
+                        tr("Excel 工作簿", "Excel workbook"),
+                        tr(".xlsx / .xls · 逐列策略脱敏", ".xlsx / .xls · per-column policy"),
                         &ic::FILE_TREE_ACTIVE,
                         o,
                     )
@@ -3099,8 +4667,8 @@ fn page_mask(s: &State, o: Pal) -> El {
                 .child(
                     pick_tile(
                         "pick-doc",
-                        "Word / PDF 文档",
-                        ".docx / .pdf · 字段级 Token 脱敏",
+                        tr("Word / PDF 文档", "Word / PDF document"),
+                        tr(".docx / .pdf · 字段级 Token 脱敏", ".docx / .pdf · field-level token masking"),
                         &ic::FILE_DOCUMENT,
                         o,
                     )
@@ -3111,7 +4679,11 @@ fn page_mask(s: &State, o: Pal) -> El {
             col()
                 .w_full()
                 .items_center()
-                .child(text("也可以把文件拖到窗口中").font(f_small()).color(o.faint)),
+                .child(
+                    text(tr("也可以把文件拖到窗口中", "You can also drop files onto the window"))
+                        .font(f_small())
+                        .color(o.faint),
+                ),
         );
 
     if let Some(info) = &s.excel {
@@ -3129,7 +4701,11 @@ fn page_mask(s: &State, o: Pal) -> El {
                             .gap(2.0)
                             .child(text(as_str(info, "filename")).font(f_title()).color(o.text))
                             .child(
-                                text(format!("上传副本：{}", as_str(info, "upload_path")))
+                                text(format!(
+                                    "{}: {}",
+                                    tr("上传副本", "Uploaded copy"),
+                                    as_str(info, "upload_path")
+                                ))
                                     .font(f_small())
                                     .color(o.faint),
                             ),
@@ -3137,7 +4713,7 @@ fn page_mask(s: &State, o: Pal) -> El {
                     .child(
                         ui_button(
                             "excel-mask",
-                            "开始脱敏",
+                            tr("开始脱敏", "Start masking"),
                             Some(&ic::ARROW_RIGHT),
                             true,
                             s.busy,
@@ -3153,17 +4729,17 @@ fn page_mask(s: &State, o: Pal) -> El {
                     .center_y()
                     .gap(10.0)
                     .child(
-                        text("输出文件名")
+                        text(tr("输出文件名", "Output filename"))
                             .font(f_label())
                             .color(o.muted)
-                            .w(84.0),
+                            .w(if ui_language_en() { 112.0 } else { 84.0 }),
                     )
                     .child(
                         ui_input(
                             &s.excel_output,
                             "excel-output",
-                            "输出文件名",
-                            "输出文件名",
+                            tr("输出文件名", "Output filename"),
+                            tr("输出文件名", "Output filename"),
                             o,
                             |s: &mut State| &mut s.excel_output,
                         )
@@ -3230,7 +4806,11 @@ fn page_mask(s: &State, o: Pal) -> El {
                                             text(if sample.is_empty() {
                                                 "示例：—".to_string()
                                             } else {
-                                                format!("示例：{sample}")
+                                                if ui_language_en() {
+                                                    format!("Example: {sample}")
+                                                } else {
+                                                    format!("示例：{sample}")
+                                                }
                                             })
                                             .font(f_small())
                                             .color(o.muted)
@@ -3261,12 +4841,16 @@ fn page_mask(s: &State, o: Pal) -> El {
 
     if let Some(info) = &s.doc {
         let file_kind = as_str(info, "file_kind");
-        let doc_title = if file_kind == "word" { "Word 文档" } else { "PDF 文档" };
+        let doc_title = if file_kind == "word" {
+            tr("Word 文档", "Word document")
+        } else {
+            tr("PDF 文档", "PDF document")
+        };
         let info_obj = &info["info"];
         let ocr = if info_obj["ocr_applied"].as_bool().unwrap_or(false)
             || info_obj["ocr_used"].as_bool().unwrap_or(false)
         {
-            " · 已自动 OCR（PP-OCRv6）"
+            tr(" · 已自动 OCR（PP-OCRv6）", " · OCR applied (PP-OCRv6)")
         } else {
             ""
         };
@@ -3284,7 +4868,10 @@ fn page_mask(s: &State, o: Pal) -> El {
                             .gap(2.0)
                             .child(text(as_str(info, "filename")).font(f_title()).color(o.text))
                             .child(
-                                text(format!("{doc_title}{ocr} · 仅在本机处理"))
+                                text(format!(
+                                    "{doc_title}{ocr} · {}",
+                                    tr("仅在本机处理", "processed locally")
+                                ))
                                     .font(f_small())
                                     .color(o.muted),
                             ),
@@ -3292,7 +4879,7 @@ fn page_mask(s: &State, o: Pal) -> El {
                     .child(
                         ui_button(
                             "doc-mask",
-                            "生成脱敏文档",
+                            tr("生成脱敏文档", "Generate masked document"),
                             Some(&ic::ARROW_RIGHT),
                             true,
                             s.busy,
@@ -3308,17 +4895,17 @@ fn page_mask(s: &State, o: Pal) -> El {
                     .center_y()
                     .gap(10.0)
                     .child(
-                        text("输出文件名")
+                        text(tr("输出文件名", "Output filename"))
                             .font(f_label())
                             .color(o.muted)
-                            .w(84.0),
+                            .w(if ui_language_en() { 112.0 } else { 84.0 }),
                     )
                     .child(
                         ui_input(
                             &s.doc_output,
                             "doc-output",
-                            "输出文件名",
-                            "输出文件名",
+                            tr("输出文件名", "Output filename"),
+                            tr("输出文件名", "Output filename"),
                             o,
                             |s: &mut State| &mut s.doc_output,
                         )
@@ -3364,7 +4951,11 @@ fn page_mask(s: &State, o: Pal) -> El {
                 );
             }
             doc_card = doc_card
-                .child(text("识别到的候选字段").font(f_label()).color(o.muted))
+                .child(
+                    text(tr("识别到的候选字段", "Detected candidate fields"))
+                        .font(f_label())
+                        .color(o.muted),
+                )
                 .child(chips);
         }
         let mut field_rows = col().w_full().gap(6.0);
@@ -3373,8 +4964,8 @@ fn page_mask(s: &State, o: Pal) -> El {
             let field = ui_input(
                 &s.doc_fields[idx].value,
                 format!("doc-field-{idx}"),
-                format!("脱敏字段 {idx}"),
-                "要脱敏的字段内容",
+                format!("{} {idx}", tr("脱敏字段", "Sensitive field")),
+                tr("要脱敏的字段内容", "Value to mask"),
                 o,
                 move |s: &mut State| &mut s.doc_fields[idx].value,
             )
@@ -3388,7 +4979,11 @@ fn page_mask(s: &State, o: Pal) -> El {
                     .child(
                         ui_button(
                             format!("doc-kind-{idx}"),
-                            if kind == "mask" { "打码 ▇" } else { "Token" },
+                            if kind == "mask" {
+                                tr("打码 ▇", "Redact ▇")
+                            } else {
+                                "Token"
+                            },
                             None,
                             false,
                             s.busy,
@@ -3408,7 +5003,7 @@ fn page_mask(s: &State, o: Pal) -> El {
                         ui_icon_button(
                             format!("doc-remove-{idx}"),
                             &ic::TRASH,
-                            format!("移除字段 {idx}"),
+                            format!("{} {idx}", tr("移除字段", "Remove field")),
                             s.busy,
                             o.muted,
                             o,
@@ -3429,8 +5024,8 @@ fn page_mask(s: &State, o: Pal) -> El {
                 ui_input(
                     &s.doc_new,
                     "doc-new-field",
-                    "新增字段内容",
-                    "例如：公司名 / 手机号",
+                    tr("新增字段内容", "New sensitive value"),
+                    tr("例如：公司名 / 手机号", "e.g. Company name / phone"),
                     o,
                     |s: &mut State| &mut s.doc_new,
                 )
@@ -3442,7 +5037,14 @@ fn page_mask(s: &State, o: Pal) -> El {
                 }),
             )
             .child(
-                ui_button("doc-add", "添加字段", Some(&ic::PLUS), false, s.busy, o)
+                ui_button(
+                    "doc-add",
+                    tr("添加字段", "Add field"),
+                    Some(&ic::PLUS),
+                    false,
+                    s.busy,
+                    o,
+                )
                     .on_press(|s: &mut State| {
                         let value = s.doc_new.text.clone();
                         s.add_doc_field(value);
@@ -3450,7 +5052,11 @@ fn page_mask(s: &State, o: Pal) -> El {
                     }),
             );
         doc_card = doc_card
-            .child(text("脱敏字段").font(f_label()).color(o.muted))
+            .child(
+                text(tr("脱敏字段", "Fields to mask"))
+                    .font(f_label())
+                    .color(o.muted),
+            )
             .child(field_rows)
             .child(add_row);
         root = root.child(doc_card);
@@ -3462,16 +5068,251 @@ fn page_mask(s: &State, o: Pal) -> El {
     root
 }
 
-fn page_restore(s: &State, o: Pal) -> El {
-    let mut root = col().w_full().max_w(760.0).gap(14.0).pt(2.0);
-    root = root
-        .child(text("还原").font(f_heading()).color(o.text))
+fn processed_restore_card(s: &State, o: Pal) -> El {
+    let mut card = ui_card(o)
+        .padding(16.0)
         .child(
-            text("从本机加密 vault 一键还原脱敏副本或处理后的表格；Token、数值与日期自动匹配。")
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(icon(&ic::FOLDER, 16.0).color(o.accent))
+                .child(
+                    text(tr("还原其他文件", "Restore another workbook"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    ui_button(
+                        "restore-pick-file",
+                        tr("浏览文件…", "Browse…"),
+                        Some(&ic::FOLDER),
+                        false,
+                        s.busy,
+                        o,
+                    )
+                    .on_press(|s: &mut State| s.pick_processed_file()),
+                ),
+        )
+        .child(
+            text(tr(
+                "选择经过筛选、汇总、透视等处理后的 .xlsx 文件；系统会自动匹配本机历史脱敏原文件与 vault，还原 Token、数值与日期。",
+                "Choose a filtered, summarized or pivoted .xlsx; the local vault is matched automatically to restore tokens, numbers and dates.",
+            ))
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
         );
+    if let Some(info) = &s.processed {
+        let filename = as_str(info, "filename");
+        let tokens = as_u64(info, "tokens_found");
+        card = card
+            .child(hairline("processed-rule", o.border_weak))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(10.0)
+                    .child(file_badge(&ic::FILE_TREE_ACTIVE, o))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text(filename).font(f_title()).color(o.text).truncate())
+                            .child(
+                                text(if ui_language_en() {
+                                    format!("Detected {tokens} restorable token(s)/marker(s)")
+                                } else {
+                                    format!("检测到 {tokens} 个可还原标记 / Token")
+                                })
+                                    .font(f_small())
+                                    .color(o.muted),
+                            ),
+                    ),
+            );
+        let runs = info
+            .get("runs")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if runs.is_empty() {
+            card = card.child(
+                row()
+                    .w_full()
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(o.input)
+                    .border(1.0, o.border_weak)
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&ic::WARNING, 15.0).color(o.danger))
+                    .child(
+                        text(tr(
+                            "未匹配到本机历史脱敏记录；请确认文件来自本机的脱敏副本（含可还原 Token / 数值 / 日期标记），或先重新脱敏生成 vault。",
+                            "No matching local mask run was found. Make sure the workbook contains restorable tokens/numbers/dates from this device, or create a new masked copy first.",
+                        ))
+                            .font(f_small())
+                            .color(o.muted)
+                            .wrap(),
+                    ),
+            );
+        } else {
+            let selected_id = s.processed_run.clone();
+            card = card.child(
+                text(tr("选择匹配的脱敏原文件", "Choose the matching masked source"))
+                    .font(f_label())
+                    .color(o.muted),
+            );
+            for (idx, run) in runs.iter().enumerate() {
+                let id = as_str(run, "id");
+                let masked = as_str(run, "masked_filename");
+                let source = as_str(run, "source_filename");
+                let created = parsed_date(&as_str(run, "created_at"));
+                let token_hits = as_u64(run, "token_hits");
+                let column_hits = as_u64(run, "column_hits");
+                let restorable = as_u64(run, "restorable_count");
+                let selected = selected_id.as_deref() == Some(id.as_str())
+                    || (selected_id.is_none() && idx == 0);
+                let id_click = id.clone();
+                let radio = {
+                    let outer = el()
+                        .size(14.0, 14.0)
+                        .radius(7.0)
+                        .border(1.5, if selected { o.accent } else { o.faint })
+                        .center();
+                    if selected {
+                        outer.child(el().size(6.0, 6.0).radius(3.0).fill(o.accent))
+                    } else {
+                        outer
+                    }
+                };
+                card = card.child(
+                    row()
+                        .key(format!("processed-run-{id}"))
+                        .role("button")
+                        .label(masked.clone())
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .w_full()
+                        .min_h(46.0)
+                        .px(10.0)
+                        .py(7.0)
+                        .gap(10.0)
+                        .center_y()
+                        .radius(8.0)
+                        .fill(if selected { o.layer2 } else { Color::TRANSPARENT })
+                        .border(
+                            1.0,
+                            if selected { o.accent.alpha(0.45) } else { o.border_weak },
+                        )
+                        .hover_fill(o.pick_hover)
+                        .press_fill(o.layer2)
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            s.processed_run = Some(id_click.clone());
+                            tx.instant();
+                        })
+                        .child(radio)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(text(masked).font(f_label()).color(o.text).truncate())
+                                .child(
+                                    text(if ui_language_en() {
+                                        format!("Source {source} · {created} · {token_hits} token hits · {column_hits} column hits · {restorable} restorable")
+                                    } else {
+                                        format!("原文件 {source} · {created} · Token 命中 {token_hits} · 列命中 {column_hits} · 可还原 {restorable} 项")
+                                    })
+                                    .font(f_small())
+                                    .color(o.muted)
+                                    .truncate(),
+                                ),
+                        ),
+                );
+            }
+            let can_restore = selected_id.is_some() || !runs.is_empty();
+            card = card
+                .child(hairline("processed-rule-2", o.border_weak))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(10.0)
+                        .child(
+                            text(tr("输出文件名", "Output filename"))
+                                .font(f_label())
+                                .color(o.muted)
+                                .w(if ui_language_en() { 112.0 } else { 84.0 }),
+                        )
+                        .child(
+                            ui_input(
+                                &s.processed_output,
+                                "processed-output",
+                                tr("输出文件名", "Output filename"),
+                                tr("输出文件名", "Output filename"),
+                                o,
+                                |s: &mut State| &mut s.processed_output,
+                            )
+                            .grow(1.0),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(if ui_language_en() {
+                                format!("Matched {} mask run(s); restores with the selected run's vault", runs.len())
+                            } else {
+                                format!("已匹配 {} 条历史脱敏记录；将按所选原文件的 vault 规则还原", runs.len())
+                            })
+                            .font(f_small())
+                            .color(o.faint)
+                            .grow(1.0)
+                            .wrap(),
+                        )
+                        .child(
+                            ui_button(
+                                "processed-restore",
+                                tr("还原此文件", "Restore this file"),
+                                Some(&ic::ARROW_UNDO_DOWN),
+                                true,
+                                s.busy || !can_restore,
+                                o,
+                            )
+                            .on_press(|s: &mut State| s.begin_restore_processed()),
+                        ),
+                );
+        }
+    }
+    card
+}
+
+fn page_restore(s: &State, o: Pal) -> El {
+    let mut root = col().w_full().max_w(760.0).gap(14.0).pt(2.0);
+    root = root
+        .child(
+            text(tr("还原", "Restore"))
+                .font(f_heading())
+                .color(o.text),
+        )
+        .child(
+            text(tr(
+                "从本机加密 vault 一键还原脱敏副本，或浏览其他处理后的 .xlsx 文件并自动匹配脱敏原文件进行还原。",
+                "Restore a masked copy from the local encrypted vault, or choose a processed .xlsx to match its source run and restore.",
+            ))
+                .font(f_body())
+                .color(o.muted)
+                .wrap(),
+        );
+
+    root = root.child(processed_restore_card(s, o));
+
     if let Some(result) = &s.restore_result {
         let mut card = ui_card(o)
             .padding(16.0)
@@ -3480,7 +5321,11 @@ fn page_restore(s: &State, o: Pal) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(icon(&ic::CIRCLE_CHECK_BOLD, 16.0).color(o.success))
-                    .child(text("还原完成").font(f_title()).color(o.text)),
+                    .child(
+                        text(tr("还原完成", "Restore complete"))
+                            .font(f_title())
+                            .color(o.text),
+                    ),
             )
             .child(hairline("restore-result-rule", o.border_weak))
             .child(
@@ -3510,58 +5355,15 @@ fn page_restore(s: &State, o: Pal) -> El {
                 .font(f_small())
                 .color(o.muted),
             );
-        if let Some(preview) = result.get("preview").and_then(Value::as_object) {
-            let mut blocks: Vec<(&str, &Value)> = Vec::new();
-            if let Some(sheets) = preview.get("sheets").and_then(Value::as_array) {
-                for sheet in sheets {
-                    blocks.push((
-                        sheet.get("sheet").and_then(Value::as_str).unwrap_or("Sheet"),
-                        sheet,
-                    ));
-                }
-            } else {
-                blocks.push(("还原结果", result.get("preview").unwrap_or(&Value::Null)));
-            }
-            for (sheet_name, sheet) in blocks {
-                let Some(obj) = sheet.as_object() else { continue };
-                let Some(columns) = obj.get("columns").and_then(Value::as_array) else {
-                    continue;
-                };
-                let header = columns
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join("  │  ");
-                let mut table = col()
-                    .w_full()
-                    .gap(4.0)
-                    .padding(10.0)
-                    .radius(8.0)
-                    .fill(o.input)
-                    .border(1.0, o.border_weak)
-                    .child(text(sheet_name.to_owned()).font(f_small()).color(o.faint))
-                    .child(text(header).font(f_mono()).color(o.text).wrap());
-                if let Some(rows) = obj.get("rows").and_then(Value::as_array) {
-                    for row_values in rows {
-                        let line = row_values
-                            .as_array()
-                            .map(|cells| {
-                                cells
-                                    .iter()
-                                    .map(|c| {
-                                        c.as_str()
-                                            .map(str::to_owned)
-                                            .unwrap_or_else(|| c.to_string())
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("  │  ")
-                            })
-                            .unwrap_or_default();
-                        table = table.child(text(line).font(f_mono()).color(o.muted).wrap());
-                    }
-                }
-                card = card.child(table);
-            }
+        if result.get("changed_cells").is_some() {
+            card = card.child(
+                text(format!(
+                    "来自其他文件还原 · 修改单元格 {} 个",
+                    as_u64(result, "changed_cells")
+                ))
+                .font(f_small())
+                .color(o.faint),
+            );
         }
         root = root.child(card);
     }
@@ -3575,9 +5377,21 @@ fn page_restore(s: &State, o: Pal) -> El {
             .gap(8.0)
             .center_y()
             .child(icon(&ic::ARROW_UNDO_DOWN, 16.0).color(o.muted))
-            .child(text("本机还原记录").font(f_title()).color(o.text).grow(1.0))
             .child(
-                ui_icon_button("restore-refresh", &ic::REFRESH, "刷新还原记录", s.busy, o.muted, o)
+                text(tr("本机还原记录", "Local restore history"))
+                    .font(f_title())
+                    .color(o.text)
+                    .grow(1.0),
+            )
+            .child(
+                ui_icon_button(
+                    "restore-refresh",
+                    &ic::REFRESH,
+                    tr("刷新还原记录", "Refresh restore history"),
+                    s.busy,
+                    o.muted,
+                    o,
+                )
                     .on_press(|s: &mut State| s.refresh_all()),
             ),
     );
@@ -3587,9 +5401,16 @@ fn page_restore(s: &State, o: Pal) -> El {
                 .w_full()
                 .padding(18.0)
                 .gap(4.0)
-                .child(text("还没有脱敏记录").font(f_label()).color(o.text))
                 .child(
-                    text("请先在“脱敏”页完成一次生成；加密 vault 会保存在本机。")
+                    text(tr("还没有脱敏记录", "No masked runs yet"))
+                        .font(f_label())
+                        .color(o.text),
+                )
+                .child(
+                    text(tr(
+                        "请先在“脱敏”页完成一次生成；加密 vault 会保存在本机。",
+                        "Create a masked copy on the Mask page first; its encrypted vault stays on this device.",
+                    ))
                         .font(f_small())
                         .color(o.muted),
                 ),
@@ -3629,7 +5450,11 @@ fn page_restore(s: &State, o: Pal) -> El {
                             .gap(1.0)
                             .child(text(masked).font(f_body()).color(o.text).truncate())
                             .child(
-                                text(format!("{source} · {created} · 可还原 {restorable} 项"))
+                                text(if ui_language_en() {
+                                    format!("{source} · {created} · {restorable} restorable")
+                                } else {
+                                    format!("{source} · {created} · 可还原 {restorable} 项")
+                                })
                                     .font(f_small())
                                     .color(o.muted)
                                     .truncate(),
@@ -3638,7 +5463,7 @@ fn page_restore(s: &State, o: Pal) -> El {
                     .child(
                         ui_button(
                             format!("restore-{run_id}"),
-                            "还原",
+                            tr("还原", "Restore"),
                             Some(&ic::ARROW_UNDO_DOWN),
                             false,
                             s.busy,
@@ -3659,9 +5484,16 @@ fn page_restore(s: &State, o: Pal) -> El {
 fn page_files(s: &State, o: Pal) -> El {
     let mut root = col().w_full().max_w(820.0).gap(14.0).pt(2.0);
     root = root
-        .child(text("下载").font(f_heading()).color(o.text))
         .child(
-            text("查看已生成与下载的脱敏文件、还原文件、上传文件、分析报告与日志。")
+            text(tr("下载", "Downloads"))
+                .font(f_heading())
+                .color(o.text),
+        )
+        .child(
+            text(tr(
+                "查看已生成与下载的脱敏文件、还原文件与上传文件。",
+                "Browse generated/downloaded masked files, restored files and uploads.",
+            ))
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
@@ -3675,9 +5507,21 @@ fn page_files(s: &State, o: Pal) -> El {
             .gap(8.0)
             .center_y()
             .child(icon(&ic::FOLDER, 16.0).color(o.muted))
-            .child(text("工作区文件与下载").font(f_title()).color(o.text).grow(1.0))
             .child(
-                ui_icon_button("files-refresh", &ic::REFRESH, "刷新文件列表", s.busy, o.muted, o)
+                text(tr("工作区文件与下载", "Workspace files & downloads"))
+                    .font(f_title())
+                    .color(o.text)
+                    .grow(1.0),
+            )
+            .child(
+                ui_icon_button(
+                    "files-refresh",
+                    &ic::REFRESH,
+                    tr("刷新文件列表", "Refresh files"),
+                    s.busy,
+                    o.muted,
+                    o,
+                )
                     .on_press(|s: &mut State| s.refresh_all()),
             ),
     );
@@ -3700,27 +5544,39 @@ fn page_files(s: &State, o: Pal) -> El {
                 .w_full()
                 .padding(18.0)
                 .gap(4.0)
-                .child(text("工作区暂无文件").font(f_label()).color(o.text))
                 .child(
-                    text("脱敏副本、还原文件、报告与上传文件都会出现在这里。")
+                    text(tr("工作区暂无文件", "No files in the workspace"))
+                        .font(f_label())
+                        .color(o.text),
+                )
+                .child(
+                    text(tr(
+                        "脱敏副本、还原文件与上传文件都会出现在这里。",
+                        "Masked copies, restored files and uploads appear here.",
+                    ))
                         .font(f_small())
                         .color(o.muted),
                 ),
         );
     } else {
-        for item in s.files.iter().take(160) {
+        for (idx, item) in s.files.iter().take(160).enumerate() {
             let name = as_str(item, "name");
             let kind = as_str(item, "kind_label");
             let path = as_str(item, "path");
             let size = as_u64(item, "size");
             let modified = parsed_date(&as_str(item, "modified_at"));
+            let menu_path = path.clone();
+            let menu_name = name.clone();
             panel = panel.child(
                 row()
+                    .key(format!("file-row-{idx}"))
                     .w_full()
                     .h(44.0)
                     .px(8.0)
                     .gap(10.0)
                     .center_y()
+                    .radius(7.0)
+                    .hover_fill(o.pick_hover)
                     .child(icon(&ic::FILE_DOCUMENT, 16.0).color(o.muted))
                     .child(
                         col()
@@ -3734,12 +5590,39 @@ fn page_files(s: &State, o: Pal) -> El {
                                     .color(o.muted)
                                     .truncate(),
                             ),
+                    )
+                    .child(
+                        ui_icon_button(
+                            format!("file-menu-btn-{idx}"),
+                            &ic::OUTLINE_DOTS,
+                            format!("{}：{menu_name}", tr("更多操作", "More actions")),
+                            s.busy,
+                            o.muted,
+                            o,
+                        )
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            s.file_menu = Some(FileMenuTarget {
+                                idx,
+                                path: menu_path.clone(),
+                                name: menu_name.clone(),
+                            });
+                            tx.instant();
+                        }),
                     ),
             );
         }
     }
     root = root.child(panel);
     root
+}
+
+fn audit_event_label(action: &str) -> &'static str {
+    match action {
+        "gui_mask" => tr("脱敏", "Mask"),
+        "gui_restore" => tr("还原", "Restore"),
+        "gui_restore_processed" => tr("还原结果表", "Restore workbook"),
+        _ => tr("记录", "Entry"),
+    }
 }
 
 fn audit_card(s: &State, o: Pal) -> El {
@@ -3758,9 +5641,14 @@ fn audit_card(s: &State, o: Pal) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&ic::CHECKLIST, 16.0).color(o.muted))
-                .child(text("审计日志").font(f_title()).color(o.text).grow(1.0))
                 .child(
-                    text(format!("{} 条", s.audits.len()))
+                    text(tr("脱敏与还原日志", "Mask & restore log"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(format!("{} {}", s.audits.len(), tr("条", "entries")))
                         .font(f_small())
                         .color(o.faint),
                 )
@@ -3768,7 +5656,7 @@ fn audit_card(s: &State, o: Pal) -> El {
                     ui_icon_button(
                         "audit-refresh",
                         &ic::REFRESH,
-                        "刷新审计日志",
+                        tr("刷新脱敏与还原日志", "Refresh mask/restore log"),
                         s.busy,
                         o.muted,
                         o,
@@ -3782,7 +5670,10 @@ fn audit_card(s: &State, o: Pal) -> El {
                 .px(14.0)
                 .pb(10.0)
                 .child(
-                    text("仅记录操作元数据，不包含原始单元格值；审计菜单已并入设置。")
+                    text(tr(
+                        "仅记录本机脱敏与还原操作的元数据（文件名、时间、统计），不包含原始单元格值或文本。",
+                        "Only local mask/restore metadata is logged (filename, time, counts); original cell values and text are never stored.",
+                    ))
                         .font(f_small())
                         .color(o.faint)
                         .wrap(),
@@ -3794,7 +5685,11 @@ fn audit_card(s: &State, o: Pal) -> El {
             col()
                 .w_full()
                 .padding(18.0)
-                .child(text("暂无审计记录").font(f_label()).color(o.muted)),
+                .child(
+                    text(tr("暂无脱敏或还原日志", "No mask or restore log entries yet"))
+                        .font(f_label())
+                        .color(o.muted),
+                ),
         );
     } else {
         let mut list = col().w_full().gap(0.0);
@@ -3810,13 +5705,28 @@ fn audit_card(s: &State, o: Pal) -> El {
                 .or_else(|| event.get("created_at").and_then(Value::as_str))
                 .unwrap_or("");
             let time = parsed_date(raw_time);
-            let target = event
+            let source = event
                 .get("source_filename")
                 .and_then(Value::as_str)
                 .or_else(|| event.get("input_filename").and_then(Value::as_str))
-                .or_else(|| event.get("run_id").and_then(Value::as_str))
                 .unwrap_or("");
+            let output = event
+                .get("output_name")
+                .and_then(Value::as_str)
+                .or_else(|| event.get("masked_filename").and_then(Value::as_str))
+                .unwrap_or("");
+            let target = match (source.is_empty(), output.is_empty()) {
+                (false, false) => format!("{source} → {output}"),
+                (false, true) => source.to_owned(),
+                (true, false) => output.to_owned(),
+                (true, true) => String::new(),
+            };
             let user = event.get("user").and_then(Value::as_str).unwrap_or("");
+            let accent = if action.starts_with("gui_mask") {
+                o.accent
+            } else {
+                o.success
+            };
             if idx > 0 {
                 list = list.child(hairline(format!("audit-sep-{idx}"), o.border_weak));
             }
@@ -3827,10 +5737,15 @@ fn audit_card(s: &State, o: Pal) -> El {
                     .px(14.0)
                     .gap(10.0)
                     .center_y()
-                    .child(icon(&ic::OUTLINE_ARROW_UP_RIGHT, 14.0).color(o.muted))
-                    .child(text(action.to_owned()).font(f_body()).color(o.text))
+                    .child(icon(&ic::OUTLINE_ARROW_UP_RIGHT, 14.0).color(accent))
                     .child(
-                        text(target.to_owned())
+                        text(audit_event_label(action))
+                            .font(f_label())
+                            .color(o.text)
+                            .w(64.0),
+                    )
+                    .child(
+                        text(target)
                             .font(f_small())
                             .color(o.muted)
                             .grow(1.0)
@@ -3845,17 +5760,159 @@ fn audit_card(s: &State, o: Pal) -> El {
     panel
 }
 
-fn page_settings(s: &State, o: Pal) -> El {
-    let mut root = col().w_full().max_w(760.0).gap(14.0).pt(2.0);
-    root = root
-        .child(text("设置").font(f_heading()).color(o.text))
+fn settings_nav_button(
+    key: &'static str,
+    title: &'static str,
+    subtitle: String,
+    glyph: &'static Icon,
+    active: bool,
+    section: SettingsSection,
+    o: Pal,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(title.to_owned())
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .min_h(54.0)
+        .px(10.0)
+        .pt(8.0)
+        .pb(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(10.0)
+        .fill(if active { o.hover } else { Color::TRANSPARENT })
+        .border(
+            1.0,
+            if active {
+                o.accent.alpha(0.35)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover_fill(o.hover)
+        .press_fill(o.layer2)
+        .hover_group()
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.settings_section != section {
+                s.settings_section = section;
+                tx.instant();
+            }
+        })
         .child(
-            text("管理本地工作区、模型 API 连接与审计日志。配置文件：~/.config/mgiaudit-desktop/settings.json。")
-                .font(f_body())
-                .color(o.muted)
-                .wrap(),
-        );
+            icon(glyph, 17.0)
+                .color(if active { o.accent } else { o.muted })
+                .group_color(o.text),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(title)
+                        .font(f_label())
+                        .color(if active { o.text } else { o.muted })
+                        .group_color(o.text),
+                )
+                .child(text(subtitle).font(f_small()).color(o.faint).truncate()),
+        )
+}
 
+fn settings_nav(s: &State, o: Pal) -> El {
+    let llm = &s.settings["llm"];
+    let api_model = llm["model"]
+        .as_str()
+        .unwrap_or_else(|| tr("未配置", "Not configured"));
+    let has_key = llm["has_api_key"].as_bool().unwrap_or(false);
+    let api_sub = format!(
+        "{} · {}{}",
+        api_model,
+        if has_key {
+            tr("Key 已配置", "Key set")
+        } else {
+            tr("未配置 Key", "No key")
+        },
+        if llm["mock"].as_bool().unwrap_or(false) {
+            " · Mock"
+        } else {
+            ""
+        }
+    );
+    let ws = s.settings["workspace_dir"]
+        .as_str()
+        .unwrap_or_else(|| tr("未配置", "Not configured"));
+    let prefs = &s.settings["preferences"];
+    let language = match prefs["language"].as_str().unwrap_or("zh") {
+        "en" => "EN",
+        _ => "中文",
+    };
+    let theme = match prefs["theme"].as_str().unwrap_or("everforest") {
+        "opencode" => "OpenCode",
+        "light" => tr("浅色", "Light"),
+        _ => "Everforest",
+    };
+    let zoom = prefs["zoom"].as_f64().unwrap_or(1.0).clamp(0.8, 1.5) * 100.0;
+    let mut nav = col()
+        .key("settings-nav")
+        .w(232.0)
+        .gap(4.0)
+        .padding(10.0)
+        .radius(12.0)
+        .fill(o.surface)
+        .border(1.0, o.border_weak)
+        .child(
+            text(tr("设置项目", "Settings sections"))
+                .font(f_small())
+                .color(o.faint)
+                .px(8.0)
+                .pt(2.0)
+                .pb(4.0),
+        );
+    nav = nav
+        .child(settings_nav_button(
+            "settings-nav-workspace",
+            tr("本地工作区", "Workspace"),
+            format!("{}: {ws}", tr("当前", "Current")),
+            &ic::FOLDER,
+            s.settings_section == SettingsSection::Workspace,
+            SettingsSection::Workspace,
+            o,
+        ))
+        .child(settings_nav_button(
+            "settings-nav-api",
+            tr("LLM API 连接", "LLM API"),
+            api_sub,
+            &ic::LOCK,
+            s.settings_section == SettingsSection::Api,
+            SettingsSection::Api,
+            o,
+        ))
+        .child(settings_nav_button(
+            "settings-nav-preferences",
+            tr("偏好设置", "Preferences"),
+            format!("{language} · {theme} · {zoom:.0}%"),
+            &ic::SLIDERS,
+            s.settings_section == SettingsSection::Preferences,
+            SettingsSection::Preferences,
+            o,
+        ))
+        .child(settings_nav_button(
+            "settings-nav-audit",
+            tr("脱敏与还原日志", "Mask & restore log"),
+            format!("{} {}", s.audits.len(), tr("条记录", "entries")),
+            &ic::CHECKLIST,
+            s.settings_section == SettingsSection::Audit,
+            SettingsSection::Audit,
+            o,
+        ));
+    nav
+}
+
+fn page_settings(s: &State, o: Pal) -> El {
     // 本地工作区（可通过文件夹选择器修改）
     let workspace_card = ui_card(o)
         .padding(16.0)
@@ -3864,10 +5921,17 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&ic::FOLDER, 16.0).color(o.accent))
-                .child(text("本地工作区").font(f_title()).color(o.text)),
+                .child(
+                    text(tr("本地工作区", "Workspace"))
+                        .font(f_title())
+                        .color(o.text),
+                ),
         )
         .child(
-            text("上传、下载、脱敏副本、还原文件、vault、报告与审计日志统一保存在该目录。Windows 目录优先（默认 Downloads / Desktop / Documents）。")
+            text(tr(
+                "上传、下载、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。Windows 目录优先（默认 Downloads / Desktop / Documents）。",
+                "Uploads, downloads, masked/restored files, vault and logs are stored here. Windows folders are preferred by default (Downloads / Desktop / Documents).",
+            ))
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
@@ -3881,8 +5945,8 @@ fn page_settings(s: &State, o: Pal) -> El {
                     ui_input(
                         &s.workspace,
                         "workspace-input",
-                        "工作区目录",
-                        "工作区目录，支持 C:\\Users\\... 路径",
+                        tr("工作区目录", "Workspace folder"),
+                        tr("工作区目录，支持 C:\\Users\\... 路径", "Workspace folder, supports C:\\Users\\... paths"),
                         o,
                         |s: &mut State| &mut s.workspace,
                     )
@@ -3891,7 +5955,7 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .child(
                     ui_button(
                         "workspace-browse",
-                        "浏览…",
+                        tr("浏览…", "Browse…"),
                         Some(&ic::FOLDER),
                         false,
                         s.busy,
@@ -3900,17 +5964,26 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .on_press(|s: &mut State| s.open_workspace_picker()),
                 )
                 .child(
-                    ui_button("workspace-save", "保存并切换", None, true, s.busy, o)
+                    ui_button(
+                        "workspace-save",
+                        tr("保存并切换", "Save & switch"),
+                        None,
+                        true,
+                        s.busy,
+                        o,
+                    )
                         .on_press(|s: &mut State| s.save_workspace()),
                 ),
         );
-    root = root.child(workspace_card);
-
     // LLM API 连接（可自定义 Base URL / 模型 / Key）
     let llm = &s.settings["llm"];
     let has_key = llm["has_api_key"].as_bool().unwrap_or(false);
-    let current_model = llm["model"].as_str().unwrap_or("未配置");
-    let current_base = llm["base_url"].as_str().unwrap_or("未配置");
+    let current_model = llm["model"]
+        .as_str()
+        .unwrap_or_else(|| tr("未配置", "Not configured"));
+    let current_base = llm["base_url"]
+        .as_str()
+        .unwrap_or_else(|| tr("未配置", "Not configured"));
     let mut api_card = ui_card(o)
         .padding(16.0)
         .child(
@@ -3919,24 +5992,37 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&ic::LOCK, 16.0).color(o.accent))
-                .child(text("LLM API 连接").font(f_title()).color(o.text).grow(1.0))
+                .child(
+                    text(tr("LLM API 连接", "LLM API"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
                 .child(
                     text(format!(
-                        "当前：{current_model} · {}",
-                        if has_key { "Key 已配置" } else { "未配置 Key" }
+                        "{}: {current_model} · {}",
+                        tr("当前", "Current"),
+                        if has_key {
+                            tr("Key 已配置", "Key set")
+                        } else {
+                            tr("未配置 Key", "No key")
+                        }
                     ))
                     .font(f_small())
                     .color(o.faint),
                 ),
         )
         .child(
-            text("支持任意 OpenAI 兼容接口：自定义 Base URL、模型与 API Key；API Key 仅保存在本机（0600）。")
+            text(tr(
+                "支持任意 OpenAI 兼容接口：自定义 Base URL、模型与 API Key；API Key 仅保存在本机（0600）。",
+                "Works with any OpenAI-compatible API: custom base URL, model and API key; the key stays local (0600).",
+            ))
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
         )
         .child(
-            text(format!("当前地址：{current_base}"))
+            text(format!("{}: {current_base}", tr("当前地址", "Current URL")))
                 .font(f_small())
                 .color(o.faint)
                 .wrap(),
@@ -3945,12 +6031,20 @@ fn page_settings(s: &State, o: Pal) -> El {
             col()
                 .w_full()
                 .gap(6.0)
-                .child(text("快捷预设").font(f_small()).color(o.faint))
+                .child(
+                    text(tr("快捷预设", "Presets"))
+                        .font(f_small())
+                        .color(o.faint),
+                )
                 .child({
                     let mut presets = row().w_full().gap(6.0).flex_wrap();
                     for (label, url, model) in [
                         ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
-                        ("OpenCode", "https://opencode.ai/zen/v1", "kimi-k2"),
+                        (
+                            "OpenCode Go",
+                            "https://opencode.ai/inference/go/openai/v1",
+                            "deepseek-v4.1-flash",
+                        ),
                         ("GLM（智谱）", "https://open.bigmodel.cn/api/paas/v4", "glm-4.6"),
                         ("Kimi（Moonshot）", "https://api.moonshot.cn/v1", "kimi-latest"),
                         (
@@ -3999,13 +6093,18 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .w_full()
                 .center_y()
                 .gap(10.0)
-                .child(text("模型").font(f_label()).color(o.muted).w(82.0))
+                .child(
+                    text(tr("模型", "Model"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(82.0),
+                )
                 .child(
                     ui_input(
                         &s.api_model,
                         "api-model",
-                        "模型名称",
-                        "例如 deepseek-chat",
+                        tr("模型名称", "Model name"),
+                        tr("例如 deepseek-chat", "e.g. deepseek-chat"),
                         o,
                         |s: &mut State| &mut s.api_model,
                     )
@@ -4024,9 +6123,9 @@ fn page_settings(s: &State, o: Pal) -> El {
                         "api-key",
                         "API Key",
                         if has_key {
-                            "已配置（留空保持不变）"
+                            tr("已配置（留空保持不变）", "Configured (leave blank to keep)")
                         } else {
-                            "输入 API Key"
+                            tr("输入 API Key", "Enter API key")
                         },
                         o,
                         |s: &mut State| &mut s.api_key,
@@ -4039,24 +6138,32 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(text("温度").font(f_label()).color(o.muted))
+                .child(
+                    text(tr("温度", "Temperature"))
+                        .font(f_label())
+                        .color(o.muted),
+                )
                 .child(
                     ui_input(
                         &s.api_temperature,
                         "api-temperature",
-                        "温度",
+                        tr("温度", "Temperature"),
                         "0.2",
                         o,
                         |s: &mut State| &mut s.api_temperature,
                     )
                     .w(76.0),
                 )
-                .child(text("超时(s)").font(f_label()).color(o.muted))
+                .child(
+                    text(tr("超时(s)", "Timeout(s)"))
+                        .font(f_label())
+                        .color(o.muted),
+                )
                 .child(
                     ui_input(
                         &s.api_timeout,
                         "api-timeout",
-                        "超时",
+                        tr("超时", "Timeout"),
                         "120",
                         o,
                         |s: &mut State| &mut s.api_timeout,
@@ -4067,9 +6174,9 @@ fn page_settings(s: &State, o: Pal) -> El {
                     ui_button(
                         "api-mode",
                         if s.api_mode == "direct" {
-                            "模式：direct · 直出"
+                            tr("模式：direct · 直出", "Mode: direct")
                         } else {
-                            "模式：code · 本地执行"
+                            tr("模式：code · 本地执行", "Mode: code · local execution")
                         },
                         None,
                         false,
@@ -4082,22 +6189,26 @@ fn page_settings(s: &State, o: Pal) -> El {
                         } else {
                             "direct".to_owned()
                         };
+                        s.invalidate_api_test();
                     }),
                 )
                 .child(
                     ui_button(
                         "api-mock",
                         if s.api_mock {
-                            "离线 Mock：开"
+                            tr("离线 Mock：开", "Offline Mock: on")
                         } else {
-                            "离线 Mock：关"
+                            tr("离线 Mock：关", "Offline Mock: off")
                         },
                         None,
                         s.api_mock,
                         s.busy,
                         o,
                     )
-                    .on_press(|s: &mut State| s.api_mock = !s.api_mock),
+                    .on_press(|s: &mut State| {
+                        s.api_mock = !s.api_mock;
+                        s.invalidate_api_test();
+                    }),
                 ),
         )
         .child(
@@ -4106,15 +6217,66 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text("设置仅在点击保存后生效；Mock 开启时不调用外部 API。")
-                        .font(f_small())
-                        .color(o.faint)
-                        .grow(1.0),
+                    ui_button(
+                        "api-test",
+                        if s.busy {
+                            tr("正在测试…", "Testing…")
+                        } else {
+                            tr("测试连接", "Test connection")
+                        },
+                        Some(&ic::SERVER),
+                        false,
+                        s.busy,
+                        o,
+                    )
+                    .on_press(|s: &mut State| s.test_api_connection()),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child({
+                            let active = s.api_test_sig.as_deref()
+                                == Some(s.api_test_signature().as_str());
+                            let state = if active { s.api_test_ok } else { None };
+                            match state {
+                                Some(true) => text(tr(
+                                    "连接测试通过，可以保存 API 设置。",
+                                    "Connection test passed; you can save the API settings.",
+                                ))
+                                    .font(f_label())
+                                    .color(o.accent),
+                                Some(false) => text(if s.api_test_msg.is_empty() {
+                                    tr("连接测试失败。", "Connection test failed.")
+                                } else {
+                                    s.api_test_msg.as_str()
+                                })
+                                .font(f_label())
+                                .color(o.danger)
+                                .wrap(),
+                                None => text(tr(
+                                    "请先点击“测试连接”，测试通过后可保存 API 设置。",
+                                    "Run “Test connection” first; saving is enabled after it passes.",
+                                ))
+                                    .font(f_label())
+                                    .color(o.faint)
+                                    .wrap(),
+                            }
+                        })
+                        .child(
+                            text(tr(
+                                "设置仅在点击保存后生效；Mock 开启时不调用外部 API。",
+                                "Changes apply after saving; Mock mode makes no external API calls.",
+                            ))
+                                .font(f_small())
+                                .color(o.faint),
+                        ),
                 )
                 .child(
                     ui_button(
                         "api-clear-key",
-                        "清除 Key",
+                        tr("清除 Key", "Clear key"),
                         None,
                         false,
                         s.busy || !has_key,
@@ -4125,29 +6287,813 @@ fn page_settings(s: &State, o: Pal) -> El {
                 .child(
                     ui_button(
                         "api-save",
-                        "保存 API 设置",
+                        tr("保存 API 设置", "Save API settings"),
                         Some(&ic::CHECK),
                         true,
-                        s.busy,
+                        s.busy
+                            || s.api_test_sig.as_deref()
+                                != Some(s.api_test_signature().as_str())
+                            || s.api_test_ok != Some(true),
                         o,
                     )
                     .on_press(|s: &mut State| s.save_api_settings()),
                 ),
         );
     api_card = api_card.child(
-        text("OpenAI 兼容示例：DeepSeek https://api.deepseek.com/v1；本地服务 http://127.0.0.1:11434/v1。")
+        text(tr(
+            "OpenAI 兼容示例：OpenCode Go https://opencode.ai/inference/go/openai/v1（默认）；DeepSeek https://api.deepseek.com/v1；本地服务 http://127.0.0.1:11434/v1。",
+            "OpenAI-compatible examples: OpenCode Go https://opencode.ai/inference/go/openai/v1 (default); DeepSeek https://api.deepseek.com/v1; local server http://127.0.0.1:11434/v1.",
+        ))
             .font(f_small())
             .color(o.faint)
             .wrap(),
     );
-    root = root.child(api_card);
-
-    // 审计菜单并入设置
-    root = root.child(
-        text("审计日志").font(TextStyle::new(16.0, 600.0).lh(22.0)).color(o.text),
+    // 偏好设置 → 外观 + 输入与会话
+    let ui = &s.settings["ui"];
+    let saved_size = ui["font_size"].as_f64().unwrap_or(13.5);
+    let saved_family = if ui["font_family"].as_str() == Some("mono") {
+        tr("等宽 · IBM Plex Mono", "Mono · IBM Plex Mono")
+    } else {
+        tr("无衬线 · Inter", "Sans · Inter")
+    };
+    let saved_language = match s.settings["preferences"]["language"].as_str().unwrap_or("zh") {
+        "en" => "English",
+        _ => "中文",
+    };
+    let saved_theme = match s.settings["preferences"]["theme"].as_str().unwrap_or("everforest") {
+        "opencode" => "OpenCode Dark",
+        "light" => tr("浅色", "Light"),
+        _ => "Everforest Dark",
+    };
+    let saved_zoom = s.settings["preferences"]["zoom"]
+        .as_f64()
+        .unwrap_or(1.0)
+        .clamp(0.8, 1.5)
+        * 100.0;
+    let appearance_summary = format!(
+        "{saved_language} · {saved_theme} · {saved_zoom:.0}% · {saved_size:.1} pt · {saved_family}"
     );
-    root = root.child(audit_card(s, o));
-    root
+    let appearance_card = ui_card(o)
+        .key("pref-appearance-card")
+        .padding(16.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::APPEARANCE, 16.0).color(o.accent))
+                .child(
+                    text(tr("外观", "Appearance"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(appearance_summary)
+                        .font(f_small())
+                        .color(o.faint)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(tr(
+                "语言、主题、缩放与字体；保存后立即应用到全部页面、会话与输入框。",
+                "Language, theme, zoom and typography; applied to every page, session and composer after saving.",
+            ))
+            .font(f_body())
+            .color(o.muted)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("语言", "Language"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button(
+                        "pref-lang-zh",
+                        "中文",
+                        None,
+                        s.pref_language == "zh",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_language = "zh".to_owned();
+                        s.notice = Some(
+                            tr(
+                                "已选择界面语言：中文，点击“保存偏好设置”生效。",
+                                "Interface language set to 中文; save preferences to apply.",
+                            )
+                            .to_owned(),
+                        );
+                    }),
+                )
+                .child(
+                    ui_button(
+                        "pref-lang-en",
+                        "English",
+                        None,
+                        s.pref_language == "en",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_language = "en".to_owned();
+                        s.notice = Some(
+                            tr(
+                                "已选择界面语言：English，点击“保存偏好设置”生效。",
+                                "Interface language set to English; save preferences to apply.",
+                            )
+                            .to_owned(),
+                        );
+                    }),
+                )
+                .child(
+                    text(tr("立即切换导航、会话与设置文案", "Switches navigation, sessions and settings copy"))
+                        .font(f_small())
+                        .color(o.faint)
+                        .grow(1.0)
+                        .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    text(tr("主题", "Theme"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button(
+                        "pref-theme-everforest",
+                        "Everforest Dark",
+                        None,
+                        s.pref_theme == "everforest",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_theme = "everforest".to_owned();
+                        s.notice = Some(
+                            tr(
+                                "已选择主题：Everforest Dark，点击“保存偏好设置”生效。",
+                                "Theme set to Everforest Dark; save preferences to apply.",
+                            )
+                            .to_owned(),
+                        );
+                    }),
+                )
+                .child(
+                    ui_button(
+                        "pref-theme-opencode",
+                        "OpenCode Dark",
+                        None,
+                        s.pref_theme == "opencode",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_theme = "opencode".to_owned();
+                        s.notice = Some(
+                            tr(
+                                "已选择主题：OpenCode Dark，点击“保存偏好设置”生效。",
+                                "Theme set to OpenCode Dark; save preferences to apply.",
+                            )
+                            .to_owned(),
+                        );
+                    }),
+                )
+                .child(
+                    ui_button(
+                        "pref-theme-light",
+                        tr("浅色", "Light"),
+                        None,
+                        s.pref_theme == "light",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_theme = "light".to_owned();
+                        s.notice = Some(
+                            tr(
+                                "已选择主题：浅色，点击“保存偏好设置”生效。",
+                                "Theme set to Light; save preferences to apply.",
+                            )
+                            .to_owned(),
+                        );
+                    }),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("缩放", "Zoom"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button("pref-zoom-out", "−", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            s.pref_zoom = ((s.pref_zoom - 0.05).clamp(0.8, 1.5) * 100.0).round() / 100.0;
+                        }),
+                )
+                .child(
+                    text(format!("{:.0}%", s.pref_zoom * 100.0))
+                        .font(f_label())
+                        .color(o.text)
+                        .w(52.0),
+                )
+                .child(
+                    ui_button("pref-zoom-in", "+", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            s.pref_zoom = ((s.pref_zoom + 0.05).clamp(0.8, 1.5) * 100.0).round() / 100.0;
+                        }),
+                )
+                .child(
+                    ui_button("pref-zoom-reset", "100%", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| s.pref_zoom = 1.0),
+                )
+                .child(
+                    text(tr("80%–150%，5% 步进；缩放整个界面", "80%–150%, 5% steps; scales the whole UI"))
+                        .font(f_small())
+                        .color(o.faint)
+                        .grow(1.0)
+                        .wrap(),
+                ),
+        )
+        .child(hairline("pref-appearance-rule", o.border_weak))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("字号 (pt)", "Font size (pt)"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_input(
+                        &s.ui_font_size,
+                        "ui-font-size",
+                        tr("界面字号", "UI font size"),
+                        "11 - 20",
+                        o,
+                        |s: &mut State| &mut s.ui_font_size,
+                    )
+                    .w(110.0),
+                )
+                .child(
+                    ui_button("ui-font-dec", "A-", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            let current = s
+                                .ui_font_size
+                                .text
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or(13.5);
+                            s.ui_font_size
+                                .replace_text(format!("{:.1}", (current - 0.5).clamp(11.0, 20.0)));
+                        }),
+                )
+                .child(
+                    ui_button("ui-font-inc", "A+", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            let current = s
+                                .ui_font_size
+                                .text
+                                .trim()
+                                .parse::<f64>()
+                                .unwrap_or(13.5);
+                            s.ui_font_size
+                                .replace_text(format!("{:.1}", (current + 0.5).clamp(11.0, 20.0)));
+                        }),
+                )
+                .child(
+                    text(tr(
+                        "范围 11–20 pt，默认 13.5 pt",
+                        "Range 11–20 pt, default 13.5 pt",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("字族", "Font family"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button(
+                        "ui-font-sans",
+                        tr("无衬线 · Inter", "Sans · Inter"),
+                        None,
+                        s.ui_font_family == "sans",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.ui_font_family = "sans".to_owned();
+                        s.notice = Some(
+                            tr(
+                                "已选择无衬线字族，点击“保存偏好设置”生效。",
+                                "Sans family selected; save preferences to apply.",
+                            )
+                            .to_owned(),
+                        );
+                    }),
+                )
+                .child(
+                    ui_button(
+                        "ui-font-mono",
+                        tr("等宽 · IBM Plex Mono", "Mono · IBM Plex Mono"),
+                        None,
+                        s.ui_font_family == "mono",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.ui_font_family = "mono".to_owned();
+                        s.notice = Some(
+                            tr(
+                                "已选择等宽字族，点击“保存偏好设置”生效。",
+                                "Mono family selected; save preferences to apply.",
+                            )
+                            .to_owned(),
+                        );
+                    }),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .padding(12.0)
+                .radius(8.0)
+                .fill(o.input)
+                .border(1.0, o.border_weak)
+                .child(
+                    text(tr("外观预览", "Appearance preview"))
+                        .font(f_title())
+                        .color(o.text),
+                )
+                .child(
+                    text(if ui_language_en() {
+                        "Zhang San's order total is 12,800.00 · phone 13800138000."
+                    } else {
+                        "张三的订单金额为 12,800.00 元，联系电话 13800138000。"
+                    })
+                    .font(f_body())
+                    .color(o.fg_soft)
+                    .wrap(),
+                )
+                .child(
+                    text("mono · token ⟦T:7f3a9c⟧ → restored")
+                        .font(f_mono())
+                        .color(o.muted),
+                ),
+        );
+    let behavior_card = ui_card(o)
+        .key("pref-behavior-card")
+        .padding(16.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::SLIDERS, 16.0).color(o.accent))
+                .child(
+                    text(tr("输入与会话", "Composer & sessions"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(tr("路线 B 会话输入与排队偏好", "Route B composer & queue preferences"))
+                        .font(f_small())
+                        .color(o.faint),
+                ),
+        )
+        .child(
+            text(tr(
+                "以下选项对应移植自 OpenCode Rune 的输入框、历史召回、排队与停止行为；保存后立即生效。",
+                "These options control the OpenCode Rune composer, history recall, queue and stop behaviour; applied immediately after saving.",
+            ))
+            .font(f_body())
+            .color(o.muted)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .flex_wrap()
+                .child(
+                    text(tr("发送按键", "Send key"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button(
+                        "pref-send-enter",
+                        tr("Enter 发送", "Enter sends"),
+                        None,
+                        s.pref_send_shortcut == "enter",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_send_shortcut = "enter".to_owned();
+                    }),
+                )
+                .child(
+                    ui_button(
+                        "pref-send-ctrl-enter",
+                        tr("Ctrl+Enter 发送", "Ctrl+Enter sends"),
+                        None,
+                        s.pref_send_shortcut == "ctrl_enter",
+                        s.busy,
+                        o,
+                    )
+                    .h(32.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_send_shortcut = "ctrl_enter".to_owned();
+                    }),
+                )
+                .child(
+                    text(if s.pref_send_shortcut == "ctrl_enter" {
+                        tr(
+                            "Enter 换行，Ctrl/⌘+Enter 发送",
+                            "Enter inserts newline; Ctrl/⌘+Enter sends",
+                        )
+                    } else {
+                        tr(
+                            "Enter 发送，Shift+Enter 换行",
+                            "Enter sends; Shift+Enter inserts newline",
+                        )
+                    })
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("输入框最大行数", "Composer max lines"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button("pref-lines-dec", "−", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            s.pref_max_lines = s.pref_max_lines.saturating_sub(1).max(2);
+                        }),
+                )
+                .child(
+                    text(format!("{}", s.pref_max_lines))
+                        .font(f_label())
+                        .color(o.text)
+                        .w(32.0),
+                )
+                .child(
+                    ui_button("pref-lines-inc", "+", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            s.pref_max_lines = (s.pref_max_lines + 1).min(16);
+                        }),
+                )
+                .child(
+                    text(tr(
+                        "自动增高上限（2–16 行），超出后内部滚动",
+                        "Auto-grow cap (2–16 lines), then scrolls internally",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("↑/↓ 历史召回", "↑/↓ history recall"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button(
+                        "pref-history-toggle",
+                        if s.pref_history_enabled {
+                            tr("开", "On")
+                        } else {
+                            tr("关", "Off")
+                        },
+                        None,
+                        s.pref_history_enabled,
+                        s.busy,
+                        o,
+                    )
+                    .h(30.0)
+                    .px(12.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_history_enabled = !s.pref_history_enabled;
+                    }),
+                )
+                .child(
+                    text(tr(
+                        "输入框为空时按 ↑ 召回上次提问，↓ 恢复未发送草稿",
+                        "↑ recalls prompts when empty; ↓ restores the unsent draft",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("生成中允许排队", "Queue while running"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button(
+                        "pref-queue-toggle",
+                        if s.pref_queue_enabled {
+                            tr("开", "On")
+                        } else {
+                            tr("关", "Off")
+                        },
+                        None,
+                        s.pref_queue_enabled,
+                        s.busy,
+                        o,
+                    )
+                    .h(30.0)
+                    .px(12.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_queue_enabled = !s.pref_queue_enabled;
+                    }),
+                )
+                .child(
+                    text(tr(
+                        "生成中继续发送会进入排队条，完成后自动发送下一条",
+                        "Prompts sent while running join a queue and auto-send after the current turn",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("停止/失败恢复输入", "Restore draft on stop/fail"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button(
+                        "pref-restore-toggle",
+                        if s.pref_restore_draft {
+                            tr("开", "On")
+                        } else {
+                            tr("关", "Off")
+                        },
+                        None,
+                        s.pref_restore_draft,
+                        s.busy,
+                        o,
+                    )
+                    .h(30.0)
+                    .px(12.0)
+                    .on_press(|s: &mut State| {
+                        s.pref_restore_draft = !s.pref_restore_draft;
+                    }),
+                )
+                .child(
+                    text(tr(
+                        "停止生成或发送失败时把问题放回输入框",
+                        "Put the prompt back in the composer when stopped or when a send fails",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text(tr("结果预览行数", "Preview rows"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .w(170.0),
+                )
+                .child(
+                    ui_button("pref-preview-dec", "−", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            s.pref_preview_rows = s.pref_preview_rows.saturating_sub(1).max(2);
+                        }),
+                )
+                .child(
+                    text(format!("{}", s.pref_preview_rows))
+                        .font(f_label())
+                        .color(o.text)
+                        .w(32.0),
+                )
+                .child(
+                    ui_button("pref-preview-inc", "+", None, false, s.busy, o)
+                        .h(30.0)
+                        .px(11.0)
+                        .on_press(|s: &mut State| {
+                            s.pref_preview_rows = (s.pref_preview_rows + 1).min(20);
+                        }),
+                )
+                .child(
+                    text(tr(
+                        "回答中最多展示的结果预览行数（2–20）",
+                        "Maximum result-preview rows shown in an answer (2–20)",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0)
+                    .wrap(),
+                ),
+        );
+    let preference_panel = col()
+        .w_full()
+        .gap(14.0)
+        .child(appearance_card)
+        .child(behavior_card)
+        .child(
+            ui_card(o)
+                .key("pref-save-card")
+                .padding(12.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(
+                            text(tr(
+                                "偏好保存在本机 settings.json（0600），不上传云端；保存后立即应用。",
+                                "Saved locally in settings.json (0600), never uploaded; applied immediately after saving.",
+                            ))
+                            .font(f_small())
+                            .color(o.faint)
+                            .grow(1.0)
+                            .wrap(),
+                        )
+                        .child(
+                            ui_button("pref-reset", tr("恢复默认", "Reset defaults"), None, false, s.busy, o)
+                                .on_press(|s: &mut State| s.reset_preference_defaults()),
+                        )
+                        .child(
+                            ui_button(
+                                "pref-save",
+                                tr("保存偏好设置", "Save preferences"),
+                                Some(&ic::CHECK),
+                                true,
+                                s.busy,
+                                o,
+                            )
+                            .on_press(|s: &mut State| s.save_preferences()),
+                        ),
+                ),
+        );
+    let (subtitle, panel) = match s.settings_section {
+        SettingsSection::Workspace => (
+            tr(
+                "设置工作目录；上传、下载、会话、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。",
+                "Set the workspace folder for uploads, downloads, sessions, masked/restored files, vault and logs.",
+            ),
+            workspace_card,
+        ),
+        SettingsSection::Api => (
+            tr(
+                "配置 OpenAI 兼容接口、模型、API Key、温度/超时与模式；修改后请先测试连接再保存。",
+                "Configure the OpenAI-compatible base URL, model, API key, temperature/timeout and mode; test before saving.",
+            ),
+            api_card,
+        ),
+        SettingsSection::Preferences => (
+            tr(
+                "配置语言、主题、缩放、字体，以及会话输入、历史召回、排队与停止行为；保存后立即生效。",
+                "Configure language, theme, zoom, typography and composer/history/queue/stop behaviour; applied immediately after saving.",
+            ),
+            preference_panel,
+        ),
+        SettingsSection::Audit => (
+            tr(
+                "查看本机脱敏与还原操作日志，仅包含元数据，不包含原始单元格值。",
+                "Review local mask/restore metadata only; original cell values are never logged.",
+            ),
+            audit_card(s, o),
+        ),
+    };
+    let panel_key = match s.settings_section {
+        SettingsSection::Workspace => "settings-panel-workspace",
+        SettingsSection::Api => "settings-panel-api",
+        SettingsSection::Preferences => "settings-panel-preferences",
+        SettingsSection::Audit => "settings-panel-audit",
+    };
+    let panel = panel.key(panel_key);
+    let content = col()
+        .key("settings-content")
+        .grow(1.0)
+        .min_w(0.0)
+        .max_w(800.0)
+        .gap(14.0)
+        .pt(2.0)
+        .child(
+            text(tr("设置", "Settings"))
+                .font(f_heading())
+                .color(o.text),
+        )
+        .child(text(subtitle).font(f_body()).color(o.muted).wrap())
+        .child(panel);
+    row()
+        .key("settings-layout")
+        .w_full()
+        .max_w(1120.0)
+        .gap(18.0)
+        .items_start()
+        .pt(2.0)
+        .child(settings_nav(s, o))
+        .child(content)
 }
 
 // ---------------------------------------------------------------------------
@@ -4166,14 +7112,21 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         .gap(6.0)
         .center_y()
         .child(
-            ui_icon_button("picker-up", &ic::CHEVRON_LEFT, "上一级目录", false, o.muted, o)
+            ui_icon_button(
+                "picker-up",
+                &ic::CHEVRON_LEFT,
+                tr("上一级目录", "Parent folder"),
+                false,
+                o.muted,
+                o,
+            )
                 .on_press(|s: &mut State| s.picker_up()),
         )
         .child(
             text_input(&picker.path_edit, f_mono())
                 .key("picker-path")
-                .label("目录路径")
-                .placeholder("输入目录路径后回车", o.faint)
+                .label(tr("目录路径", "Folder path"))
+                .placeholder(tr("输入目录路径后回车", "Type a folder path and press Enter"), o.faint)
                 .color(o.text)
                 .grow(1.0)
                 .h(34.0)
@@ -4194,7 +7147,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
                 }),
         )
         .child(
-            ui_button("picker-go", "转到", None, false, false, o).on_press(|s: &mut State| {
+            ui_button("picker-go", tr("转到", "Go"), None, false, false, o).on_press(|s: &mut State| {
                 let raw = s
                     .picker
                     .as_ref()
@@ -4226,10 +7179,10 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         }
     }
     if purpose != PickerPurpose::Folder {
-        shortcut_items.push(("工作区".to_owned(), workspace_root));
+        shortcut_items.push((tr("工作区", "Workspace").to_owned(), workspace_root));
     }
-    shortcut_items.push(("Linux 主目录".to_owned(), home_dir()));
-    shortcut_items.push(("根目录".to_owned(), PathBuf::from("/")));
+    shortcut_items.push((tr("Linux 主目录", "Home").to_owned(), home_dir()));
+    shortcut_items.push((tr("根目录", "Root /").to_owned(), PathBuf::from("/")));
     for (idx, (label, path)) in shortcut_items.into_iter().enumerate() {
         if !path.is_dir() {
             continue;
@@ -4251,7 +7204,14 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         && let Some(uploads) = workspace_uploads
     {
         shortcuts = shortcuts.child(
-            ui_button("picker-shortcut-uploads", "上传缓存", None, false, false, o)
+            ui_button(
+                "picker-shortcut-uploads",
+                tr("上传缓存", "Uploads"),
+                None,
+                false,
+                false,
+                o,
+            )
                 .h(26.0)
                 .on_press(move |s: &mut State| s.set_picker_dir(uploads.clone())),
         );
@@ -4266,9 +7226,9 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
                 .center()
                 .child(
                     text(if purpose == PickerPurpose::Folder {
-                        "此目录没有子文件夹"
+                        tr("此目录没有子文件夹", "No subfolders here")
                     } else {
-                        "此目录没有匹配的文件"
+                        tr("此目录没有匹配的文件", "No matching files here")
                     })
                     .font(f_label())
                     .color(o.muted),
@@ -4285,7 +7245,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
                 &ic::FILE_DOCUMENT
             };
             let detail = if entry.is_dir {
-                "目录".to_owned()
+                tr("目录", "Folder").to_owned()
             } else if entry.size < 1024 {
                 format!("{} B", entry.size)
             } else if entry.size < 1024 * 1024 {
@@ -4336,7 +7296,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         .gap(8.0)
         .center_y()
         .child(
-            text(format!("当前目录：{}", cwd.display()))
+            text(format!("{}: {}", tr("当前目录", "Current folder"), cwd.display()))
                 .font(f_small())
                 .color(o.faint)
                 .grow(1.0)
@@ -4345,7 +7305,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         .child(if purpose == PickerPurpose::Folder {
             ui_button(
                 "picker-choose-folder",
-                "选择此文件夹",
+                tr("选择此文件夹", "Choose this folder"),
                 Some(&ic::CHECK),
                 true,
                 false,
@@ -4356,9 +7316,10 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
             el().size(0.0, 0.0)
         })
         .child(
-            ui_button("picker-cancel", "取消", None, false, false, o)
+            ui_button("picker-cancel", tr("取消", "Cancel"), None, false, false, o)
                 .on_press(|s: &mut State, tx: &mut Tx| {
                     s.picker = None;
+                    s.picker_direct_workspace = false;
                     tx.instant();
                 }),
         );
@@ -4396,7 +7357,14 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
                 )
                 .child(text(purpose.title()).font(f_title()).color(o.text).grow(1.0))
                 .child(
-                    ui_icon_button("picker-close", &ic::CLOSE, "关闭文件选择", false, o.muted, o)
+                    ui_icon_button(
+                        "picker-close",
+                        &ic::CLOSE,
+                        tr("关闭文件选择", "Close file picker"),
+                        false,
+                        o.muted,
+                        o,
+                    )
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             s.picker = None;
                             tx.instant();
@@ -4467,12 +7435,15 @@ fn pipeline_step(num: &'static str, title: &'static str, desc: &'static str, o: 
         )
 }
 
-fn pipeline_modal(o: Pal) -> El {
+fn pipeline_modal(s: &State, o: Pal) -> El {
     let dialog = col()
         .key("pipeline-dialog")
         .role("dialog")
-        .label("处理流程：先脱敏，再分析")
-        .w(570.0)
+        .label(tr(
+            "处理方式：直接分析或先脱敏再分析",
+            "Processing: direct analysis or mask first",
+        ))
+        .w(590.0)
         .gap(14.0)
         .padding(20.0)
         .radius(14.0)
@@ -4488,44 +7459,119 @@ fn pipeline_modal(o: Pal) -> El {
                 .center_y()
                 .child(icon(&ic::SHIELD, 18.0).color(o.accent))
                 .child(
-                    text("处理流程 · 先脱敏 · 再分析")
+                    text(tr(
+                        "处理方式 · 默认直接分析",
+                        "Processing · direct analysis by default",
+                    ))
                         .font(f_title())
                         .color(o.text)
                         .grow(1.0),
                 )
                 .child(
-                    ui_icon_button("pipeline-close", &ic::CLOSE, "关闭", false, o.faint, o)
+                    ui_icon_button(
+                        "pipeline-close",
+                        &ic::CLOSE,
+                        tr("关闭", "Close"),
+                        false,
+                        o.faint,
+                        o,
+                    )
                         .on_press(|s: &mut State, tx: &mut Tx| s.close_pipeline_modal(tx)),
                 ),
         )
         .child(
-            text("原始文件只在本机处理；模型只会看到脱敏后的数据，结果返回后在本机还原。")
+            text(tr(
+                "默认为直接分析：当前文件（可能已经脱敏）直接进入分析，不再默认先生成脱敏副本。需要时也可选择先生成脱敏副本再分析。无论哪种方式，模型调用前都会在本机脱敏，结果返回后按 vault 还原。",
+                "Direct analysis is the default: the current file is used as-is without pre-generating a masked copy. You can optionally mask first. Either way, data is masked locally before any model call and restored from the local vault.",
+            ))
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
         )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    ui_button(
+                        "pipeline-mode-direct",
+                        tr("直接分析（默认）", "Direct analysis (default)"),
+                        Some(&ic::CIRCLE_CHECK_BOLD),
+                        !s.task_mask_first,
+                        false,
+                        o,
+                    )
+                    .grow(1.0)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.task_mask_first = false;
+                        s.pipeline_modal = false;
+                        s.notice = Some(
+                            tr(
+                                "已切换为“直接分析”：不预先生成脱敏副本，直接分析当前文件。",
+                                "Switched to “Direct analysis”: use the current file without a new masked copy.",
+                            )
+                                .into(),
+                        );
+                        tx.instant();
+                    }),
+                )
+                .child(
+                    ui_button(
+                        "pipeline-mode-mask",
+                        tr("先脱敏 · 再分析", "Mask first · then analyze"),
+                        Some(&ic::SHIELD),
+                        s.task_mask_first,
+                        false,
+                        o,
+                    )
+                    .grow(1.0)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.task_mask_first = true;
+                        s.pipeline_modal = false;
+                        s.notice = Some(
+                            tr(
+                                "已切换为“先脱敏 · 再分析”：发送时先生成脱敏副本再分析。",
+                                "Switched to “Mask first”: a masked copy is saved before analysis.",
+                            ).into(),
+                        );
+                        tx.instant();
+                    }),
+                ),
+        )
         .child(pipeline_step(
             "1",
-            "选择或引用文件",
-            "点击 + 选择文件，或在输入框输入 @ 引用当前目录 / 工作区文件（支持 .xlsx / .xls / .csv）。",
+            tr("可选：选择或引用文件", "Optional: choose or reference a file"),
+            tr(
+                "点击 + 选择文件，或输入 @ 引用当前目录 / 工作区文件（.xlsx / .xls / .csv）；不添加文件也可直接提问，已脱敏文件可直接选用。",
+                "Press + to attach a file, or type @ to reference a local/workspace file (.xlsx / .xls / .csv). You can also ask without a file; already-masked files work directly.",
+            ),
             o,
         ))
         .child(pipeline_step(
             "2",
-            "本机脱敏并写入 vault",
-            "按当前策略逐列脱敏，生成脱敏副本与本机加密 vault。",
+            tr("直接分析，或按需先脱敏", "Analyze directly, or mask first"),
+            tr(
+                "直接分析不另存脱敏副本；选择先脱敏时会按当前策略逐列脱敏并生成新的脱敏副本。",
+                "Direct analysis saves no extra masked copy; Mask first applies the current policy and saves a masked copy.",
+            ),
             o,
         ))
         .child(pipeline_step(
             "3",
-            "仅发送脱敏数据分析",
-            "模型只接收脱敏数据与你的分析需求，用于规划或直接分析。",
+            tr("仅发送脱敏数据与问题", "Only masked data and your question leave the device"),
+            tr(
+                "模型只接收脱敏后的数据和你输入的问题，返回自然语言回答或结果预览。",
+                "The model only receives masked data and your question, and returns a natural-language answer or result preview.",
+            ),
             o,
         ))
         .child(pipeline_step(
             "4",
-            "本地还原结果并保存报告",
-            "分析结果按 vault 在本机还原，脱敏副本与报告保存在工作区“下载”中。",
+            tr("本地还原并直接在对话中回答", "Restore locally and answer in the chat"),
+            tr(
+                "回答里的脱敏 Token 按 vault 在本机还原后显示在会话时间线中；不会在工作区生成 *_分析报告_*.xlsx。先脱敏模式的副本仍保存在工作区“下载”。",
+                "Tokens in the answer are restored locally from the vault and shown in the timeline; no *_分析报告_*.xlsx workbook is written. A Mask-first copy is still saved under downloads.",
+            ),
             o,
         ))
         .child(
@@ -4534,7 +7580,14 @@ fn pipeline_modal(o: Pal) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(
-                    ui_button("pipeline-mask", "去脱敏页", None, false, false, o)
+                    ui_button(
+                        "pipeline-mask",
+                        tr("去脱敏页", "Open Mask page"),
+                        None,
+                        false,
+                        false,
+                        o,
+                    )
                         .on_press(|s: &mut State, tx: &mut Tx| {
                             s.pipeline_modal = false;
                             s.page = Page::Mask;
@@ -4544,7 +7597,7 @@ fn pipeline_modal(o: Pal) -> El {
                 )
                 .child(spacer())
                 .child(
-                    ui_button("pipeline-ok", "知道了", None, true, false, o)
+                    ui_button("pipeline-ok", tr("知道了", "Got it"), None, true, false, o)
                         .on_press(|s: &mut State, tx: &mut Tx| s.close_pipeline_modal(tx)),
                 ),
         );
@@ -4553,7 +7606,7 @@ fn pipeline_modal(o: Pal) -> El {
 
 fn help_modal(o: Pal) -> El {
     let mut commands = col().w_full().gap(2.0);
-    for (cmd, desc) in TASK_COMMANDS {
+    for (cmd, _desc) in TASK_COMMANDS {
         commands = commands.child(
             row()
                 .w_full()
@@ -4563,7 +7616,7 @@ fn help_modal(o: Pal) -> El {
                 .center_y()
                 .child(text((*cmd).to_owned()).font(f_mono()).color(o.accent).w(86.0))
                 .child(
-                    text((*desc).to_owned())
+                    text(task_command_desc(cmd).to_owned())
                         .font(f_small())
                         .color(o.muted)
                         .grow(1.0)
@@ -4574,7 +7627,10 @@ fn help_modal(o: Pal) -> El {
     let dialog = col()
         .key("help-dialog")
         .role("dialog")
-        .label("帮助：@ 文件引用与 / 命令")
+        .label(tr(
+            "帮助：@ 文件引用与 / 命令",
+            "Help: @ file references and / commands",
+        ))
         .w(580.0)
         .gap(12.0)
         .padding(20.0)
@@ -4590,14 +7646,32 @@ fn help_modal(o: Pal) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(icon(&ic::CODE, 18.0).color(o.accent))
-                .child(text("帮助 · @ 文件与 / 命令").font(f_title()).color(o.text).grow(1.0))
                 .child(
-                    ui_icon_button("help-close", &ic::CLOSE, "关闭帮助", false, o.faint, o)
+                    text(tr(
+                        "帮助 · @ 文件与 / 命令",
+                        "Help · @ files and / commands",
+                    ))
+                    .font(f_title())
+                    .color(o.text)
+                    .grow(1.0),
+                )
+                .child(
+                    ui_icon_button(
+                        "help-close",
+                        &ic::CLOSE,
+                        tr("关闭帮助", "Close help"),
+                        false,
+                        o.faint,
+                        o,
+                    )
                         .on_press(|s: &mut State, tx: &mut Tx| s.close_help_modal(tx)),
                 ),
         )
         .child(
-            text("在输入框输入 @ 列出当前目录文件（Windows 下载 / 桌面 / 文档优先，其次工作区），输入 / 调用命令；↑↓ 选择，Enter 或 Tab 确认，Esc 关闭列表。")
+            text(tr(
+                "在输入框输入 @ 列出当前目录文件（Windows 下载 / 桌面 / 文档优先，其次工作区），输入 / 调用命令；↑↓ 选择，Enter 或 Tab 确认，Esc 关闭列表。",
+                "Type @ in the composer to list files (Windows Downloads/Desktop/Documents first, then workspace), or / for commands. Use ↑↓ to choose, Enter/Tab to confirm, Esc to close.",
+            ))
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
@@ -4609,7 +7683,7 @@ fn help_modal(o: Pal) -> El {
                 .center_y()
                 .child(spacer())
                 .child(
-                    ui_button("help-ok", "知道了", None, true, false, o)
+                    ui_button("help-ok", tr("知道了", "Got it"), None, true, false, o)
                         .on_press(|s: &mut State, tx: &mut Tx| s.close_help_modal(tx)),
                 ),
         );
@@ -4635,8 +7709,13 @@ fn job_progress_card(s: &State, o: Pal) -> Option<El> {
         .origin(0.5, 0.5)
         .live_rotation(&s.spin_angle);
     let status_line = format!(
-        "{} · 已用时 {}",
-        if paused { "已暂停" } else { "处理中" },
+        "{} · {} {}",
+        if paused {
+            tr("已暂停", "Paused")
+        } else {
+            tr("处理中", "Working")
+        },
+        tr("已用时", "elapsed"),
         s.job_elapsed
     );
     Some(
@@ -4666,7 +7745,11 @@ fn job_progress_card(s: &State, o: Pal) -> Option<El> {
                     .child(
                         ui_button(
                             "job-pause",
-                            if paused { "继续" } else { "暂停" },
+                            if paused {
+                                tr("继续", "Resume")
+                            } else {
+                                tr("暂停", "Pause")
+                            },
                             None,
                             false,
                             false,
@@ -4677,7 +7760,7 @@ fn job_progress_card(s: &State, o: Pal) -> Option<El> {
                         .on_press(|s: &mut State, tx: &mut Tx| s.toggle_pause_job(tx)),
                     )
                     .child(
-                        ui_button("job-cancel", "取消", None, false, false, o)
+                        ui_button("job-cancel", tr("取消", "Cancel"), None, false, false, o)
                             .h(32.0)
                             .px(13.0)
                             .on_press(|s: &mut State, tx: &mut Tx| s.cancel_active_job(tx)),
@@ -4687,13 +7770,303 @@ fn job_progress_card(s: &State, o: Pal) -> Option<El> {
 }
 
 // ---------------------------------------------------------------------------
+// Workspace file actions menu + rename/delete modals
+// ---------------------------------------------------------------------------
+
+fn file_menu_item(
+    key: &'static str,
+    glyph: &'static Icon,
+    label: &'static str,
+    danger: bool,
+    o: Pal,
+) -> El {
+    let ink = if danger { o.danger } else { o.text };
+    row().key(key)
+        .role("menuitem")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(32.0)
+        .px(9.0)
+        .gap(9.0)
+        .center_y()
+        .radius(7.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(if danger { o.danger.alpha(0.16) } else { o.layer2 })
+        .press_fill(if danger { o.danger.alpha(0.24) } else { o.hover })
+        .child(icon(glyph, 15.0).color(if danger { o.danger } else { o.muted }))
+        .child(text(label).font(f_label()).color(ink))
+}
+
+fn file_menu_popup(s: &State, target: &FileMenuTarget, o: Pal) -> El {
+    let workspace_root = s.settings["workspace"]["root"]
+        .as_str()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_owned();
+    let abs_path = if workspace_root.is_empty() {
+        target.path.clone()
+    } else {
+        format!("{workspace_root}/{}", target.path)
+    };
+    let reveal_path = target.path.clone();
+    let rename_target = target.clone();
+    let delete_target = target.clone();
+    col().key("file-menu")
+        .role("menu")
+        .label(tr("文件操作", "File actions"))
+        .w(190.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(10.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(14.0, 28.0, Color::BLACK.alpha(0.36))
+        .transition(Transition::none())
+        .anchored_fit(format!("file-menu-btn-{}", target.idx), Side::Bottom, Align::End, 4.0)
+        .modal(true, |s: &mut State| s.file_menu = None)
+        .child(
+            file_menu_item(
+                "file-menu-reveal",
+                &ic::FOLDER,
+                tr("打开文件位置", "Open file location"),
+                false,
+                o,
+            )
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                let path = reveal_path.clone();
+                s.close_file_menu(tx);
+                s.reveal_workspace_file(path);
+            }),
+        )
+        .child(
+            file_menu_item(
+                "file-menu-copy",
+                &ic::OUTLINE_COPY,
+                tr("复制路径", "Copy path"),
+                false,
+                o,
+            ).on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    tx.copy(abs_path.clone());
+                    s.notice = Some(format!("{}: {abs_path}", tr("已复制文件路径", "Path copied")));
+                    s.close_file_menu(tx);
+                },
+            ),
+        )
+        .child(
+            file_menu_item(
+                "file-menu-rename",
+                &ic::EDIT_SMALL_2,
+                tr("重命名", "Rename"),
+                false,
+                o,
+            )
+            .on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    s.open_rename_file(rename_target.clone(), tx);
+                },
+            ),
+        )
+        .child(
+            file_menu_item(
+                "file-menu-delete",
+                &ic::TRASH,
+                tr("删除文件", "Delete file"),
+                true,
+                o,
+            )
+            .on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    s.open_delete_file(delete_target.clone(), tx);
+                },
+            ),
+        )
+}
+
+fn rename_modal(s: &State, target: &FileMenuTarget, o: Pal) -> El {
+    let dialog = col()
+        .key("rename-dialog")
+        .role("dialog")
+        .label(tr("重命名文件", "Rename file"))
+        .w(460.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(20.0, 42.0, Color::BLACK.alpha(0.32))
+        .modal_tx(true, State::close_rename_modal)
+        .on_escape(State::close_rename_modal)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::EDIT_SMALL_2, 17.0).color(o.accent))
+                .child(
+                text(tr("重命名文件", "Rename file"))
+                    .font(f_title())
+                    .color(o.text)
+                    .grow(1.0),
+            )
+                .child(
+                    ui_icon_button(
+                "rename-close",
+                &ic::CLOSE,
+                tr("关闭", "Close"),
+                false,
+                o.faint,
+                o,
+            )
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_rename_modal(tx)),
+                ),
+        )
+        .child(
+            text(format!("{}: {}", tr("原文件名", "Original name"), target.name))
+                .font(f_small())
+                .color(o.muted)
+                .wrap(),
+        )
+        .child(
+            text_input(&s.rename_edit, f_body())
+                .key("rename-input")
+                .label(tr("新文件名", "New filename"))
+                .placeholder(tr("输入新的文件名", "Enter a new filename"), o.faint)
+                .color(o.text)
+                .w_full()
+                .h(38.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(o.input)
+                .border(1.0, o.border_weak)
+                .focus_border(o.accent)
+                .on_edit(|s: &mut State| &mut s.rename_edit)
+                .on_submit(|s: &mut State, tx: &mut Tx| s.confirm_rename_file(tx)),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(spacer())
+                .child(
+                    ui_button("rename-cancel", tr("取消", "Cancel"), None, false, false, o)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_rename_modal(tx)),
+                )
+                .child(
+                    ui_button(
+                        "rename-confirm",
+                        tr("确认重命名", "Rename"),
+                        Some(&ic::CHECK),
+                        true,
+                        s.busy,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| s.confirm_rename_file(tx)),
+                ),
+        );
+    modal_backdrop(dialog)
+}
+
+fn delete_modal(target: &FileMenuTarget, o: Pal) -> El {
+    let dialog = col()
+        .key("delete-dialog")
+        .role("dialog")
+        .label(tr("删除文件", "Delete file"))
+        .w(440.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(20.0, 42.0, Color::BLACK.alpha(0.32))
+        .modal_tx(true, State::close_delete_modal)
+        .on_escape(State::close_delete_modal)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::TRASH, 17.0).color(o.danger))
+                .child(
+                text(tr("删除文件", "Delete file"))
+                    .font(f_title())
+                    .color(o.text)
+                    .grow(1.0),
+            )
+                .child(
+                    ui_icon_button(
+                    "delete-close",
+                    &ic::CLOSE,
+                    tr("关闭", "Close"),
+                    false,
+                    o.faint,
+                    o,
+                )
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_delete_modal(tx)),
+                ),
+        )
+        .child(
+            text(if ui_language_en() {
+                format!(
+                    "Delete “{}”? This cannot be undone; the file will be removed from the workspace.",
+                    target.name
+                )
+            } else {
+                format!(
+                    "确定删除“{}”吗？此操作不可撤销，文件将从工作区移除。",
+                    target.name
+                )
+            })
+            .font(f_body())
+            .color(o.muted)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(spacer())
+                .child(
+                    ui_button("delete-cancel", tr("取消", "Cancel"), None, false, false, o)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.close_delete_modal(tx)),
+                )
+                .child(
+                    ui_danger_button(
+                        "delete-confirm",
+                        tr("确认删除", "Delete"),
+                        Some(&ic::TRASH),
+                        false,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| s.confirm_delete_file(tx)),
+                ),
+        );
+    modal_backdrop(dialog)
+}
+
+// ---------------------------------------------------------------------------
 // Root view
 // ---------------------------------------------------------------------------
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(ui_zoom());
     let o = pal();
     let [top, right, bottom, left] = cx.safe_area();
     let maximized = cx.is_maximized();
+    let rects_changed = s.wm_board.borrow_mut().set_window_rects(
+        cx.layout("main-panel"),
+        cx.layout("landing-wordmark"),
+        cx.layout("root"),
+        cx.layout("task-composer"),
+    );
+    if rects_changed {
+        s.wm_rev.bump();
+    }
     let (page_title, _page_tag) = s.page.labels();
 
     let header = row()
@@ -4704,12 +8077,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .gap(9.0)
         .center_y()
         .child(icon(&TARGET_ICON, 17.0).color(o.faint))
-        .child(text("本地工作区").font(f_nav()).color(o.muted))
+        .child(
+            text(tr("本地工作区", "Workspace"))
+                .font(f_nav())
+                .color(o.muted),
+        )
         .child(text("/").font(f_body()).color(o.faint.alpha(0.75)))
         .child(icon(page_icon(s.page), 15.0).color(o.muted))
         .child(
             text(page_title.to_owned())
-                .font(TextStyle::new(14.0, 500.0).lh(20.0))
+                .font(ui_style(14.0, 500.0, 20.0, false))
                 .color(o.muted)
                 .grow(1.0)
                 .truncate(),
@@ -4723,7 +8100,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ui_icon_button(
                 "header-refresh",
                 &ic::REFRESH,
-                "刷新",
+                tr("刷新", "Refresh"),
                 s.busy,
                 o.faint,
                 o,
@@ -4772,7 +8149,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Settings => page_settings(s, o),
     };
 
-    let page_wrapped = col()
+    let task_conversation =
+        s.page == Page::Task && (!s.session_messages.is_empty() || s.task_phase.active());
+    let mut page_wrapped = col()
         .key(format!("page-{:?}", s.page))
         .w_full()
         .items_center()
@@ -4783,11 +8162,27 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .transition_motion(
             Curve::tween(0.20, Easing::EASE_OUT),
             Curve::tween(0.08, Easing::EASE_IN),
-        )
-        .child(page);
+        );
+    if task_conversation {
+        page_wrapped = page_wrapped.grow(1.0).min_h(0.0).h_full();
+    }
+    let page_wrapped = page_wrapped.child(page);
 
-    let landing = s.page == Page::Task && s.task_result.is_none();
-    let content = if landing {
+    let landing = s.page == Page::Task
+        && s.session_messages.is_empty()
+        && !s.task_phase.active();
+    let content = if task_conversation {
+        col()
+            .key("content-task")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .px(14.0)
+            .pt(4.0)
+            .pb(4.0)
+            .child(page_wrapped)
+    } else if landing {
         col()
             .key("content-landing")
             .w_full()
@@ -4824,6 +8219,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if has_banner {
         main_panel = main_panel.child(
             col()
+                .key("banners-slot")
                 .w_full()
                 .px(22.0)
                 .pb(6.0)
@@ -4831,9 +8227,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(banners),
         );
     }
-    if let Some(card) = job_progress_card(s, o) {
+    if !(s.page == Page::Task && s.task_phase.active())
+        && let Some(card) = job_progress_card(s, o)
+    {
         main_panel = main_panel.child(
             col()
+                .key("job-progress-slot")
                 .w_full()
                 .px(22.0)
                 .pt(if has_banner { 6.0 } else { 10.0 })
@@ -4863,13 +8262,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(titlebar(o, maximized))
         .child(body);
     if s.pipeline_modal {
-        root = root.child(pipeline_modal(o));
+        root = root.child(pipeline_modal(s, o));
     }
     if s.help_modal {
         root = root.child(help_modal(o));
     }
     if let Some(modal) = picker_modal(s, o) {
         root = root.child(modal);
+    }
+    if let Some(menu) = &s.file_menu {
+        root = root.child(file_menu_popup(s, menu, o));
+    }
+    if let Some(target) = &s.rename_target {
+        root = root.child(rename_modal(s, target, o));
+    }
+    if let Some(target) = &s.delete_target {
+        root = root.child(delete_modal(target, o));
     }
     root
 }
@@ -4893,27 +8301,16 @@ fn poll_spinner(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         keep_going = true;
     }
 
-    if s.wordmark_anim_active {
-        if s.wordmark_anim_start.is_none() {
-            s.wordmark_anim_start = Some(t);
-            s.wordmark_anim_tick = -1;
-        }
-        let start = s.wordmark_anim_start.unwrap_or(t);
-        let elapsed = (t - start).max(0.0) as f32;
-        if elapsed >= WORDMARK_ANIM_DUR {
-            s.wordmark_anim_active = false;
-            s.wordmark_anim_start = None;
-            s.wordmark_anim_t = 0.0;
-            s.wordmark_anim_tick = -1;
-            dirty = true;
-        } else {
-            let tick = (t * 60.0).round() as i64;
-            if tick != s.wordmark_anim_tick {
-                s.wordmark_anim_tick = tick;
-                s.wordmark_anim_t = elapsed;
-                dirty = true;
+    {
+        let mut wm = s.wm_board.borrow_mut();
+        if wm.animating() {
+            wm.step(t);
+            let more = wm.animating();
+            drop(wm);
+            s.wm_rev.bump();
+            if more {
+                keep_going = true;
             }
-            keep_going = true;
         }
     }
 
@@ -4926,14 +8323,26 @@ fn poll_spinner(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     dirty
 }
 
-fn on_key(_s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    match event.key {
-        Key::Function(11) => {
-            tx.toggle_full_screen();
-            true
-        }
-        _ => false,
+fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Key::Function(11) = event.key {
+        tx.toggle_full_screen();
+        return true;
     }
+    let modal_open = s.pipeline_modal
+        || s.help_modal
+        || s.picker.is_some()
+        || s.file_menu.is_some()
+        || s.rename_target.is_some()
+        || s.delete_target.is_some();
+    if !modal_open
+        && s.page == Page::Task
+        && s.task_phase.active()
+        && is_stop_shortcut(event)
+    {
+        s.stop_agent(tx);
+        return true;
+    }
+    false
 }
 
 fn main() {
