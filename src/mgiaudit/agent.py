@@ -22,16 +22,16 @@ from typing import Any
 
 import pandas as pd
 
-from datamask.direct_mode import (
+from mgiaudit.direct_mode import (
     DirectResultError,
     build_direct_payload,
     parse_direct_response,
     restore_direct_result,
 )
-from datamask.executor import CodeRejected, normalize_result, run_code
-from datamask.llm_client import BaseLLM
-from datamask.risk import assess_sheet, overall_risk, profile_sheet
-from datamask.masker import (
+from mgiaudit.executor import CodeRejected, normalize_result, run_code
+from mgiaudit.llm_client import BaseLLM
+from mgiaudit.risk import assess_sheet, overall_risk, profile_sheet
+from mgiaudit.masker import (
     COUNT_HINTS,
     ID_HINTS,
     PHONE_HINTS,
@@ -44,7 +44,7 @@ from datamask.masker import (
     make_date_delta,
     save_vault,
 )
-from datamask.utils import df_to_markdown, is_text_series
+from mgiaudit.utils import df_to_markdown, is_text_series
 
 SYSTEM_PLAN = """\
 你是一名严谨的数据分析师和 Python 工程师。用户数据保存在本地，你只会收到脱敏后的结构、样例和统计量。
@@ -1634,7 +1634,7 @@ def analyze(
             "dataset_id": dataset_id,
             "policy_version": policy_version,
             "source_sha256": source_sha256,
-            "tool": "datamask",
+            "tool": "mgiaudit",
             "cross_sheet_tokens": True,
             "salt": session_salt,
             "tokens": token_registry,
@@ -1650,7 +1650,7 @@ def analyze(
             "dataset_id": dataset_id,
             "policy_version": policy_version,
             "source_sha256": source_sha256,
-            "tool": "datamask",
+            "tool": "mgiaudit",
             "cross_sheet_tokens": False,
             "sheets": {
                 item["sheet"]: {

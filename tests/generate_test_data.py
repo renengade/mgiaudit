@@ -2,7 +2,7 @@
 
 Usage:
     python tests/generate_test_data.py [--out-dir tests/data]
-    datamask sample  # unrelated: demo workbook
+    mgiaudit sample  # unrelated: demo workbook
 """
 
 from __future__ import annotations
@@ -128,7 +128,7 @@ def generate_data(out_dir: str | Path = DATA_DIR) -> dict[str, Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="生成 datamask 一致性测试数据")
+    parser = argparse.ArgumentParser(description="生成 mgiaudit 一致性测试数据")
     parser.add_argument("--out-dir", default=str(DATA_DIR))
     args = parser.parse_args(argv)
     paths = generate_data(args.out_dir)

@@ -1,6 +1,6 @@
 """PP-OCRv6 OCR worker (runs inside the isolated ``.ocr-venv``).
 
-Invoked by :mod:`datamask.doc_ocr` as::
+Invoked by :mod:`mgiaudit.doc_ocr` as::
 
     python ocr_worker.py manifest.json result.json
 

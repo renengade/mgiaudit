@@ -1,4 +1,4 @@
-"""Tests for the Rune-style datamask desktop app (stdlib server + XLSX masking)."""
+"""Tests for the Rune-style mgiaudit desktop app (stdlib server + XLSX masking)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import openpyxl
 import pandas as pd
 import pytest
 
-from datamask.desktop import app as desktop_app
+from mgiaudit.desktop import app as desktop_app
 
 
 def _xlsx_bytes() -> bytes:
@@ -68,7 +68,7 @@ def desktop_server(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("DATAMASK_DESKTOP_HOME", str(home))
+    monkeypatch.setenv("MGIAUDIT_DESKTOP_HOME", str(home))
     server, state = desktop_app.create_server("127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -105,7 +105,7 @@ def test_bootstrap_api_and_removed_web_assets(desktop_server):
     status, _headers, raw = _request(base, "/api/bootstrap")
     assert status == 200
     boot = json.loads(raw.decode("utf-8"))
-    assert boot["app"]["name"] == "datamask"
+    assert boot["app"]["name"] == "mgiaudit"
     assert boot["app"]["supported"] == [".xlsx", ".xls", ".docx", ".pdf"]
     assert boot["settings"]["workspace_dir"] == str(workspace)
     assert boot["settings"]["workspace"]["downloads"] == str(workspace / "downloads")
@@ -380,7 +380,7 @@ def test_job_pause_resume_cancel_and_control_api(desktop_server):
     import threading
     import time
 
-    from datamask.desktop import jobs as desktop_jobs
+    from mgiaudit.desktop import jobs as desktop_jobs
 
     base, _state, _workspace = desktop_server
     entered = threading.Event()

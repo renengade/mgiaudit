@@ -20,10 +20,10 @@ from pathlib import Path
 
 import yaml
 
-from datamask.agent import analyze
-from datamask.llm_client import LLMError, build_llm
-from datamask.paths import REPO_ROOT
-from datamask.mask_flow import (
+from mgiaudit.agent import analyze
+from mgiaudit.llm_client import LLMError, build_llm
+from mgiaudit.paths import REPO_ROOT
+from mgiaudit.mask_flow import (
     confirm_execution,
     convert_xls_to_xlsx,
     inspect_headers,
@@ -65,8 +65,8 @@ def _run_mask(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="datamask",
-        description="datamask：Excel 本地脱敏 + 云端 LLM 规划 + 本地真实数据计算",
+        prog="mgiaudit",
+        description="mgiaudit：Excel 本地脱敏 + 云端 LLM 规划 + 本地真实数据计算",
     )
     parser.add_argument("excel", help="输入 Excel 文件路径")
     parser.add_argument("--config", default="config.yaml", help="配置文件")
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
-        # CLI 安装在 PATH（如 ~/.local/bin/datamask）后应可在任意目录运行：
+        # CLI 安装在 PATH（如 ~/.local/bin/mgiaudit）后应可在任意目录运行：
         # 未显式指定 --config 且当前目录没有 config.yaml 时，回退到程序自带配置。
         bundled = REPO_ROOT / "config.yaml"
         if args.config == "config.yaml" and bundled.exists():
@@ -229,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
         if suffix in {".docx", ".doc", ".pdf"}:
             print(
                 "[error] mask 命令暂不支持 Word/PDF；"
-                "请在桌面版（./datamask-desktop）中使用文档脱敏。",
+                "请在桌面版（./mgiaudit-desktop）中使用文档脱敏。",
                 file=sys.stderr,
             )
             return 1
@@ -241,7 +241,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             tmp = Path(
                 tempfile.NamedTemporaryFile(  # noqa: DTZ050 - 进程内短期使用
-                    prefix="datamask-xls-", suffix=".xlsx", delete=False
+                    prefix="mgiaudit-xls-", suffix=".xlsx", delete=False
                 ).name
             )
             tmp.write_bytes(converted)
@@ -260,7 +260,7 @@ def main(argv: list[str] | None = None) -> int:
     non_excel = excel_path.suffix.lower() in {".xls", ".doc", ".docx", ".pdf"}
     if non_excel and args.mode in {"interactive", "inspect"}:
         if excel_path.suffix.lower() in {".docx", ".doc", ".pdf"}:
-            hint = "Word/PDF 请在桌面版（./datamask-desktop）中使用文档脱敏。"
+            hint = "Word/PDF 请在桌面版（./mgiaudit-desktop）中使用文档脱敏。"
         else:
             hint = "请先另存为 .xlsx，或使用 mask / 桌面版。"
         print(

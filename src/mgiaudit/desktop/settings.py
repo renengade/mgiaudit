@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-DEFAULT_WORKSPACE = Path.home() / "datamask-workspace"
+DEFAULT_WORKSPACE = Path.home() / "mgiaudit-workspace"
 DEFAULT_LLM = {
     "base_url": "https://api.deepseek.com/v1",
     "model": "deepseek-chat",
@@ -22,11 +22,11 @@ DEFAULT_LLM = {
 
 
 def desktop_home() -> Path:
-    override = os.environ.get("DATAMASK_DESKTOP_HOME", "").strip()
+    override = os.environ.get("MGIAUDIT_DESKTOP_HOME", "").strip()
     root = (
         Path(override).expanduser()
         if override
-        else Path.home() / ".config" / "datamask-desktop"
+        else Path.home() / ".config" / "mgiaudit-desktop"
     )
     root.mkdir(parents=True, exist_ok=True)
     return root
@@ -177,9 +177,9 @@ def workspace_layout(workspace_dir: str | Path) -> dict[str, Path]:
 def apply_workspace(settings: dict[str, Any]) -> dict[str, Any]:
     """Point the service layer at the configured workspace and return an updated cfg."""
     layout = workspace_layout(settings["workspace_dir"])
-    os.environ["DATAMASK_GUI_RUNS_DIR"] = str(layout["runs"])
-    os.environ["DATAMASK_GUI_KEY_PATH"] = str(layout["keys"] / "master.key")
-    os.environ["DATAMASK_GUI_POLICY_FILE"] = str(layout["root"] / "gui_policy.yaml")
+    os.environ["MGIAUDIT_GUI_RUNS_DIR"] = str(layout["runs"])
+    os.environ["MGIAUDIT_GUI_KEY_PATH"] = str(layout["keys"] / "master.key")
+    os.environ["MGIAUDIT_GUI_POLICY_FILE"] = str(layout["root"] / "gui_policy.yaml")
     return layout
 
 

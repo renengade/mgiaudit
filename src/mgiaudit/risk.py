@@ -11,7 +11,7 @@ from typing import Any
 
 import pandas as pd
 
-from datamask.masker import PII_PATTERNS, Masker
+from mgiaudit.masker import PII_PATTERNS, Masker
 
 REVERSIBLE_KINDS = {"token", "text_redact", "affine", "scale", "date_shift"}
 

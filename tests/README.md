@@ -23,7 +23,7 @@ tests/
 
 ```bash
 # 不需要 pytest 的直接运行方式（会输出结果到临时目录）
-datamask test
+mgiaudit test
 
 # 或者直接运行脚本
 python tests/masking_consistency.py
@@ -45,7 +45,7 @@ python tests/generate_test_data.py
 
 ## 测试内容
 
-- `datamask` 完整闭环（脱敏 preview → LLM 规划 → 本地真实数值/日期执行）与原数据直接分析对比，要求完全一致。
+- `mgiaudit` 完整闭环（脱敏 preview → LLM 规划 → 本地真实数值/日期执行）与原数据直接分析对比，要求完全一致。
 - 仅 PII Token 脱敏（数值/日期保留）后直接分析，要求完全一致。
 - 全量脱敏（Token + affine/scale + date_shift + text_redact）后直接分析，验证：
   - 分组记录数一致；

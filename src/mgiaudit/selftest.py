@@ -8,7 +8,7 @@ from pathlib import Path
 import pandas as pd
 import yaml
 
-from datamask.agent import (
+from mgiaudit.agent import (
     analyze,
     list_sheets,
     load_params,
@@ -17,11 +17,11 @@ from datamask.agent import (
     resolve_sheets,
     share_result,
 )
-from datamask.executor import CodeRejected, lint_literals, normalize_result, run_code
-from datamask.llm_client import MOCK_CODE, MockLLM
-from datamask.masker import Masker, load_vault
-from datamask.sample_data import main as make_sample
-from datamask.paths import REPO_ROOT
+from mgiaudit.executor import CodeRejected, lint_literals, normalize_result, run_code
+from mgiaudit.llm_client import MOCK_CODE, MockLLM
+from mgiaudit.masker import Masker, load_vault
+from mgiaudit.sample_data import main as make_sample
+from mgiaudit.paths import REPO_ROOT
 
 
 def main() -> None:
@@ -31,7 +31,7 @@ def main() -> None:
 
     cfg = yaml.safe_load((root / "config.yaml").read_text(encoding="utf-8"))
     cfg["rules"]["module"] = str(root / "rules.py")
-    audit_path = root / "output" / "datamask_selftest_audit.jsonl"
+    audit_path = root / "output" / "mgiaudit_selftest_audit.jsonl"
     if audit_path.exists():
         audit_path.unlink()
     cfg.setdefault("audit", {})["log_file"] = str(audit_path)
@@ -43,7 +43,7 @@ def main() -> None:
     assert resolve_sheets(sample, "明细A") == ["明细A"]
 
     # Hidden sheets are skipped by default and included only when requested.
-    hidden_path = root / "output" / "datamask_selftest_hidden.xlsx"
+    hidden_path = root / "output" / "mgiaudit_selftest_hidden.xlsx"
     with pd.ExcelWriter(hidden_path, engine="openpyxl") as writer:
         pd.DataFrame({"a": [1]}).to_excel(writer, sheet_name="可见", index=False)
         pd.DataFrame({"a": [2]}).to_excel(writer, sheet_name="隐藏", index=False)
@@ -278,8 +278,8 @@ def main() -> None:
             raise AssertionError(f"沙箱未拦截危险代码：{bad_code}")
 
     # Full multi-sheet pipeline
-    out = root / "output" / "datamask_selftest_report.xlsx"
-    vault = root / "output" / "datamask_selftest_vault.enc"
+    out = root / "output" / "mgiaudit_selftest_report.xlsx"
+    vault = root / "output" / "mgiaudit_selftest_vault.enc"
     if out.exists():
         out.unlink()
     if vault.exists():
@@ -351,7 +351,7 @@ def main() -> None:
     assert Path(vault).read_bytes().startswith(b"DMK1")
 
     # Masked report mode: keep tokens in the local report for external sharing.
-    masked_report = root / "output" / "datamask_selftest_masked.xlsx"
+    masked_report = root / "output" / "mgiaudit_selftest_masked.xlsx"
     masked_result = analyze(
         excel_path=sample,
         question="请分析当前工作表的数据。",
@@ -359,7 +359,7 @@ def main() -> None:
         llm=MockLLM(),
         sheets="all",
         out_path=masked_report,
-        vault_path=root / "output" / "datamask_selftest_masked.enc",
+        vault_path=root / "output" / "mgiaudit_selftest_masked.enc",
         key_path=root / ".keys" / "selftest.key",
         restore_tokens=False,
     )
@@ -372,14 +372,14 @@ def main() -> None:
     ), "未还原模式仍把 Token 还原成了原值"
 
     # Vault restore CLI: unmask the masked report using the encrypted vault.
-    from datamask.vault_tool import unmask_workbook
+    from mgiaudit.vault_tool import unmask_workbook
 
-    restored_report = root / "output" / "datamask_selftest_restored.xlsx"
+    restored_report = root / "output" / "mgiaudit_selftest_restored.xlsx"
     unmask_workbook(
         masked_report,
         restored_report,
         root / ".keys" / "selftest.key",
-        root / "output" / "datamask_selftest_masked.enc",
+        root / "output" / "mgiaudit_selftest_masked.enc",
     )
     restored_df = pd.read_excel(restored_report, sheet_name="结果数据")
     assert not (
@@ -400,7 +400,7 @@ def main() -> None:
     assert phone not in audit_text
 
     # Dry-run: no LLM, no vault, writes policy/risk/profile report.
-    dry_out = root / "output" / "datamask_selftest_dryrun.xlsx"
+    dry_out = root / "output" / "mgiaudit_selftest_dryrun.xlsx"
     dry_result = analyze(
         excel_path=sample,
         question="q",
@@ -417,7 +417,7 @@ def main() -> None:
     )
 
     # CSV input support (single logical sheet).
-    csv_path = root / "output" / "datamask_selftest_input.csv"
+    csv_path = root / "output" / "mgiaudit_selftest_input.csv"
     pd.DataFrame(
         {
             "姓名": ["张三", "李四"],
@@ -430,7 +430,7 @@ def main() -> None:
         question="q",
         cfg=cfg,
         llm=None,
-        out_path=root / "output" / "datamask_selftest_csv.xlsx",
+        out_path=root / "output" / "mgiaudit_selftest_csv.xlsx",
         dry_run=True,
     )
     assert list(csv_dry["sheets"].keys()) == ["Sheet1"]
@@ -440,7 +440,7 @@ def main() -> None:
         masked_report,
         None,
         root / ".keys" / "selftest.key",
-        root / "output" / "datamask_selftest_masked.enc",
+        root / "output" / "mgiaudit_selftest_masked.enc",
         columns=["类别"],
         dry_run=True,
     )
@@ -477,8 +477,8 @@ def main() -> None:
         cfg=cross_cfg,
         llm=MockLLM(),
         sheets="all",
-        out_path=root / "output" / "datamask_selftest_cross_report.xlsx",
-        vault_path=root / "output" / "datamask_selftest_cross_vault.enc",
+        out_path=root / "output" / "mgiaudit_selftest_cross_report.xlsx",
+        vault_path=root / "output" / "mgiaudit_selftest_cross_vault.enc",
         key_path=root / ".keys" / "selftest.key",
     )
     for sheet_name, info in cross_result["sheets"].items():
@@ -495,7 +495,7 @@ def main() -> None:
 
     cross_key = (root / ".keys" / "selftest.key").read_bytes()
     cross_vault_data = load_vault(
-        root / "output" / "datamask_selftest_cross_vault.enc", cross_key
+        root / "output" / "mgiaudit_selftest_cross_vault.enc", cross_key
     )
     assert _find_token(cross_vault_data, "A", "共同姓名") == _find_token(
         cross_vault_data, "B", "共同姓名"
@@ -511,12 +511,12 @@ def main() -> None:
         cfg=iso_cfg,
         llm=MockLLM(),
         sheets="all",
-        out_path=root / "output" / "datamask_selftest_iso_report.xlsx",
-        vault_path=root / "output" / "datamask_selftest_iso_vault.enc",
+        out_path=root / "output" / "mgiaudit_selftest_iso_report.xlsx",
+        vault_path=root / "output" / "mgiaudit_selftest_iso_vault.enc",
         key_path=root / ".keys" / "selftest.key",
     )
     iso_vault = load_vault(
-        root / "output" / "datamask_selftest_iso_vault.enc", cross_key
+        root / "output" / "mgiaudit_selftest_iso_vault.enc", cross_key
     )
     assert iso_vault["cross_sheet_tokens"] is False
     tok_a = _find_token(iso_vault, "A", "共同姓名")
@@ -528,8 +528,8 @@ def main() -> None:
     direct_cfg["rules"]["module"] = str(root / "rules.py")
     direct_cfg.setdefault("llm", {})["mode"] = "direct"
     direct_cfg.setdefault("audit", {})["log_file"] = str(audit_path)
-    direct_out = root / "output" / "datamask_selftest_direct_report.xlsx"
-    direct_vault = root / "output" / "datamask_selftest_direct_vault.enc"
+    direct_out = root / "output" / "mgiaudit_selftest_direct_report.xlsx"
+    direct_vault = root / "output" / "mgiaudit_selftest_direct_vault.enc"
     direct_result = analyze(
         excel_path=sample,
         question="按类别汇总数值A",
@@ -550,7 +550,7 @@ def main() -> None:
     assert direct_shared["类别"].astype(str).str.startswith("⟦T:").any()
     direct_summary = pd.read_excel(direct_out, sheet_name="分析结论")
     assert direct_summary["隐私说明"].astype(str).str.contains("直出模式").all()
-    assert (root / "output" / "datamask_selftest_direct_vault.enc").exists()
+    assert (root / "output" / "mgiaudit_selftest_direct_vault.enc").exists()
 
     # Legacy vaults created before the rename remain readable.
     legacy_vault = root / "output" / "vault_20261026_162700.enc"

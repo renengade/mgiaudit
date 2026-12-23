@@ -29,15 +29,15 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from datamask.agent import analyze, load_params, load_rules, read_excel_smart
-from datamask.business_sample import main as make_business_sample
-from datamask.executor import normalize_result, run_code
-from datamask.llm_client import MockLLM
-from datamask.masker import TOKEN_RE, Masker, load_vault, make_date_delta, save_vault
-from datamask.agent import share_result
-from datamask.utils import df_to_markdown
+from mgiaudit.agent import analyze, load_params, load_rules, read_excel_smart
+from mgiaudit.business_sample import main as make_business_sample
+from mgiaudit.executor import normalize_result, run_code
+from mgiaudit.llm_client import MockLLM
+from mgiaudit.masker import TOKEN_RE, Masker, load_vault, make_date_delta, save_vault
+from mgiaudit.agent import share_result
+from mgiaudit.utils import df_to_markdown
 
-from datamask.paths import REPO_ROOT
+from mgiaudit.paths import REPO_ROOT
 
 ROOT = REPO_ROOT
 DATA_PATH = ROOT / "data" / "business_demo.xlsx"

@@ -4,10 +4,10 @@ SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
 DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
 # 无参数启动时进入 Rune 原生桌面；传参（--no-window/--status/--quit 等）管理
 # Python 后台守护进程。
-if [ "$#" -eq 0 ] && [ -x "$DIR/datamask-rune-desktop" ]; then
-    exec "$DIR/datamask-rune-desktop"
+if [ "$#" -eq 0 ] && [ -x "$DIR/mgiaudit-rune-desktop" ]; then
+    exec "$DIR/mgiaudit-rune-desktop"
 fi
 if [ -x "$DIR/.venv/bin/python" ]; then
-    exec "$DIR/.venv/bin/python" -m datamask.desktop "$@"
+    exec "$DIR/.venv/bin/python" -m mgiaudit.desktop "$@"
 fi
-exec uv run --project "$DIR" python -m datamask.desktop "$@"
+exec uv run --project "$DIR" python -m mgiaudit.desktop "$@"

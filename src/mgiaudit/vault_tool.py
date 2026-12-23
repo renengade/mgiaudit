@@ -1,4 +1,4 @@
-"""Inspect a datamask vault or unmask a report workbook.
+"""Inspect a mgiaudit vault or unmask a report workbook.
 
 Usage:
     python vault_tool.py dump --vault output/vault.enc --key .keys/master.key
@@ -24,7 +24,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from datamask.masker import TOKEN_RE, load_vault
+from mgiaudit.masker import TOKEN_RE, load_vault
 
 
 def _sha256_file(path: str | Path) -> str:
@@ -169,7 +169,7 @@ def unmask_workbook(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="datamask vault", description="datamask vault 工具")
+    parser = argparse.ArgumentParser(prog="mgiaudit vault", description="mgiaudit vault 工具")
     sub = parser.add_subparsers(dest="command", required=True)
 
     dump = sub.add_parser("dump", help="解密 vault 为 JSON")

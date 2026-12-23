@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
+DIR="$(cd "$(dirname "$SCRIPT")" && pwd)"
+if [ -x "$DIR/.venv/bin/mgiaudit" ]; then
+    exec "$DIR/.venv/bin/mgiaudit" "$@"
+fi
+if [ -x "$DIR/.venv/bin/python" ]; then
+    exec "$DIR/.venv/bin/python" -m mgiaudit.cli "$@"
+fi
+exec uv run --project "$DIR" mgiaudit "$@"

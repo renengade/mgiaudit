@@ -1,8 +1,8 @@
-# datamask：Excel 本地脱敏 + 云端 LLM 分析
+# mgiaudit：Excel 本地脱敏 + 云端 LLM 分析
 
 本地脱敏 → 云端 LLM 只看到 Token 与缩放值 → **本地在原始数据上执行** → 本地还原出报告。
 
-> 大模型要做计算就必须看到数据，而隐私数据不能出本地。datamask 的取舍是：
+> 大模型要做计算就必须看到数据，而隐私数据不能出本地。mgiaudit 的取舍是：
 > **LLM 负责理解和写代码，真正的计算在本地跑**——数值/日期在原始值上计算，
 > PII 列用一致性 Token 分组计数，文本列按脱敏形态执行。
 
@@ -10,8 +10,8 @@
 
 ```bash
 uv sync --extra dev          # 首次安装（Python ≥ 3.12，uv 自动装依赖并构建包）
-ln -sf "$(pwd)/datamask" ~/.local/bin/datamask   # 挂到 PATH（可选）
-datamask version             # 任意目录运行
+ln -sf "$(pwd)/mgiaudit" ~/.local/bin/mgiaudit   # 挂到 PATH（可选）
+mgiaudit version             # 任意目录运行
 ```
 
 ## 桌面版（Rune 原生桌面 + 本地 Python 守护进程）
@@ -22,13 +22,14 @@ Rust，`rune` 依赖固定在 `080b6271`）构建：原生窗口与原生控件�
 
 ```bash
 # 首次会自动构建原生 Rune 可执行文件（依赖 Rust 工具链；Linux/WSL 需 libxkbcommon0 libwayland-client0）
-./datamask-rune-desktop      # 原生 Rune 桌面（等价于无参数 ./datamask-desktop）
-# 默认后台启动并立即返回：关闭终端不会结束桌面窗口，日志在 ~/.local/state/datamask-desktop/rune-desktop.log
+./mgiaudit-rune-desktop      # 原生 Rune 桌面（等价于无参数 ./mgiaudit-desktop）
+# 默认后台启动并立即返回：关闭终端不会结束桌面窗口，日志在 ~/.local/state/mgiaudit-desktop/rune-desktop.log
 # 启动脚本默认优先使用 release 优化版（首次运行自动构建 release，界面更流畅）：
 cargo build --release --manifest-path rune-desktop/Cargo.toml
-# 调试/无头截图时可在前台运行：
-DATAMASK_RUNE_FOREGROUND=1 ./datamask-rune-desktop
-./datamask-rune-desktop --snap /tmp/datamask-rune.png
+# 调试/无头截图（需要 debug 版工具链，release 版不包含 snapshot 工具）：
+cargo build --manifest-path rune-desktop/Cargo.toml
+./rune-desktop/target/debug/mgiaudit-rune-desktop --snap /tmp/mgiaudit-rune.png
+MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
 ```
 
 原生版功能：
@@ -44,7 +45,10 @@ DATAMASK_RUNE_FOREGROUND=1 ./datamask-rune-desktop
   LLM API 连接支持自定义 Base URL / 模型 / API Key / 温度 / 超时 / code|direct / 离线 Mock，
   内置 DeepSeek / OpenCode / GLM / Kimi / Qwen 预设；审计日志已并入设置页（不再占用侧栏菜单）。
 - **界面风格**：沿用初始仓库的 Everforest 深色主题（`#21282d` 侧栏 / `#2d353b` 主面板 / `#a7c080` 绿色强调、
-  `datamask` 像素字标与居中 composer），页面切换和侧栏收起/展开均有平滑过渡动画。
+  `mgiaudit` 像素字标与居中 composer），页面切换和侧栏收起/展开均有平滑过渡动画。
+- **标志点击动画**：新建页的 `mgiaudit` 像素字标由 5×7 pin 点阵组成，悬停时 `d` 字母孔洞里会探出一双小眼睛；
+  点击后整块字标会像 OpenCode Rune 首页的 wordmark Easter egg 一样散开成绿色方块、旋转下落后再弹回重组，
+  并带一道横向高亮扫光。
 - **窗口控制**：Windows 11 风格自定义标题栏按钮（最小化、最大化/还原、关闭），`F11` 切换全屏。
 - **后台启动**：启动脚本默认以独立会话（`setsid` + `nohup`）拉起桌面进程并立即返回，关闭终端后窗口继续运行。
 - **应用内文件选择器**：不依赖 XDG desktop portal，可在应用内浏览 Windows 下载/桌面/文档、工作区、
@@ -52,10 +56,10 @@ DATAMASK_RUNE_FOREGROUND=1 ./datamask-rune-desktop
 
 后台守护进程辅助命令（通常由桌面版自动管理）：
 ```bash
-./datamask-desktop --no-window              # 只确保后台守护进程运行并打印地址
-./datamask-desktop --status                 # 查看守护进程与设置状态
-./datamask-desktop --quit                   # 停止后台守护进程
-./datamask-desktop --foreground             # 前台运行后台服务（调试用）
+./mgiaudit-desktop --no-window              # 只确保后台守护进程运行并打印地址
+./mgiaudit-desktop --status                 # 查看守护进程与设置状态
+./mgiaudit-desktop --quit                   # 停止后台守护进程
+./mgiaudit-desktop --foreground             # 前台运行后台服务（调试用）
 ```
 
 > 旧 Web/Streamlit/Docker 工作台已全部移除，仅保留 Rune 原生桌面版及其本地 Python 后端。
@@ -63,12 +67,12 @@ DATAMASK_RUNE_FOREGROUND=1 ./datamask-rune-desktop
 ## 快速开始
 
 ```bash
-datamask sample                              # 生成 data/demo.xlsx
-datamask analyze data/demo.xlsx --mock       # 离线完整闭环（MockLLM）
-datamask analyze data/demo.xlsx --llm-mode direct --mock  # LLM 直出结果 → 本地还原
-datamask dry-run data/demo.xlsx              # 只预检策略与风险，不调 LLM
-OPENAI_API_KEY=sk-... datamask analyze data/demo.xlsx --question "分析关键规律"
-./datamask-desktop                           # 启动 Rune 原生桌面版
+mgiaudit sample                              # 生成 data/demo.xlsx
+mgiaudit analyze data/demo.xlsx --mock       # 离线完整闭环（MockLLM）
+mgiaudit analyze data/demo.xlsx --llm-mode direct --mock  # LLM 直出结果 → 本地还原
+mgiaudit dry-run data/demo.xlsx              # 只预检策略与风险，不调 LLM
+OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键规律"
+./mgiaudit-desktop                           # 启动 Rune 原生桌面版
 ```
 
 ### 两种 LLM 分析模式
@@ -92,13 +96,13 @@ OPENAI_API_KEY=sk-... datamask analyze data/demo.xlsx --question "分析关键�
 
 | 命令 | 作用 |
 |---|---|
-| `datamask analyze <xlsx>` | 完整分析：脱敏 → LLM 规划/直出 → 本地执行/还原 → 报告（`--llm-mode code\|direct`） |
-| `datamask dry-run <xlsx>` | 只输出策略建议/风险提示/数据画像 |
-| `datamask inspect <xlsx>` | 只读表头与自动识别策略 |
-| `datamask mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（支持 .xlsx/.xls；Word/PDF 请用桌面版） |
-| `datamask interactive <xlsx>` | 交互逐列选策略，确认后脱敏 |
-| `datamask vault dump/unmask` | 解密导出 vault / 还原报告 Token |
-| `datamask selftest` / `test` / `sample` | 离线自检 / 一致性测试 / 生成演示数据 |
+| `mgiaudit analyze <xlsx>` | 完整分析：脱敏 → LLM 规划/直出 → 本地执行/还原 → 报告（`--llm-mode code\|direct`） |
+| `mgiaudit dry-run <xlsx>` | 只输出策略建议/风险提示/数据画像 |
+| `mgiaudit inspect <xlsx>` | 只读表头与自动识别策略 |
+| `mgiaudit mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（支持 .xlsx/.xls；Word/PDF 请用桌面版） |
+| `mgiaudit interactive <xlsx>` | 交互逐列选策略，确认后脱敏 |
+| `mgiaudit vault dump/unmask` | 解密导出 vault / 还原报告 Token |
+| `mgiaudit selftest` / `test` / `sample` | 离线自检 / 一致性测试 / 生成演示数据 |
 
 支持文件类型：`.xlsx` / `.xls` / `.docx` / `.pdf`。`.xls` 自动转换为 `.xlsx` 处理（公式与部分格式不保留，输出为 `.xlsx`）；`.doc` 暂不支持，请先另存为 `.docx`。Word/PDF 采用“用户指定字段”方式脱敏：输入要脱敏的内容（如 `A公司`）或勾选自动识别的手机号/证件号/邮箱等候选值，系统在原文位置替换为一致性 Token（可在本机还原）或等长 `▇` 打码（不可还原）；输出保持原格式（`<名称>_masked.docx` / `<名称>_masked.pdf`），Token 映射写入本机加密 vault，可在还原页一键还原。Word 覆盖正文、表格（含嵌套）与页眉页脚；PDF 使用真实 redaction（删除原文后原位置写回 Token）。**扫描版/图片型 PDF** 在未检测到文本层时自动调用独立 OCR worker（RapidOCR + PP-OCRv6 small）识别文字并按 OCR 坐标覆盖原图区域、写入 Token（跨行断开的字段可能无法匹配）。本地开发环境使用独立 Python 3.12 虚拟环境运行 OCR worker（与主项目 Python 3.15 隔离）：
 
@@ -107,13 +111,13 @@ uv venv --python 3.12 .ocr-venv
 uv pip install --python .ocr-venv/bin/python rapidocr onnxruntime
 ```
 
-可用 `DATAMASK_OCR_PYTHON` 指定 OCR Python 路径，`DATAMASK_OCR_DPI`（默认 200）与 `DATAMASK_OCR_TIMEOUT`（默认 600 秒）调整渲染与超时。
+可用 `MGIAUDIT_OCR_PYTHON` 指定 OCR Python 路径，`MGIAUDIT_OCR_DPI`（默认 200）与 `MGIAUDIT_OCR_TIMEOUT`（默认 600 秒）调整渲染与超时。
 
 还原页支持上传经过筛选、分类汇总、透视等处理后的 `.xlsx` 表格：自动按 Token 命中与数值/日期列名匹配推荐对应脱敏记录（也可手动选择），还原 `⟦T:...⟧` Token，并按 vault 参数反推匹配到的数值（`affine`/`scale`）和日期（`date_shift`）列；同工作表名优先直接匹配，重命名/汇总表按列名全局匹配（参数一致才自动还原，歧义列跳过并提示）。表格结构和其它单元格保持不变；透视表/公式缓存建议先复制为值再还原。
 
 常用参数：`--sheets "A,B"`（多表）、`--question`、`--mock`、`--salt <值>`（跨运行
 Token 一致）、`--masked-report`（报告保留 Token）、`--sandbox bwrap|none`、
-`--show-prompt`（审计发给云端的 payload）。详见 `datamask <命令> --help`。
+`--show-prompt`（审计发给云端的 payload）。详见 `mgiaudit <命令> --help`。
 
 ## 脱敏策略
 
@@ -169,28 +173,28 @@ Token 一致）、`--masked-report`（报告保留 Token）、`--sandbox bwrap|n
 
 报告包含：分析结论 / 结果数据（已还原原值）/ LLM所见结果 / 脱敏策略 / 风险提示 /
 数据画像 / 运行日志（含 LLM 代码与执行输出）。每次运行生成独立加密 vault
-（`output/vault_*.enc`），之后可用 `datamask vault unmask` 离线还原任意报告的 Token，
-或 `datamask vault dump` 导出明文映射。
+（`output/vault_*.enc`），之后可用 `mgiaudit vault unmask` 离线还原任意报告的 Token，
+或 `mgiaudit vault dump` 导出明文映射。
 
 ## 测试
 
 ```bash
 uv run --extra dev pytest -q   # 单元与回归测试
-datamask selftest              # 端到端离线自检（含沙箱逃逸拦截）
-datamask test                  # 三类业务数据的脱敏前后一致性测试
+mgiaudit selftest              # 端到端离线自检（含沙箱逃逸拦截）
+mgiaudit test                  # 三类业务数据的脱敏前后一致性测试
 ```
 
 ## 目录结构
 
 ```text
-datamask/
+mgiaudit/
 ├── rune-desktop/        # Rune 原生桌面（Rust，Everforest 主题 + Windows 风格标题栏）
-├── datamask-rune-desktop # 原生桌面启动脚本（后台启动，可关闭终端）
-├── src/datamask/        # Python 包：cli / main / agent / masker / mask_flow / risk
+├── mgiaudit-rune-desktop # 原生桌面启动脚本（后台启动，可关闭终端）
+├── src/mgiaudit/        # Python 包：cli / main / agent / masker / mask_flow / risk
 │                        #   executor(+worker) / llm_client / vault_tool / desktop(后端守护进程)
 ├── rules.py             # 业务规则（用户编辑，LLM 只见签名）
 ├── config.yaml          # 全局 + 按sheet 脱敏/参数/执行配置
-├── datamask             # CLI 启动脚本
+├── mgiaudit             # CLI 启动脚本
 ├── tests/               # 单元 / 一致性 / 桌面后端测试与业务夹具
 ├── config_business.yaml # business_eval 场景配置
 └── data/ output/ .keys/ # 生成物（已 gitignore，勿外发）
@@ -216,4 +220,4 @@ datamask/
 ---
 
 变更记录见 [CHANGELOG.md](CHANGELOG.md)；策略字段细节见 `config.yaml` 注释；
-沙箱与安全模型细节见 `src/datamask/executor.py` 模块文档。
+沙箱与安全模型细节见 `src/mgiaudit/executor.py` 模块文档。

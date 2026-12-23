@@ -8,7 +8,7 @@ import unittest
 import pymupdf
 from docx import Document
 
-from datamask import doc_mask
+from mgiaudit import doc_mask
 
 
 def _make_docx() -> bytes:

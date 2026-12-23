@@ -35,7 +35,7 @@ from typing import Any
 
 import pandas as pd
 
-from datamask.masker import TOKEN_RE
+from mgiaudit.masker import TOKEN_RE
 
 DIRECT_AGGS = {
     "none",

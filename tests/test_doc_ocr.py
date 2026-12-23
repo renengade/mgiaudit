@@ -6,7 +6,7 @@ import unittest
 
 import pymupdf
 
-from datamask import doc_mask, doc_ocr
+from mgiaudit import doc_mask, doc_ocr
 
 
 def _scanned_pdf() -> bytes:

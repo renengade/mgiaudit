@@ -3,7 +3,7 @@
 Run with:
     uv run --extra dev pytest -q
 or:
-    datamask test
+    mgiaudit test
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from tests.masking_consistency import DATA_DIR, DATASETS, run_all
 
 @pytest.fixture(scope="session")
 def summary(tmp_path_factory):
-    out = tmp_path_factory.mktemp("datamask-consistency")
+    out = tmp_path_factory.mktemp("mgiaudit-consistency")
     return run_all(out)
 
 
@@ -26,9 +26,9 @@ def test_data_files_exist():
         assert path.stat().st_size > 0
 
 
-def test_datamask_closed_loop_is_exact(summary):
+def test_mgiaudit_closed_loop_is_exact(summary):
     for name, item in summary.items():
-        closed = item["datamask_closed_loop"]
+        closed = item["mgiaudit_closed_loop"]
         assert closed["exact"] is True, (name, closed)
         assert closed["max_abs_diff"] == 0.0, (name, closed)
 

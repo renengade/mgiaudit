@@ -75,7 +75,7 @@ class OpenAICompatLLM(BaseLLM):
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.api_key}",
-            "User-Agent": "datamask/0.3",
+            "User-Agent": "mgiaudit/0.3",
         }
 
         last_error: Exception | None = None

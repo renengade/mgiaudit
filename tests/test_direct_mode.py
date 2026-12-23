@@ -7,13 +7,13 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from datamask.agent import analyze
-from datamask.direct_mode import (
+from mgiaudit.agent import analyze
+from mgiaudit.direct_mode import (
     parse_direct_response,
     restore_direct_result,
 )
-from datamask.llm_client import MockLLM
-from datamask.masker import Masker, load_vault
+from mgiaudit.llm_client import MockLLM
+from mgiaudit.masker import Masker, load_vault
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -408,7 +408,7 @@ def test_direct_mode_row_limit_raises(tmp_path: Path) -> None:
 def test_cli_llm_mode_flag_overrides_config(tmp_path: Path, monkeypatch) -> None:
     import pandas as pd
 
-    import datamask.main as main_mod
+    import mgiaudit.main as main_mod
 
     excel = tmp_path / "in.xlsx"
     pd.DataFrame({"a": [1, 2]}).to_excel(excel, index=False)

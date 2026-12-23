@@ -19,16 +19,16 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from datamask.agent import (
+from mgiaudit.agent import (
     _heuristic_count_cols,
     _with_sheet,
     extract_code,
     load_rules,
     share_result,
 )
-from datamask.executor import lint_literals
-from datamask.mask_flow import _unique_sheet_name
-from datamask.masker import Masker
+from mgiaudit.executor import lint_literals
+from mgiaudit.mask_flow import _unique_sheet_name
+from mgiaudit.masker import Masker
 
 
 @pytest.fixture()
@@ -183,7 +183,7 @@ def test_build_plan_prompt_scrubs_column_names() -> None:
             "备注": ["x1", "x2"],
         }
     )
-    from datamask.agent import build_plan_prompt
+    from mgiaudit.agent import build_plan_prompt
 
     prompt = build_plan_prompt(cfg, m, df, m.build(df)[0], "问题", "工作表", "", "")
     assert "13800138000" not in prompt
@@ -262,7 +262,7 @@ def test_structural_nested_expressions_are_linted() -> None:
 def test_known_value_fast_path_matches_regex_reference() -> None:
     import random
 
-    from datamask.masker import Masker
+    from mgiaudit.masker import Masker
 
     rng = random.Random(20261218)
 

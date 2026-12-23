@@ -15,8 +15,8 @@ import openpyxl
 import pandas as pd
 import pytest
 
-from datamask.desktop import app as desktop_app
-from datamask.desktop import settings as desktop_settings
+from mgiaudit.desktop import app as desktop_app
+from mgiaudit.desktop import settings as desktop_settings
 
 
 def _xlsx_bytes() -> bytes:
@@ -68,7 +68,7 @@ def desktop_server(tmp_path, monkeypatch):
         ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("DATAMASK_DESKTOP_HOME", str(home))
+    monkeypatch.setenv("MGIAUDIT_DESKTOP_HOME", str(home))
     server, state = desktop_app.create_server("127.0.0.1", 0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -515,7 +515,7 @@ def test_agent_masks_first_then_analyzes_with_mock(desktop_server):
 
 
 def test_settings_module_roundtrip(tmp_path, monkeypatch):
-    monkeypatch.setenv("DATAMASK_DESKTOP_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MGIAUDIT_DESKTOP_HOME", str(tmp_path / "home"))
     settings = desktop_settings.load_settings()
     assert settings["close_behavior"] == "background"
     assert settings["llm"]["mode"] == "code"

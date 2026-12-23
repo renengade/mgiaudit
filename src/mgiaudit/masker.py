@@ -33,7 +33,7 @@ from typing import Any
 import pandas as pd
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from datamask.utils import is_text_series, short
+from mgiaudit.utils import is_text_series, short
 
 # ---------------------------------------------------------------------------
 # Detectors / header hints
@@ -336,7 +336,7 @@ def _parse_dates(s: pd.Series, sample: int | None = None) -> pd.Series | None:
 
 VAULT_MAGIC = b"DMK1"
 LEGACY_VAULT_MAGIC = b"EMA1"
-VAULT_AAD = b"datamask-vault-v2"
+VAULT_AAD = b"mgiaudit-vault-v2"
 LEGACY_VAULT_AAD = b"excel-mask-analyst-v1"
 
 

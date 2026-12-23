@@ -633,7 +633,7 @@ def _bwrap_command(worker: Path, hide_paths: list[Path]) -> list[str] | None:
     args += binds
     # The worker script is bound after /tmp is mounted; the source is opened in
     # the host filesystem by bwrap, so masking the project directory is fine.
-    args += ["--ro-bind", str(worker), "/tmp/datamask_worker.py"]
+    args += ["--ro-bind", str(worker), "/tmp/mgiaudit_worker.py"]
     args += [
         "--chdir",
         "/tmp",
@@ -672,7 +672,7 @@ def _bwrap_command(worker: Path, hide_paths: list[Path]) -> list[str] | None:
         "TZ",
         "UTC",
     ]
-    args += py + ["/tmp/datamask_worker.py"]
+    args += py + ["/tmp/mgiaudit_worker.py"]
     return args
 
 

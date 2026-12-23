@@ -65,7 +65,7 @@ def _auto_candidates(text: str, limit: int = 30) -> list[dict[str, Any]]:
         return []
     from collections import Counter
 
-    from datamask.masker import PII_PATTERNS
+    from mgiaudit.masker import PII_PATTERNS
 
     counter: Counter[str] = Counter()
     for name, pattern in PII_PATTERNS:

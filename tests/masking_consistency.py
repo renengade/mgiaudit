@@ -2,7 +2,7 @@
 
 The checks compare:
 1. original data analysis;
-2. datamask closed loop (LLM plans on masked preview, local execution on real
+2. mgiaudit closed loop (LLM plans on masked preview, local execution on real
    numeric/date values);
 3. direct analysis of masked data:
    - PII-only tokens (numbers/dates kept);
@@ -28,9 +28,9 @@ PROJECT = Path(__file__).resolve().parent.parent
 if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
-from datamask.agent import analyze, load_params, read_excel_smart  # noqa: E402
-from datamask.llm_client import BaseLLM  # noqa: E402
-from datamask.masker import Masker  # noqa: E402
+from mgiaudit.agent import analyze, load_params, read_excel_smart  # noqa: E402
+from mgiaudit.llm_client import BaseLLM  # noqa: E402
+from mgiaudit.masker import Masker  # noqa: E402
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 DATASETS = {
@@ -388,7 +388,7 @@ def run_all(output_dir: str | Path | None = None) -> dict[str, Any]:
     out = (
         Path(output_dir)
         if output_dir
-        else Path(tempfile.mkdtemp(prefix="datamask-consistency-"))
+        else Path(tempfile.mkdtemp(prefix="mgiaudit-consistency-"))
     )
     out.mkdir(parents=True, exist_ok=True)
     cfg = yaml.safe_load((PROJECT / "config.yaml").read_text(encoding="utf-8"))
@@ -413,8 +413,8 @@ def run_all(output_dir: str | Path | None = None) -> dict[str, Any]:
             cfg=cfg,
             llm=ScriptedLLM(code),
             sheets=meta["sheet"],
-            out_path=out / f"{name}_datamask_report.xlsx",
-            vault_path=out / f"{name}_datamask_vault.enc",
+            out_path=out / f"{name}_mgiaudit_report.xlsx",
+            vault_path=out / f"{name}_mgiaudit_vault.enc",
             key_path=out / "sim.key",
             restore_tokens=True,
         )
@@ -433,7 +433,7 @@ def run_all(output_dir: str | Path | None = None) -> dict[str, Any]:
         summary[name] = {
             "rows": len(df),
             "original_analysis_rows": len(orig),
-            "datamask_closed_loop": closed,
+            "mgiaudit_closed_loop": closed,
             "pii_only_masked": pii_cmp,
             "full_masked": full_cmp,
             "full_masked_policies": {
@@ -441,7 +441,7 @@ def run_all(output_dir: str | Path | None = None) -> dict[str, Any]:
             },
         }
         print(f"=== {name} ===")
-        print("  datamask closed-loop:", closed)
+        print("  mgiaudit closed-loop:", closed)
         print("  PII-only masked:", pii_cmp)
         print("  full masked:", full_cmp)
 

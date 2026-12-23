@@ -1,4 +1,4 @@
-//! datamask native desktop — Rune UI shell.
+//! mgiaudit native desktop — Rune UI shell.
 //!
 //! The Python desktop daemon keeps owning the masking/vault/OCR logic; this
 //! native Rune app ensures that daemon is running and drives every workflow
@@ -14,8 +14,8 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
 use rune::{
-    App, AppHandle, AppSpec, Color, Curve, Cursor, Cx, Easing, El, Icon, Key, KeyEvent, LineCap,
-    LineJoin, Live, ScrollSpec, Shape, Spring, StrokeStyle, TextEdit, TextStyle, Transition,
+    App, AppHandle, AppSpec, Color, Curve, Cursor, Cx, Easing, El, Icon, Key, KeyEvent, Live,
+    ScrollSpec, Shape, Spring, TextEdit, TextStyle, Transition,
     Tx, canvas_with, col, el, icon, row, spacer, text, text_input,
 };
 use rune_theme_opencode::{FAMILIES as OC_FAMILIES, FONTS as OC_FONTS, icons as ic};
@@ -171,6 +171,12 @@ struct State {
     api_mode: String,
     api_mock: bool,
     api_loaded: bool,
+    wordmark_anim_active: bool,
+    wordmark_anim_start: Option<f64>,
+    wordmark_anim_tick: i64,
+    wordmark_anim_t: f32,
+    wordmark_anim_seed: u32,
+    wordmark_hover: bool,
 }
 
 impl State {
@@ -225,6 +231,12 @@ impl State {
             api_mode: "code".to_owned(),
             api_mock: false,
             api_loaded: false,
+            wordmark_anim_active: false,
+            wordmark_anim_start: None,
+            wordmark_anim_tick: -1,
+            wordmark_anim_t: 0.0,
+            wordmark_anim_seed: 0,
+            wordmark_hover: false,
         };
         if !state.base_url.is_empty() {
             match fetch_refresh(&state.base_url) {
@@ -328,6 +340,16 @@ impl State {
                 tx.instant();
             });
         });
+    }
+
+    fn play_wordmark_animation(&mut self, tx: &mut Tx) {
+        self.wordmark_anim_active = true;
+        self.wordmark_anim_start = None;
+        self.wordmark_anim_tick = -1;
+        self.wordmark_anim_t = 0.0;
+        self.wordmark_anim_seed = self.wordmark_anim_seed.wrapping_add(1);
+        tx.wake_after(Duration::ZERO);
+        tx.instant();
     }
 
     fn toggle_pause_job(&mut self, tx: &mut Tx) {
@@ -960,7 +982,7 @@ fn windows_special_dirs() -> Vec<(&'static str, PathBuf)> {
 }
 
 fn default_picker_dir() -> PathBuf {
-    if let Ok(raw) = std::env::var("DATAMASK_PICKER_DIR") {
+    if let Ok(raw) = std::env::var("MGIAUDIT_PICKER_DIR") {
         let path = normalize_picker_path(Path::new(raw.trim()));
         if path.is_dir() {
             return path;
@@ -1273,7 +1295,7 @@ fn task_suggestions(s: &State, trigger: &TaskTrigger) -> Vec<SuggestionItem> {
                         .as_str()
                         .map(PathBuf::from)
                 })
-                .unwrap_or_else(|| home_dir().join("datamask-workspace"));
+                .unwrap_or_else(|| home_dir().join("mgiaudit-workspace"));
             for item in &s.files {
                 if out.len() >= 8 {
                     break;
@@ -1424,7 +1446,7 @@ impl State {
                         let root = self.settings["workspace"]["root"]
                             .as_str()
                             .map(PathBuf::from)
-                            .unwrap_or_else(|| home_dir().join("datamask-workspace"));
+                            .unwrap_or_else(|| home_dir().join("mgiaudit-workspace"));
                         self.begin_inspect_doc(root.join(rel));
                     }
                 } else {
@@ -1589,7 +1611,7 @@ fn post_bytes(base: &str, path: &str, filename: &str, data: &[u8]) -> Result<Val
 // ---------------------------------------------------------------------------
 
 fn find_project_root() -> PathBuf {
-    if let Ok(root) = std::env::var("DATAMASK_PROJECT_ROOT") {
+    if let Ok(root) = std::env::var("MGIAUDIT_PROJECT_ROOT") {
         let path = PathBuf::from(root);
         if path.exists() {
             return path;
@@ -1598,7 +1620,7 @@ fn find_project_root() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut dir = cwd.clone();
     for _ in 0..8 {
-        if dir.join("datamask-desktop").is_file() && dir.join(".venv").is_dir() {
+        if dir.join("mgiaudit-desktop").is_file() && dir.join(".venv").is_dir() {
             return dir;
         }
         if !dir.pop() {
@@ -1607,7 +1629,7 @@ fn find_project_root() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors() {
-            if ancestor.join("datamask-desktop").is_file() && ancestor.join(".venv").is_dir() {
+            if ancestor.join("mgiaudit-desktop").is_file() && ancestor.join(".venv").is_dir() {
                 return ancestor.to_path_buf();
             }
         }
@@ -1616,7 +1638,7 @@ fn find_project_root() -> PathBuf {
 }
 
 fn ensure_backend() -> Result<String, String> {
-    if let Ok(url) = std::env::var("DATAMASK_DESKTOP_URL") {
+    if let Ok(url) = std::env::var("MGIAUDIT_DESKTOP_URL") {
         let url = url.trim().trim_end_matches('/').to_owned();
         if !url.is_empty() {
             return Ok(url);
@@ -1627,11 +1649,11 @@ fn ensure_backend() -> Result<String, String> {
     let python = if venv_python.is_file() {
         venv_python.to_string_lossy().to_string()
     } else {
-        std::env::var("DATAMASK_PYTHON").unwrap_or_else(|_| "python3".into())
+        std::env::var("MGIAUDIT_PYTHON").unwrap_or_else(|_| "python3".into())
     };
     let output = Command::new(&python)
         .current_dir(&root)
-        .args(["-m", "datamask.desktop", "--no-window"])
+        .args(["-m", "mgiaudit.desktop", "--no-window"])
         .output()
         .map_err(|err| format!("无法启动 Python 后端（{python}）：{err}"))?;
     if !output.status.success() {
@@ -1643,12 +1665,12 @@ fn ensure_backend() -> Result<String, String> {
             stdout.trim()
         ));
     }
-    let home = std::env::var("DATAMASK_DESKTOP_HOME")
+    let home = std::env::var("MGIAUDIT_DESKTOP_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| {
             PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
                 .join(".config")
-                .join("datamask-desktop")
+                .join("mgiaudit-desktop")
         });
     if let Ok(text) = std::fs::read_to_string(home.join("daemon.json"))
         && let Ok(value) = serde_json::from_str::<Value>(&text)
@@ -1703,51 +1725,271 @@ fn fetch_refresh(base: &str) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Everforest visual language (original datamask desktop / OpenCode Rune v1)
+// Everforest visual language (original mgiaudit desktop / OpenCode Rune v1)
 // ---------------------------------------------------------------------------
 
 const SIDEBAR_W: f32 = 302.0;
 const SIDEBAR_COLLAPSED_W: f32 = 62.0;
 const TITLEBAR_H: f32 = 36.0;
 
-const WM_STROKES: &[&[(f32, f32)]] = &[
-    &[(44.0, 3.0), (44.0, 65.0), (12.0, 65.0), (12.0, 33.0), (44.0, 33.0)],
-    &[(66.0, 25.0), (98.0, 25.0), (98.0, 65.0)],
-    &[(98.0, 45.0), (66.0, 45.0), (66.0, 65.0), (98.0, 65.0)],
-    &[(134.0, 7.0), (134.0, 65.0), (150.0, 65.0)],
-    &[(116.0, 27.0), (150.0, 27.0)],
-    &[(170.0, 25.0), (202.0, 25.0), (202.0, 65.0)],
-    &[(202.0, 45.0), (170.0, 45.0), (170.0, 65.0), (202.0, 65.0)],
-    &[(222.0, 65.0), (222.0, 25.0), (270.0, 25.0), (270.0, 65.0)],
-    &[(246.0, 25.0), (246.0, 65.0)],
-    &[(292.0, 25.0), (324.0, 25.0), (324.0, 65.0)],
-    &[(324.0, 45.0), (292.0, 45.0), (292.0, 65.0), (324.0, 65.0)],
-    &[(374.0, 25.0), (344.0, 25.0), (344.0, 45.0), (374.0, 45.0), (374.0, 65.0), (344.0, 65.0)],
-    &[(396.0, 3.0), (396.0, 65.0)],
-    &[(426.0, 25.0), (396.0, 47.0), (426.0, 65.0)],
+const WORDMARK_ANIM_DUR: f32 = 1.95;
+
+// `mgiaudit` in a 5x7 pin grid. The grid is rendered as independent pins so a click can pop the
+// letters apart and let them settle back, inspired by OpenCode Rune's new-session wordmark egg.
+const WORDMARK_GLYPHS: [[u8; 7]; 8] = [
+    // m
+    [0b00000, 0b00000, 0b11011, 0b10101, 0b10101, 0b10101, 0b10001],
+    // g
+    [0b00000, 0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b01110],
+    // i
+    [0b00100, 0b00000, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+    // a
+    [0b00000, 0b00000, 0b01110, 0b00001, 0b01111, 0b10001, 0b01111],
+    // u
+    [0b00000, 0b00000, 0b10001, 0b10001, 0b10001, 0b10001, 0b01111],
+    // d
+    [0b00001, 0b00001, 0b01111, 0b10001, 0b10001, 0b10001, 0b01111],
+    // i
+    [0b00100, 0b00000, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+    // t
+    [0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00100, 0b00011],
 ];
 
-fn wordmark_shape(w: f32, h: f32, color: Color) -> Shape {
-    let s = (w / 448.0).min(h / 74.0).max(0.001);
-    let ox = (w - 448.0 * s) * 0.5;
-    let oy = (h - 74.0 * s) * 0.5;
-    let style = StrokeStyle::new()
-        .with_cap(LineCap::Butt)
-        .with_join(LineJoin::Miter);
+const WM_COLS: f32 = 47.0;
+const WM_ROWS: f32 = 7.0;
+
+fn mix_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
+fn scale_color(c: Color, factor: f32) -> Color {
+    Color {
+        r: (c.r * factor).clamp(0.0, 1.0),
+        g: (c.g * factor).clamp(0.0, 1.0),
+        b: (c.b * factor).clamp(0.0, 1.0),
+        a: c.a,
+    }
+}
+
+fn pin_hash(seed: u32, idx: u32) -> f32 {
+    let mut x = seed
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add(idx.wrapping_mul(0x85EB_CA6B))
+        .wrapping_add(0x1656_67B1);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x2C1B_3C6D);
+    x ^= x >> 12;
+    x = x.wrapping_mul(0x297A_2D39);
+    x ^= x >> 15;
+    (x & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+fn ease_out_cubic(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    1.0 - (1.0 - x).powi(3)
+}
+
+fn ease_in_out(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x < 0.5 {
+        2.0 * x * x
+    } else {
+        1.0 - (-2.0 * x + 2.0).powi(2) / 2.0
+    }
+}
+
+fn ease_out_back(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let c1 = 1.70158_f32;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)
+}
+
+fn wordmark_flight(t: f32, delay: f32) -> f32 {
+    let t = (t - delay).max(0.0);
+    if t <= 0.0 {
+        0.0
+    } else if t < 0.26 {
+        1.12 * ease_out_cubic(t / 0.26)
+    } else if t < 0.94 {
+        let p = (t - 0.26) / 0.68;
+        1.12 - 0.24 * ease_in_out(p)
+    } else if t < 1.68 {
+        let p = (t - 0.94) / 0.74;
+        0.88 * (1.0 - ease_out_back(p))
+    } else {
+        0.0
+    }
+}
+
+fn wordmark_pin_shape(w: f32, h: f32, o: Pal, t: f32, seed: u32, hover: bool) -> Shape {
+    let margin_x = (w * 0.035).clamp(2.0, 16.0);
+    let margin_y = (h * 0.08).clamp(1.0, 12.0);
+    let pitch = ((w - margin_x * 2.0) / WM_COLS)
+        .min((h - margin_y * 2.0) / WM_ROWS)
+        .max(1.0);
+    let content_w = WM_COLS * pitch;
+    let content_h = WM_ROWS * pitch;
+    let ox = (w - content_w) * 0.5;
+    let oy = (h - content_h) * 0.5;
+    let gap = pitch * 0.20;
+    let block = (pitch - gap).max(0.6);
+    let radius = (block * 0.24).min(4.0);
+    let center_x = ox + content_w * 0.5;
+    let center_y = oy + content_h * 0.5;
+    let half_w = (content_w * 0.5).max(1.0);
+    let half_h = (content_h * 0.5).max(1.0);
+
+    let rest_base = mix_color(o.muted, o.fg_soft, if hover { 0.48 } else { 0.18 })
+        .alpha(if hover { 0.95 } else { 0.82 });
+
     let mut shape = Shape::new();
-    for points in WM_STROKES {
-        let mut path = rune::Path::new();
-        for (i, (x, y)) in points.iter().enumerate() {
-            let p = [ox + x * s, oy + y * s];
-            path = if i == 0 { path.move_to(p) } else { path.line_to(p) };
+    let mut pin_idx = 0u32;
+    for (letter_idx, glyph) in WORDMARK_GLYPHS.iter().enumerate() {
+        let letter_col = letter_idx as f32 * 6.0;
+        for (row, mask) in glyph.iter().enumerate() {
+            for col in 0..5 {
+                if (mask >> (4 - col)) & 1 == 0 {
+                    continue;
+                }
+                let gx = letter_col + col as f32;
+                let gy = row as f32;
+                let x = ox + gx * pitch + gap * 0.5;
+                let y = oy + gy * pitch + gap * 0.5;
+                let r1 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(1));
+                let r2 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(2));
+                let r3 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(3));
+                let r4 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(4));
+                let r5 = pin_hash(seed, pin_idx.wrapping_mul(7).wrapping_add(5));
+                let delay = r5 * 0.10 + (gx / WM_COLS) * 0.05;
+                let flight = if t > 0.0 {
+                    wordmark_flight(t, delay)
+                } else {
+                    0.0
+                };
+                let rest_shade = 0.90 + 0.18 * pin_hash(0, pin_idx);
+                let mut color = scale_color(rest_base, rest_shade);
+                if hover && t <= 0.0 {
+                    color = mix_color(color, o.fg_soft, 0.16);
+                }
+                if flight.abs() > 0.001 || t > 0.0 {
+                    let burst = (flight.abs() / 1.12).clamp(0.0, 1.0);
+                    let wave = if t > 1.22 && t < 1.88 {
+                        let col_norm = gx / WM_COLS;
+                        let sweep = ((t - 1.22) / 0.56).clamp(0.0, 1.0) * 1.15 - 0.08;
+                        (1.0 - (col_norm - sweep).abs() * 5.5).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    color = mix_color(color, o.accent, burst * 0.82);
+                    color = mix_color(color, o.accent_hover, wave * 0.88);
+                    color = mix_color(color, o.text, wave * burst * 0.25);
+                    color = color.alpha(1.0);
+                    let cx = x + block * 0.5;
+                    let cy = y + block * 0.5;
+                    if flight.abs() > 0.001 {
+                        let nx = (cx - center_x) / half_w;
+                        let ny = (cy - center_y) / half_h;
+                        let ang = ny.atan2(nx) + (r1 - 0.5) * 2.25;
+                        let mag = 2.1 + 3.6 * r2 + 0.8 * (nx.abs() + ny.abs());
+                        let dx = ang.cos() * mag * pitch * flight;
+                        let dy = ang.sin() * mag * pitch * flight * 0.82
+                            + (0.9 + 1.9 * r4) * pitch * flight.max(0.0).powf(1.35);
+                        let scale = (1.0 + 0.30 * flight).clamp(0.78, 1.38);
+                        let rot = (r3 * 2.0 - 1.0) * (2.4 + 0.9 * r4) * flight;
+                        let half = block * 0.5 * scale;
+                        let (sin_r, cos_r) = rot.sin_cos();
+                        let mut pts = [[0.0_f32; 2]; 4];
+                        for (i, (sx, sy)) in [
+                            (-1.0_f32, -1.0_f32),
+                            (1.0, -1.0),
+                            (1.0, 1.0),
+                            (-1.0, 1.0),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let lx = sx * half;
+                            let ly = sy * half;
+                            pts[i] = [
+                                cx + dx + lx * cos_r - ly * sin_r,
+                                cy + dy + lx * sin_r + ly * cos_r,
+                            ];
+                        }
+                        shape = shape.fill(pts.to_vec(), color);
+                    } else {
+                        shape = shape.rounded_rect([x, y, block, block], radius, color);
+                    }
+                } else {
+                    shape = shape.rounded_rect([x, y, block, block], radius, color);
+                }
+                pin_idx += 1;
+            }
         }
-        shape = shape.stroke_path_styled(&path, 9.5 * s, &style, color);
+    }
+
+    // A pair of eyes peeks out of the `d` counter on hover (a nod to the lodger in OpenCode Rune).
+    let eyes_visible = hover && (t <= 0.0 || wordmark_flight(t, 0.0).abs() < 0.04);
+    if eyes_visible {
+        let d_col = 5.0 * 6.0;
+        let eye_size = (block * 0.48).max(1.0);
+        let eye_y = oy + 4.0 * pitch;
+        for eye_col in [1.35_f32, 2.65_f32] {
+            let eye_x = ox + (d_col + eye_col) * pitch;
+            shape = shape.rounded_rect(
+                [
+                    eye_x - eye_size * 0.5,
+                    eye_y - eye_size * 0.5,
+                    eye_size,
+                    eye_size,
+                ],
+                eye_size * 0.42,
+                o.text,
+            );
+        }
     }
     shape
 }
 
-fn wordmark_el(color: Color) -> El {
-    canvas_with(move |[w, h], _scale| wordmark_shape(w, h, color))
+fn wordmark_pin_el(s: &State, o: Pal) -> El {
+    let t = s.wordmark_anim_t;
+    let seed = s.wordmark_anim_seed;
+    let hover = s.wordmark_hover;
+    el().key("landing-wordmark")
+        .role("button")
+        .label("mgiaudit 标志，点击播放动画")
+        .focusable(true)
+        .press_on_return()
+        .hit()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .max_w(660.0)
+        .h(106.0)
+        .mb(30.0)
+        .on_hover_change(|s: &mut State, inside, tx| {
+            if s.wordmark_hover != inside {
+                s.wordmark_hover = inside;
+                tx.instant();
+            }
+        })
+        .on_press(|s: &mut State, tx: &mut Tx| s.play_wordmark_animation(tx))
+        .child(
+            canvas_with(move |[w, h], _scale| wordmark_pin_shape(w, h, o, t, seed, hover))
+                .key("landing-wordmark-canvas")
+                .w_full()
+                .h_full()
+                .a11y_hidden(),
+        )
+}
+
+fn wordmark_static_el(o: Pal) -> El {
+    canvas_with(move |[w, h], _scale| wordmark_pin_shape(w, h, o, 0.0, 0, false))
 }
 
 static TARGET_ICON: Icon = Icon {
@@ -1800,7 +2042,6 @@ struct Pal {
     pick_hover: Color,
     success: Color,
     danger: Color,
-    wordmark: Color,
 }
 
 fn pal() -> Pal {
@@ -1825,7 +2066,6 @@ fn pal() -> Pal {
         pick_hover: Color::srgb(0x39433f),
         success: green,
         danger: Color::srgb(0xe67e80),
-        wordmark: Color::srgb(0x3e454b),
     }
 }
 
@@ -2063,9 +2303,9 @@ fn titlebar(o: Pal, maximized: bool) -> El {
                 .px(14.0)
                 .center_y()
                 .child(
-                    wordmark_el(o.muted)
+                    wordmark_static_el(o)
                         .key("brand-wordmark")
-                        .size(92.0, 15.0),
+                        .size(98.0, 17.0),
                 ),
         )
         .child(spacer())
@@ -2590,14 +2830,7 @@ fn page_task(s: &State, o: Pal) -> El {
     if s.task_result.is_none() {
         let mut root = col().w_full().max_w(800.0).items_center();
 
-        root = root.child(
-            wordmark_el(o.wordmark)
-                .key("landing-wordmark")
-                .w_full()
-                .max_w(640.0)
-                .h(106.0)
-                .mb(30.0),
-        );
+        root = root.child(wordmark_pin_el(s, o));
 
         let mut composer_area = col().w_full().max_w(760.0).child(composer);
         let mut ws_row = row()
@@ -3617,7 +3850,7 @@ fn page_settings(s: &State, o: Pal) -> El {
     root = root
         .child(text("设置").font(f_heading()).color(o.text))
         .child(
-            text("管理本地工作区、模型 API 连接与审计日志。配置文件：~/.config/datamask-desktop/settings.json。")
+            text("管理本地工作区、模型 API 连接与审计日志。配置文件：~/.config/mgiaudit-desktop/settings.json。")
                 .font(f_body())
                 .color(o.muted)
                 .wrap(),
@@ -3978,7 +4211,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
     let workspace_root = s.settings["workspace"]["root"]
         .as_str()
         .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join("datamask-workspace"));
+        .unwrap_or_else(|| home_dir().join("mgiaudit-workspace"));
     let mut shortcuts = row().w_full().gap(6.0).flex_wrap();
     let mut shortcut_items: Vec<(String, PathBuf)> = Vec::new();
     // Windows 目录优先
@@ -4642,22 +4875,55 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn poll_spinner(s: &mut State, t: f64, tx: &mut Tx) -> bool {
-    let Some(job) = s.active_job.as_ref() else {
-        return false;
-    };
-    if job.paused {
-        return false;
+    let mut dirty = false;
+    let mut keep_going = false;
+
+    if let Some(job) = s.active_job.as_ref()
+        && !job.paused
+    {
+        let tick = (t * 30.0).round() as u64;
+        if tick != s.spin_tick {
+            s.spin_tick = tick;
+            let angle =
+                ((t * std::f64::consts::TAU * 0.55) as f32) % std::f32::consts::TAU;
+            s.spin_angle.set(angle);
+            s.job_elapsed = format!("{:.1} 秒", job.started.elapsed().as_secs_f32());
+            dirty = true;
+        }
+        keep_going = true;
     }
-    let tick = (t * 30.0).round() as u64;
-    if tick == s.spin_tick {
-        return false;
+
+    if s.wordmark_anim_active {
+        if s.wordmark_anim_start.is_none() {
+            s.wordmark_anim_start = Some(t);
+            s.wordmark_anim_tick = -1;
+        }
+        let start = s.wordmark_anim_start.unwrap_or(t);
+        let elapsed = (t - start).max(0.0) as f32;
+        if elapsed >= WORDMARK_ANIM_DUR {
+            s.wordmark_anim_active = false;
+            s.wordmark_anim_start = None;
+            s.wordmark_anim_t = 0.0;
+            s.wordmark_anim_tick = -1;
+            dirty = true;
+        } else {
+            let tick = (t * 60.0).round() as i64;
+            if tick != s.wordmark_anim_tick {
+                s.wordmark_anim_tick = tick;
+                s.wordmark_anim_t = elapsed;
+                dirty = true;
+            }
+            keep_going = true;
+        }
     }
-    s.spin_tick = tick;
-    let angle = ((t * std::f64::consts::TAU * 0.55) as f32) % std::f32::consts::TAU;
-    s.spin_angle.set(angle);
-    s.job_elapsed = format!("{:.1} 秒", job.started.elapsed().as_secs_f32());
-    tx.instant();
-    false
+
+    if keep_going {
+        tx.wake_after(Duration::from_millis(16));
+    }
+    if dirty {
+        tx.instant();
+    }
+    dirty
 }
 
 fn on_key(_s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -4674,7 +4940,7 @@ fn main() {
     let base_url = match ensure_backend() {
         Ok(url) => url,
         Err(err) => {
-            eprintln!("[datamask-rune] {err}");
+            eprintln!("[mgiaudit-rune] {err}");
             String::new()
         }
     };
@@ -4686,7 +4952,7 @@ fn main() {
         poll: Some(poll_spinner),
         on_key: Some(on_key),
         ..AppSpec::new(
-            "datamask",
+            "mgiaudit",
             (1180.0, 780.0),
             State::placeholder,
             view,
@@ -4703,7 +4969,7 @@ fn main() {
         let mut state = State::new(init_handle.clone(), init_base.clone());
         if state.base_url.is_empty() {
             state.error = Some(
-                "无法连接本地 Python 后端。请先在项目目录运行 ./datamask-desktop --no-window。"
+                "无法连接本地 Python 后端。请先在项目目录运行 ./mgiaudit-desktop --no-window。"
                     .into(),
             );
         }

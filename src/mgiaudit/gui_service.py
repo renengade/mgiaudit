@@ -1,4 +1,4 @@
-"""UI-independent helpers for the datamask Streamlit workbench.
+"""UI-independent helpers for the mgiaudit Streamlit workbench.
 
 The GUI intentionally keeps all masking rules in :mod:`masker` and
 :mod:`mask_flow`.  This module only adds the pieces a GUI needs:
@@ -36,16 +36,16 @@ import pandas as pd
 import yaml
 from openpyxl import load_workbook
 
-from datamask import doc_mask, doc_ocr
-from datamask.agent import append_audit_log, list_sheets
-from datamask.gui_restore import (
+from mgiaudit import doc_mask, doc_ocr
+from mgiaudit.agent import append_audit_log, list_sheets
+from mgiaudit.gui_restore import (
     RestoreError,
     _is_integer_dtype,
     _restore_date,
     _restore_number,
     restore_workbook,
 )
-from datamask.mask_flow import (
+from mgiaudit.mask_flow import (
     KIND_ALIASES,
     VALID_KINDS,
     convert_xls_to_xlsx,
@@ -53,10 +53,10 @@ from datamask.mask_flow import (
     mask_workbook,
     policy_overlay,
 )
-from datamask.masker import TOKEN_RE, load_or_create_key, load_vault, save_vault
-from datamask.vault_tool import token_map
+from mgiaudit.masker import TOKEN_RE, load_or_create_key, load_vault, save_vault
+from mgiaudit.vault_tool import token_map
 
-from datamask.paths import REPO_ROOT
+from mgiaudit.paths import REPO_ROOT
 
 PROJECT_ROOT = REPO_ROOT
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.yaml"
@@ -120,7 +120,7 @@ DTYPE_ALLOWED_KINDS: dict[str, tuple[str, ...]] = {
 
 def policy_store_path(cfg: dict[str, Any] | None = None) -> Path:
     """Where the GUI's default policy configuration is persisted."""
-    override = os.environ.get("DATAMASK_GUI_POLICY_FILE")
+    override = os.environ.get("MGIAUDIT_GUI_POLICY_FILE")
     if override:
         return Path(override).expanduser()
     if cfg:
@@ -320,7 +320,7 @@ def gui_default_policy(
 
 
 def audit_log_path(cfg: dict[str, Any] | None = None) -> Path:
-    override = os.environ.get("DATAMASK_GUI_AUDIT_LOG")
+    override = os.environ.get("MGIAUDIT_GUI_AUDIT_LOG")
     if override:
         return Path(override).expanduser()
     if cfg:
@@ -656,21 +656,21 @@ def default_restore_name(source_filename: str) -> str:
 
 def runs_dir() -> Path:
     """Directory holding saved GUI runs (masked copy + encrypted vault + meta)."""
-    override = os.environ.get("DATAMASK_GUI_RUNS_DIR")
+    override = os.environ.get("MGIAUDIT_GUI_RUNS_DIR")
     if override:
         return Path(override).expanduser()
     return PROJECT_ROOT / "output" / "gui_runs"
 
 
 def master_key_path() -> Path:
-    override = os.environ.get("DATAMASK_GUI_KEY_PATH")
+    override = os.environ.get("MGIAUDIT_GUI_KEY_PATH")
     if override:
         return Path(override).expanduser()
     return PROJECT_ROOT / ".keys" / "master.key"
 
 
 def _keep_runs_count() -> int:
-    raw = os.environ.get("DATAMASK_GUI_KEEP_RUNS", "")
+    raw = os.environ.get("MGIAUDIT_GUI_KEEP_RUNS", "")
     try:
         value = int(raw) if raw else DEFAULT_KEEP_RUNS
     except ValueError:
@@ -826,7 +826,7 @@ def _staged_source(data: bytes) -> Iterator[Path]:
     """Write upload bytes to a private temp file and always clean it up."""
     if not data:
         raise GuiError("文件内容为空。")
-    with tempfile.TemporaryDirectory(prefix="datamask-gui-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mgiaudit-gui-") as tmp:
         src = Path(tmp) / "source.xlsx"
         src.write_bytes(data)
         try:
@@ -899,7 +899,7 @@ def inspect_document(data: bytes, filename: str, cfg: dict[str, Any] | None = No
     if kind == "pdf" and not str(info.get("text") or "").strip():
         if doc_ocr.ocr_available():
             try:
-                from datamask.desktop import jobs as desktop_jobs
+                from mgiaudit.desktop import jobs as desktop_jobs
 
                 desktop_jobs.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
             except Exception:  # noqa: BLE001
@@ -1128,7 +1128,7 @@ def generate_masked_workbook(
 
     try:
         try:
-            from datamask.desktop import jobs as desktop_jobs
+            from mgiaudit.desktop import jobs as desktop_jobs
 
             desktop_jobs.set_stage("正在应用脱敏策略并生成脱敏副本…")
             desktop_jobs.checkpoint()
@@ -1148,7 +1148,7 @@ def generate_masked_workbook(
             sheet_spec = ",".join(
                 str(all_sheets.index(info["sheet"])) for info in selected_infos
             )
-            with tempfile.TemporaryDirectory(prefix="datamask-gui-out-") as out_dir:
+            with tempfile.TemporaryDirectory(prefix="mgiaudit-gui-out-") as out_dir:
                 out_file = Path(out_dir) / "masked.xlsx"
                 result = mask_workbook(
                     src,
@@ -1262,9 +1262,9 @@ def generate_masked_workbook(
 
 def build_example_workbook() -> bytes:
     """Generate the synthetic two-sheet demo workbook in memory."""
-    from datamask.sample_data import main as build_demo
+    from mgiaudit.sample_data import main as build_demo
 
-    with tempfile.TemporaryDirectory(prefix="datamask-gui-demo-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mgiaudit-gui-demo-") as tmp:
         path = build_demo(Path(tmp) / "示例数据.xlsx")
         return Path(path).read_bytes()
 
@@ -1313,7 +1313,7 @@ def generate_masked_document(
                 + doc_ocr.SETUP_HINT
             )
         try:
-            from datamask.desktop import jobs as desktop_jobs
+            from mgiaudit.desktop import jobs as desktop_jobs
 
             desktop_jobs.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
             desktop_jobs.checkpoint()
@@ -1355,7 +1355,7 @@ def generate_masked_document(
         vault: dict[str, Any] = {
             "version": 2,
             "created_at": datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005
-            "tool": "datamask",
+            "tool": "mgiaudit",
             "file_type": kind,
             "tokens": tokens,
         }

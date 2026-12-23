@@ -14,7 +14,7 @@ import openpyxl
 import pandas as pd
 import yaml
 
-import datamask.gui_service as svc
+import mgiaudit.gui_service as svc
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,24 +27,24 @@ class GuiServiceTests(unittest.TestCase):
         cls.infos = svc.inspect_workbook(cls.demo, "示例数据.xlsx", cls.cfg)
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory(prefix="datamask-gui-service-test-")
+        self._tmp = tempfile.TemporaryDirectory(prefix="mgiaudit-gui-service-test-")
         self._old_env = {
             key: os.environ.get(key)
             for key in (
-                "DATAMASK_GUI_RUNS_DIR",
-                "DATAMASK_GUI_KEY_PATH",
-                "DATAMASK_GUI_AUDIT_LOG",
-                "DATAMASK_GUI_POLICY_FILE",
+                "MGIAUDIT_GUI_RUNS_DIR",
+                "MGIAUDIT_GUI_KEY_PATH",
+                "MGIAUDIT_GUI_AUDIT_LOG",
+                "MGIAUDIT_GUI_POLICY_FILE",
             )
         }
-        os.environ["DATAMASK_GUI_RUNS_DIR"] = str(Path(self._tmp.name) / "runs")
-        os.environ["DATAMASK_GUI_KEY_PATH"] = str(
+        os.environ["MGIAUDIT_GUI_RUNS_DIR"] = str(Path(self._tmp.name) / "runs")
+        os.environ["MGIAUDIT_GUI_KEY_PATH"] = str(
             Path(self._tmp.name) / "keys" / "master.key"
         )
-        os.environ["DATAMASK_GUI_AUDIT_LOG"] = str(
+        os.environ["MGIAUDIT_GUI_AUDIT_LOG"] = str(
             Path(self._tmp.name) / "audit.jsonl"
         )
-        os.environ["DATAMASK_GUI_POLICY_FILE"] = str(
+        os.environ["MGIAUDIT_GUI_POLICY_FILE"] = str(
             Path(self._tmp.name) / "gui_policy.yaml"
         )
         self.selected_infos = copy.deepcopy(self.infos)
@@ -399,11 +399,11 @@ class GuiServiceTests(unittest.TestCase):
         self.assertIsNotNone(artifact.run_id)
         self.assertTrue(artifact.restore_available)
 
-        run_dir = Path(os.environ["DATAMASK_GUI_RUNS_DIR"]) / artifact.run_id
+        run_dir = Path(os.environ["MGIAUDIT_GUI_RUNS_DIR"]) / artifact.run_id
         self.assertTrue((run_dir / "masked.xlsx").is_file())
         self.assertTrue((run_dir / "vault.enc").is_file())
         self.assertTrue((run_dir / "meta.json").is_file())
-        self.assertTrue(Path(os.environ["DATAMASK_GUI_KEY_PATH"]).is_file())
+        self.assertTrue(Path(os.environ["MGIAUDIT_GUI_KEY_PATH"]).is_file())
         self.assertEqual((run_dir / "masked.xlsx").read_bytes(), artifact.content)
 
         runs = svc.list_runs()
@@ -721,7 +721,7 @@ class GuiServiceTests(unittest.TestCase):
         with self.assertRaises(svc.GuiError):
             svc.restore_run("../escape")
 
-        key_path = Path(os.environ["DATAMASK_GUI_KEY_PATH"])
+        key_path = Path(os.environ["MGIAUDIT_GUI_KEY_PATH"])
         key_path.write_bytes(b"\x00" * 32)
         with self.assertRaises(svc.GuiError) as ctx:
             svc.restore_run(artifact.run_id)
@@ -734,7 +734,7 @@ class GuiServiceTests(unittest.TestCase):
 
     def test_metadata_has_no_raw_values_and_delete_removes_run(self) -> None:
         artifact = self._generate(["明细A"])
-        run_dir = Path(os.environ["DATAMASK_GUI_RUNS_DIR"]) / artifact.run_id
+        run_dir = Path(os.environ["MGIAUDIT_GUI_RUNS_DIR"]) / artifact.run_id
         meta_text = (run_dir / "meta.json").read_text(encoding="utf-8")
         original = pd.read_excel(io.BytesIO(self.demo), sheet_name="明细A")
         self.assertNotIn(str(original["姓名"].iloc[0]), meta_text)
@@ -749,22 +749,22 @@ class GuiServiceTests(unittest.TestCase):
             svc.delete_run("../escape")
 
     def test_retention_keeps_only_latest_runs(self) -> None:
-        old_keep = os.environ.get("DATAMASK_GUI_KEEP_RUNS")
-        os.environ["DATAMASK_GUI_KEEP_RUNS"] = "1"
+        old_keep = os.environ.get("MGIAUDIT_GUI_KEEP_RUNS")
+        os.environ["MGIAUDIT_GUI_KEEP_RUNS"] = "1"
         try:
             first = self._generate(["明细A"])
             second = self._generate(["明细A"])
             self.assertNotEqual(first.run_id, second.run_id)
             runs = svc.list_runs()
             self.assertEqual([r.run_id for r in runs], [second.run_id])
-            first_dir = Path(os.environ["DATAMASK_GUI_RUNS_DIR"]) / first.run_id
+            first_dir = Path(os.environ["MGIAUDIT_GUI_RUNS_DIR"]) / first.run_id
             self.assertFalse(first_dir.exists())
             self.assertTrue(svc.restore_run(second.run_id).content)
         finally:
             if old_keep is None:
-                os.environ.pop("DATAMASK_GUI_KEEP_RUNS", None)
+                os.environ.pop("MGIAUDIT_GUI_KEEP_RUNS", None)
             else:
-                os.environ["DATAMASK_GUI_KEEP_RUNS"] = old_keep
+                os.environ["MGIAUDIT_GUI_KEEP_RUNS"] = old_keep
 
     # -- policy YAML import / export ------------------------------------------
 

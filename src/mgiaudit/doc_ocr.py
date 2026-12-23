@@ -27,7 +27,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from datamask.paths import PACKAGE_DIR, REPO_ROOT
+from mgiaudit.paths import PACKAGE_DIR, REPO_ROOT
 
 PROJECT_ROOT = REPO_ROOT
 
@@ -46,7 +46,7 @@ SETUP_HINT = (
 
 def ocr_python_path() -> Path | None:
     """Locate the isolated OCR virtualenv interpreter."""
-    override = os.environ.get("DATAMASK_OCR_PYTHON")
+    override = os.environ.get("MGIAUDIT_OCR_PYTHON")
     candidates: list[Path] = []
     if override:
         candidates.append(Path(override).expanduser())
@@ -76,7 +76,7 @@ def setup_command() -> str:
 
 
 def _ocr_dpi() -> int:
-    raw = os.environ.get("DATAMASK_OCR_DPI", str(DEFAULT_DPI))
+    raw = os.environ.get("MGIAUDIT_OCR_DPI", str(DEFAULT_DPI))
     try:
         value = int(raw)
     except ValueError:
@@ -85,7 +85,7 @@ def _ocr_dpi() -> int:
 
 
 def _ocr_timeout() -> float:
-    raw = os.environ.get("DATAMASK_OCR_TIMEOUT", "600")
+    raw = os.environ.get("MGIAUDIT_OCR_TIMEOUT", "600")
     try:
         return max(30.0, float(raw))
     except ValueError:
@@ -118,7 +118,7 @@ def _render_pdf_pages(data: bytes) -> tuple[list[dict[str, Any]], list[dict[str,
 
     dpi = _ocr_dpi()
     scale = dpi / 72.0
-    tmpdir = Path(tempfile.mkdtemp(prefix="datamask-ocr-"))
+    tmpdir = Path(tempfile.mkdtemp(prefix="mgiaudit-ocr-"))
     try:
         doc = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
@@ -156,11 +156,11 @@ def _run_worker(images: list[dict[str, Any]]) -> dict[str, Any]:
     if python is None:
         raise RuntimeError(f"未找到 OCR worker 环境。\n{SETUP_HINT}")
     try:
-        from datamask.desktop import jobs as desktop_jobs
+        from mgiaudit.desktop import jobs as desktop_jobs
     except Exception:  # noqa: BLE001
         desktop_jobs = None
     active = desktop_jobs.current_job() if desktop_jobs is not None else None
-    with tempfile.TemporaryDirectory(prefix="datamask-ocr-job-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mgiaudit-ocr-job-") as tmp:
         work = Path(tmp)
         manifest = work / "manifest.json"
         result = work / "result.json"
@@ -308,7 +308,7 @@ def ocr_pdf_json(data: bytes) -> str:
 
 def build_pdf_info(result: dict[str, Any]) -> dict[str, Any]:
     """Convert an OCR result into the same info shape as ``inspect_pdf``."""
-    from datamask.doc_mask import _auto_candidates
+    from mgiaudit.doc_mask import _auto_candidates
 
     segments: list[dict[str, Any]] = []
     page_texts: list[str] = []

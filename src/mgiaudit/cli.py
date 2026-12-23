@@ -1,16 +1,16 @@
-"""Unified `datamask` command line entry point.
+"""Unified `mgiaudit` command line entry point.
 
 Usage:
-    datamask analyze data/demo.xlsx --mock
-    datamask analyze data/demo.xlsx --llm-mode direct --mock
-    datamask dry-run data/demo.xlsx
-    datamask inspect data/demo.xlsx
-    datamask mask data/demo.xlsx --policy policy.yaml
-    datamask interactive data/demo.xlsx
-    datamask selftest
-    datamask sample
-    datamask vault dump --vault output/vault.enc --key .keys/master.key
-    datamask vault unmask --vault output/vault.enc --key .keys/master.key in.xlsx out.xlsx
+    mgiaudit analyze data/demo.xlsx --mock
+    mgiaudit analyze data/demo.xlsx --llm-mode direct --mock
+    mgiaudit dry-run data/demo.xlsx
+    mgiaudit inspect data/demo.xlsx
+    mgiaudit mask data/demo.xlsx --policy policy.yaml
+    mgiaudit interactive data/demo.xlsx
+    mgiaudit selftest
+    mgiaudit sample
+    mgiaudit vault dump --vault output/vault.enc --key .keys/master.key
+    mgiaudit vault unmask --vault output/vault.enc --key .keys/master.key in.xlsx out.xlsx
 """
 
 from __future__ import annotations
@@ -19,8 +19,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from datamask import __version__ as VERSION
-from datamask.paths import REPO_ROOT
+from mgiaudit import __version__ as VERSION
+from mgiaudit.paths import REPO_ROOT
 
 ANALYZE_LIKE = {
     "analyze": "完整分析：脱敏 → LLM 规划/直出 → 本地执行/还原 → 报告",
@@ -42,8 +42,8 @@ COMMANDS = {
 
 def _top_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="datamask",
-        description="datamask：本地脱敏 + 云端 LLM 规划 + 本地真实数据计算",
+        prog="mgiaudit",
+        description="mgiaudit：本地脱敏 + 云端 LLM 规划 + 本地真实数据计算",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "子命令：\n"
@@ -58,15 +58,15 @@ def _top_parser() -> argparse.ArgumentParser:
             "  vault        vault dump / unmask\n"
             "  version      显示版本\n\n"
             "示例：\n"
-            "  datamask analyze data/demo.xlsx --mock\n"
-            "  datamask analyze data/demo.xlsx --llm-mode direct --mock\n"
-            "  datamask dry-run data/demo.xlsx\n"
-            "  datamask inspect data/demo.xlsx\n"
-            "  datamask mask data/demo.xlsx --policy policy.yaml\n"
-            "  ./datamask-desktop          启动 Rune 原生桌面版\n"
-            "  datamask vault dump --vault output/vault.enc --key .keys/master.key\n"
-            "  datamask selftest\n"
-            "\n各子命令的完整参数请运行：datamask <子命令> --help"
+            "  mgiaudit analyze data/demo.xlsx --mock\n"
+            "  mgiaudit analyze data/demo.xlsx --llm-mode direct --mock\n"
+            "  mgiaudit dry-run data/demo.xlsx\n"
+            "  mgiaudit inspect data/demo.xlsx\n"
+            "  mgiaudit mask data/demo.xlsx --policy policy.yaml\n"
+            "  ./mgiaudit-desktop          启动 Rune 原生桌面版\n"
+            "  mgiaudit vault dump --vault output/vault.enc --key .keys/master.key\n"
+            "  mgiaudit selftest\n"
+            "\n各子命令的完整参数请运行：mgiaudit <子命令> --help"
         ),
     )
     parser.add_argument("command", nargs="?", help="子命令")
@@ -76,7 +76,7 @@ def _top_parser() -> argparse.ArgumentParser:
 
 def _sample_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="datamask sample", description="生成演示工作簿"
+        prog="mgiaudit sample", description="生成演示工作簿"
     )
     parser.add_argument(
         "--out",
@@ -100,11 +100,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv[0] == "help":
         if len(argv) > 1 and argv[1] in ANALYZE_LIKE:
-            from datamask.main import main as legacy_main
+            from mgiaudit.main import main as legacy_main
 
             return legacy_main(["--mode", argv[1], "--help"])
         if len(argv) > 1 and argv[1] == "vault":
-            from datamask.vault_tool import main as vault_main
+            from mgiaudit.vault_tool import main as vault_main
 
             return vault_main(["--help"])
         _top_parser().print_help()
@@ -114,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
     rest = argv[1:]
 
     if command in ANALYZE_LIKE:
-        from datamask.main import main as legacy_main
+        from mgiaudit.main import main as legacy_main
 
         mode = "analyze" if command in {"analyze", "dry-run"} else command
         extra = ["--mode", mode]
@@ -123,12 +123,12 @@ def main(argv: list[str] | None = None) -> int:
         return legacy_main([*extra, *rest])
 
     if command == "vault":
-        from datamask.vault_tool import main as vault_main
+        from mgiaudit.vault_tool import main as vault_main
 
         return vault_main(rest)
 
     if command == "selftest":
-        from datamask.selftest import main as selftest_main
+        from mgiaudit.selftest import main as selftest_main
 
         selftest_main()
         return 0
@@ -136,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     if command == "test":
         if rest and rest[0] in {"-h", "--help"}:
             print(
-                "用法：datamask test\n运行 tests/masking_consistency.py 的三类业务数据一致性测试。"
+                "用法：mgiaudit test\n运行 tests/masking_consistency.py 的三类业务数据一致性测试。"
             )
             return 0
         tests_dir = REPO_ROOT / "tests"
@@ -155,19 +155,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "sample":
         ns = _sample_parser().parse_args(rest)
-        from datamask.sample_data import main as sample_main
+        from mgiaudit.sample_data import main as sample_main
 
         path = sample_main(out=ns.out, n=ns.n, seed=ns.seed)
         print(f"已生成：{path}")
         return 0
 
     if command == "version":
-        print(f"datamask {VERSION}")
+        print(f"mgiaudit {VERSION}")
         return 0
 
-    # Backward-friendly shorthand: `datamask file.xlsx --mock` == analyze.
+    # Backward-friendly shorthand: `mgiaudit file.xlsx --mock` == analyze.
     if not command.startswith("-"):
-        from datamask.main import main as legacy_main
+        from mgiaudit.main import main as legacy_main
 
         return legacy_main(["--mode", "analyze", *argv])
 

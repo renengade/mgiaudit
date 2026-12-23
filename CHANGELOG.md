@@ -1,14 +1,23 @@
 # 更新日志
 
-本文件记录 datamask 的显著变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+本文件记录 mgiaudit 的显著变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
 ## [Unreleased]
+
+### Added
+
+- **项目更名 mgiaudit**：包名、CLI（`mgiaudit`）、桌面启动脚本（`mgiaudit-desktop` /
+  `mgiaudit-rune-desktop`）、Rust crate、环境变量（`MGIAUDIT_*`）、配置/日志/默认工作区路径、
+  界面文案、测试与全部文档统一更名为 mgiaudit。
+- **首页标志点击动画**：参考 OpenCode Rune new-session wordmark Easter egg（pin board 散开重组），
+  将 `mgiaudit` 像素标志改成 5×7 pin 点阵；悬停时 `d` 孔洞探出眼睛，点击后点阵爆发散开、旋转下落、
+  带回弹地重组并扫过高亮光带。
 
 ### Changed
 
 - **移除 Web / Streamlit / Docker 工作台**：删除旧桌面静态前端
-  `src/datamask/desktop/static/`、Streamlit 应用 `gui_app.py`、`web_launcher.py`、
-  `.streamlit/`、`datamask web` 命令、Streamlit 依赖、Docker 部署文件与相关测试/文档；
+  `src/mgiaudit/desktop/static/`、Streamlit 应用 `gui_app.py`、`web_launcher.py`、
+  `.streamlit/`、`mgiaudit web` 命令、Streamlit 依赖、Docker 部署文件与相关测试/文档；
   Python 仅作为 Rune 原生桌面版的后台服务，后续开发聚焦原生桌面。
 - **桌面交互与进度**：侧栏“新建任务”更名为“新建”；脱敏/文档解析/还原等后台任务统一显示进度卡片
   （旋转进度环、阶段说明、已用时）并提供暂停/继续/取消按钮（后端 `/api/job/control` 支持协作式
@@ -24,10 +33,10 @@
 - **Rune 原生桌面版**：新增 `rune-desktop/` Rust 工程，基于 `anomalyco/rune`（固定 rev
   `080b6271e3f0d3e15b2d7c0a718265217a6a8084`，启用 `native-file-dialog`）实现原生 GPU 窗口：
   侧边栏导航、新建任务/分析、Excel 逐列策略切换、Word/PDF 字段脱敏、还原、文件、审计、设置；
-  原生应用通过本地 HTTP API 驱动 Python 守护进程并自动拉起后端；新增 `datamask-rune-desktop`
-  启动脚本，`datamask-desktop` 无参数时默认进入 Rune 原生桌面。
+  原生应用通过本地 HTTP API 驱动 Python 守护进程并自动拉起后端；新增 `mgiaudit-rune-desktop`
+  启动脚本，`mgiaudit-desktop` 无参数时默认进入 Rune 原生桌面。
   界面沿用初始仓库 Everforest 深色主题（`#21282d` 侧栏 / `#2d353b` 主面板 / `#a7c080` 强调色、
-  像素 `datamask` 字标、居中 composer），页面切换与侧栏收起/展开带平滑过渡动画；
+  像素 `mgiaudit` 字标、居中 composer），页面切换与侧栏收起/展开带平滑过渡动画；
   自定义标题栏采用 Windows 11 风格最小化 / 最大化还原 / 关闭按钮，`F11` 切换全屏；
   启动脚本默认以独立会话后台启动并立即返回，关闭终端后桌面窗口继续运行；
   内置 Rune 应用内文件选择器（目录浏览 / 路径输入 / 类型过滤），不再依赖 XDG desktop portal，
@@ -45,11 +54,11 @@
     上传/引用后先自动脱敏，再仅用脱敏数据分析需求并本地还原；API 配置参考 OpenCode 方式，
     内置 DeepSeek / OpenCode / GLM / Kimi / Qwen 预设；
   - 新增 `tests/test_desktop_modules.py` 覆盖还原、文档、策略、审计、工作区切换、Agent 流程。
-- **datamask 桌面版（XLSX 脱敏，参考 OpenCode Rune 桌面版）**：新增
-  `src/datamask/desktop/`（Python 标准库本地 HTTP 服务 + 静态单页界面）及根启动脚本
-  `datamask-desktop`，`pyproject.toml` 新增 `datamask-desktop` 命令。
+- **mgiaudit 桌面版（XLSX 脱敏，参考 OpenCode Rune 桌面版）**：新增
+  `src/mgiaudit/desktop/`（Python 标准库本地 HTTP 服务 + 静态单页界面）及根启动脚本
+  `mgiaudit-desktop`，`pyproject.toml` 新增 `mgiaudit-desktop` 命令。
   - 界面模仿 OpenCode Rune 桌面版：Everforest 深色配色（`#21282d` 侧栏 / `#2d353b` 主面板）、
-    左侧导航（新建脱敏 / 全部任务 / 设置）与任务记录、圆角主面板、像素风 `datamask` wordmark、
+    左侧导航（新建脱敏 / 全部任务 / 设置）与任务记录、圆角主面板、像素风 `mgiaudit` wordmark、
     composer 式文件入口、底部操作条、结果页（摘要 / 脱敏策略表 / 脱敏后预览）、全部任务搜索页、
     设置页（偏好设置 / 关于）；
   - 仅实现 XLSX 脱敏：拖放或选择 `.xlsx` → 工作表/列/示例值检查 → 逐列策略编辑（支持
@@ -65,9 +74,9 @@
   - 单数据目录 `/data` 持久化：首次启动自动生成 `config.yaml`、复制 `rules.py`，
     并集中存放 `keys/master.key`、`gui_runs/`、`audit.jsonl`、`gui_policy.yaml`；
   - 入口脚本修正挂载目录属主后降到非 root 用户（默认 `10001:10001`，可用
-    `DATAMASK_UID/GID` 覆盖）；默认仅映射 `127.0.0.1:8501`；
+    `MGIAUDIT_UID/GID` 覆盖）；默认仅映射 `127.0.0.1:8501`；
   - `restart: unless-stopped` 自动重启，内置 Streamlit 健康检查，`init: true` +
-    SIGTERM 优雅退出；`web_launcher` 新增 `DATAMASK_WEB_ADDRESS`（容器内为 `0.0.0.0`）。
+    SIGTERM 优雅退出；`web_launcher` 新增 `MGIAUDIT_WEB_ADDRESS`（容器内为 `0.0.0.0`）。
 - **Word/PDF/老版 Excel 脱敏**：新增 `.docx` / `.pdf` 文档脱敏与 `.xls` 支持。
   - Word（`.docx`）：用户指定字段（如 “A公司”）后，在正文、表格（含嵌套）、页眉页脚
     的原文位置替换为一致性 Token（`⟦T:…⟧`，可还原）或等长 `▇` 打码（不可还原），
@@ -87,7 +96,7 @@
   文字与行框；结果按内容哈希在内存缓存；字段按 OCR 行框映射回 PDF 坐标，redaction 时同时
   擦除底层扫描图像区域，再在适合字号单行写入 Token（避免 PyMuPDF 自动缩字导致 Token 丢失）；
   无文本且 OCR 无结果时明确提示并禁止生成；审计记录 `ocr_used`；新增 `tests/test_doc_ocr.py`
-  与 GUI 扫描 PDF 流程测试。OCR Python 可用 `DATAMASK_OCR_PYTHON` 覆盖。
+  与 GUI 扫描 PDF 流程测试。OCR Python 可用 `MGIAUDIT_OCR_PYTHON` 覆盖。
 - **左侧导航栏（桌面 Agent 布局）**：品牌与模块切换收敛到左侧 sidebar，移除原顶部
   卡片式菜单、顶部大标题以及侧栏“流程”步骤块；导航提供“脱敏 / 还原 / 审计 / 策略”
   四个模块，侧栏展开/收起时宽度与主内容区平滑过渡（300ms）。GitHub 图标固定在右上角
@@ -100,9 +109,9 @@
 - **策略模块**：新增“策略”页，可自主配置数据类型默认策略（日期/数值/文本）、按列名
   全局覆盖、按工作表+列名覆盖，优先级为工作表规则 > 列名规则 > 数据类型默认；支持 YAML
   导入导出与恢复系统默认，保存到 `output/gui_policy.yaml`（可用
-  `DATAMASK_GUI_POLICY_FILE` 覆盖路径），新上传/读取数据时生效。
+  `MGIAUDIT_GUI_POLICY_FILE` 覆盖路径），新上传/读取数据时生效。
 - **CLI 新增 LLM 直出分析模式（`--llm-mode direct` / `llm.mode: direct`）**：在不改变
-  默认 `code` 模式的前提下，新增 `src/datamask/direct_mode.py`。直出模式把全部脱敏行数据
+  默认 `code` 模式的前提下，新增 `src/mgiaudit/direct_mode.py`。直出模式把全部脱敏行数据
   （JSON，含每列脱敏方式）发送给 LLM，要求模型返回带列来源 `source` 与聚合方式 `agg`
   标注的 JSON 结果；本地按 vault 规则还原：
   - Token / text_redact：全局 Token 映射还原（不依赖派生列名/表结构）；
@@ -169,13 +178,13 @@
 
 ### Changed
 
-- **重构为标准 src 布局**：全部可导入模块移入 `src/datamask/`（`datamask_cli.py` 更名
+- **重构为标准 src 布局**：全部可导入模块移入 `src/mgiaudit/`（`mgiaudit_cli.py` 更名
   `cli.py`，GUI/web/selftest/sample_data/business_eval 同入包）；根目录仅保留用户
   可编辑物（config.yaml / rules.py / config_business.yaml）与生成物目录。
-- **正式可安装包**：接入 hatchling 构建后端 + `project.scripts`（`datamask` console
+- **正式可安装包**：接入 hatchling 构建后端 + `project.scripts`（`mgiaudit` console
   script），`uv sync` 即完成 editable 安装；根目录启动脚本按
-  `.venv/bin/datamask → python -m datamask.cli → uv run` 三级回退。
-- **目录解析统一**：新增 `datamask.paths`（`PACKAGE_DIR` / `find_repo_root`），包内
+  `.venv/bin/mgiaudit → python -m mgiaudit.cli → uv run` 三级回退。
+- **目录解析统一**：新增 `mgiaudit.paths`（`PACKAGE_DIR` / `find_repo_root`），包内
   不再有散落的 `Path(__file__).parent` 推算；config / rules / data / output / .keys
   仍以仓库根为基准，GUI 与网页服务的工作目录随之修正。
 - **沙箱隐藏路径适配新布局**：bwrap 同时隐藏包目录与源码仓库根
@@ -191,10 +200,10 @@
 
 ### Added
 
-- **本地网页脱敏工作台**（Streamlit）：`datamask web` 后台启动并自动打开浏览器，
+- **本地网页脱敏工作台**（Streamlit）：`mgiaudit web` 后台启动并自动打开浏览器，
   `--status` / `--stop` 管理服务；服务层（`gui_service.py`）支持策略校验、YAML 导入导出、
   一次执行同时产出预览与文件，仅绑定 127.0.0.1。
-- **统一 CLI 入口** `datamask` / `datamask_cli.py`：analyze / dry-run / inspect / mask /
+- **统一 CLI 入口** `mgiaudit` / `mgiaudit_cli.py`：analyze / dry-run / inspect / mask /
   interactive / web / sample / selftest / test / vault dump / vault unmask / version。
 - **vault 还原工具**（`vault_tool.py`）：解密导出 vault（Token→原值映射）、按报告还原
   Token（可只还原指定列并校验输入文件哈希）、只统计还原数量。

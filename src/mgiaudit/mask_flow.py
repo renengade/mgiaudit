@@ -22,8 +22,8 @@ from typing import Any
 import pandas as pd
 import yaml
 
-from datamask.agent import read_excel_smart, resolve_sheets
-from datamask.masker import (
+from mgiaudit.agent import read_excel_smart, resolve_sheets
+from mgiaudit.masker import (
     KIND_DESC,
     Masker,
     load_or_create_key,
@@ -710,7 +710,7 @@ def mask_workbook(
             combined_vault: dict[str, Any] = {
                 "version": 2,
                 "created_at": created_at,
-                "tool": "datamask",
+                "tool": "mgiaudit",
                 "cross_sheet_tokens": True,
                 "salt": salt,
                 "tokens": shared_registry,
@@ -723,7 +723,7 @@ def mask_workbook(
             combined_vault = {
                 "version": 2,
                 "created_at": created_at,
-                "tool": "datamask",
+                "tool": "mgiaudit",
                 "cross_sheet_tokens": False,
                 "sheets": {
                     name: {

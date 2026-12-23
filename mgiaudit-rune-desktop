@@ -2,20 +2,20 @@
 # Launch the native Rune desktop app (auto-starts the local Python daemon).
 #
 # 默认以后台会话（setsid + nohup）启动并立即返回，关闭终端不会结束桌面窗口；
-# 传入参数（--snap / --script 等无头/调试参数）或设置 DATAMASK_RUNE_FOREGROUND=1
+# 传入参数（--snap / --script 等无头/调试参数）或设置 MGIAUDIT_RUNE_FOREGROUND=1
 # 时保持前台运行。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
-RELEASE_BIN="${DATAMASK_RUNE_BIN:-$ROOT/rune-desktop/target/release/datamask-rune-desktop}"
-DEBUG_BIN="$ROOT/rune-desktop/target/debug/datamask-rune-desktop"
+RELEASE_BIN="${MGIAUDIT_RUNE_BIN:-$ROOT/rune-desktop/target/release/mgiaudit-rune-desktop}"
+DEBUG_BIN="$ROOT/rune-desktop/target/debug/mgiaudit-rune-desktop"
 
 BIN=""
 if [ -x "$RELEASE_BIN" ]; then
   BIN="$RELEASE_BIN"
-elif [ "${DATAMASK_RUNE_DEBUG:-0}" = "1" ] && [ -x "$DEBUG_BIN" ]; then
+elif [ "${MGIAUDIT_RUNE_DEBUG:-0}" = "1" ] && [ -x "$DEBUG_BIN" ]; then
   BIN="$DEBUG_BIN"
 fi
 
@@ -25,12 +25,12 @@ if [ -z "$BIN" ]; then
     echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh" >&2
     exit 1
   fi
-  if [ "${DATAMASK_RUNE_DEBUG:-0}" = "1" ]; then
-    echo "[datamask] 正在构建 Rune 原生桌面（debug 模式）…" >&2
+  if [ "${MGIAUDIT_RUNE_DEBUG:-0}" = "1" ]; then
+    echo "[mgiaudit] 正在构建 Rune 原生桌面（debug 模式）…" >&2
     cargo build --manifest-path "$ROOT/rune-desktop/Cargo.toml"
     BIN="$DEBUG_BIN"
   else
-    echo "[datamask] 首次运行：正在构建 Rune 原生桌面（release 优化版，首次需数分钟）…" >&2
+    echo "[mgiaudit] 首次运行：正在构建 Rune 原生桌面（release 优化版，首次需数分钟）…" >&2
     cargo build --release --manifest-path "$ROOT/rune-desktop/Cargo.toml"
     BIN="$RELEASE_BIN"
   fi
@@ -41,15 +41,23 @@ if [ ! -x "$BIN" ]; then
   exit 1
 fi
 
-if [ "$#" -gt 0 ] || [ "${DATAMASK_RUNE_FOREGROUND:-0}" = "1" ]; then
+if [ "$#" -gt 0 ]; then
+  # Headless/dev flags (--snap / --script / --tree ...) need Rune's tooling feature, which is
+  # compiled into debug builds; prefer the debug binary when it exists.
+  if [ -x "$DEBUG_BIN" ]; then
+    exec "$DEBUG_BIN" "$@"
+  fi
   exec "$BIN" "$@"
 fi
+if [ "${MGIAUDIT_RUNE_FOREGROUND:-0}" = "1" ]; then
+  exec "$BIN"
+fi
 
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/datamask-desktop"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/mgiaudit-desktop"
 mkdir -p "$STATE_DIR"
 LOG_FILE="$STATE_DIR/rune-desktop.log"
 PID_FILE="$STATE_DIR/rune-desktop.pid"
-printf '\n[%s] launching datamask Rune desktop\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG_FILE"
+printf '\n[%s] launching mgiaudit Rune desktop\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG_FILE"
 
 if command -v setsid >/dev/null 2>&1; then
   nohup setsid "$BIN" >>"$LOG_FILE" 2>&1 </dev/null &
@@ -63,10 +71,10 @@ disown "$pid" 2>/dev/null || true
 # 稍等片刻：如果缺少显示环境等导致进程立刻退出，直接把日志尾部反馈给用户。
 sleep 0.4
 if ! kill -0 "$pid" 2>/dev/null; then
-  echo "datamask 桌面版启动失败，日志：$LOG_FILE" >&2
+  echo "mgiaudit 桌面版启动失败，日志：$LOG_FILE" >&2
   tail -n 20 "$LOG_FILE" >&2 || true
   exit 1
 fi
-echo "datamask 桌面版已在后台启动（PID $pid）；终端可以关闭。"
+echo "mgiaudit 桌面版已在后台启动（PID $pid）；终端可以关闭。"
 echo "可执行文件：$BIN"
 echo "运行日志：$LOG_FILE"

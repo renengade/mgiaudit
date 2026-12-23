@@ -1,4 +1,4 @@
-"""datamask native desktop backend daemon.
+"""mgiaudit native desktop backend daemon.
 
 The daemon is a standard-library HTTP server that wraps the tested service
 layer (``gui_service``, ``agent``, ``vault``) for the Rune native desktop app.
@@ -41,10 +41,10 @@ from typing import Any
 
 import pandas as pd
 
-from datamask import __version__
-from datamask import gui_service as svc
-from datamask.desktop import jobs as desktop_jobs
-from datamask.desktop import settings as desktop_settings
+from mgiaudit import __version__
+from mgiaudit import gui_service as svc
+from mgiaudit.desktop import jobs as desktop_jobs
+from mgiaudit.desktop import settings as desktop_settings
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -327,7 +327,7 @@ def _settings_payload(state: DesktopState) -> dict[str, Any]:
 def bootstrap_payload(state: DesktopState) -> dict[str, Any]:
     return {
         "app": {
-            "name": "datamask",
+            "name": "mgiaudit",
             "version": __version__,
             "tagline": "本地优先的 Excel / 文档脱敏与还原工作台",
             "supported": [".xlsx", ".xls", ".docx", ".pdf"],
@@ -977,7 +977,7 @@ def _agent_cfg(state: DesktopState, mode: str) -> dict[str, Any]:
 def _build_agent_llm(
     state: DesktopState, payload: dict[str, Any]
 ) -> tuple[Any, str, str]:
-    from datamask.llm_client import MockLLM, OpenAICompatLLM
+    from mgiaudit.llm_client import MockLLM, OpenAICompatLLM
 
     llm = dict(state.settings.get("llm") or {})
     mode = str(payload.get("mode") or llm.get("mode") or "code").strip().lower()
@@ -1028,8 +1028,8 @@ def _to_xlsx_for_agent(
 
 
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
-    from datamask.agent import analyze as agent_analyze
-    from datamask.llm_client import LLMError
+    from mgiaudit.agent import analyze as agent_analyze
+    from mgiaudit.llm_client import LLMError
 
     question = str(payload.get("question") or "").strip()
     if not question:
@@ -1050,7 +1050,7 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
 
     import tempfile
 
-    with tempfile.TemporaryDirectory(prefix="datamask-agent-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mgiaudit-agent-") as tmp:
         tmp_dir = Path(tmp)
         work_path = tmp_dir / filename
         work_path.write_bytes(xlsx_bytes)
@@ -1145,7 +1145,7 @@ class DesktopHTTPServer(ThreadingHTTPServer):
 
 
 class DesktopRequestHandler(BaseHTTPRequestHandler):
-    server_version = f"datamask-desktop/{__version__}"
+    server_version = f"mgiaudit-desktop/{__version__}"
     server: DesktopHTTPServer
 
     def _send_bytes(
@@ -1216,7 +1216,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             return result
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        if os.environ.get("DATAMASK_DESKTOP_DEBUG"):
+        if os.environ.get("MGIAUDIT_DESKTOP_DEBUG"):
             super().log_message(format, *args)
 
     def _attachment(self, filename: str, content_type: str) -> dict[str, str]:
@@ -1310,7 +1310,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     200,
                     svc.export_gui_policy_yaml(svc.load_gui_policy(state.config)),
                     "application/x-yaml; charset=utf-8",
-                    self._attachment("datamask_policy.yaml", "application/x-yaml"),
+                    self._attachment("mgiaudit_policy.yaml", "application/x-yaml"),
                 )
                 return
             if path == "/api/audit":
@@ -1326,7 +1326,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     200,
                     raw,
                     "application/x-ndjson; charset=utf-8",
-                    self._attachment("datamask_audit.jsonl", "application/x-ndjson"),
+                    self._attachment("mgiaudit_audit.jsonl", "application/x-ndjson"),
                 )
                 return
 
@@ -1575,8 +1575,8 @@ def ensure_daemon(
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_fd = open(log_path, "ab", buffering=0)
     env = os.environ.copy()
-    env["DATAMASK_DESKTOP_HOME"] = str(desktop_settings.desktop_home())
-    cmd = [sys.executable, "-m", "datamask.desktop.app", "--serve"]
+    env["MGIAUDIT_DESKTOP_HOME"] = str(desktop_settings.desktop_home())
+    cmd = [sys.executable, "-m", "mgiaudit.desktop.app", "--serve"]
     if config_path:
         cmd += ["--config", str(config_path)]
     proc = subprocess.Popen(
@@ -1640,7 +1640,7 @@ def run_serve(config_path: str | None, host: str, port: int) -> int:
     }
     state.daemon_info = daemon_info
     desktop_settings.write_daemon_state(daemon_info)
-    print(f"[datamask desktop] 本地服务：{url}", flush=True)
+    print(f"[mgiaudit desktop] 本地服务：{url}", flush=True)
 
     def _stop(*_args: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -1662,8 +1662,8 @@ def run_serve(config_path: str | None, host: str, port: int) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="datamask-desktop",
-        description="datamask 桌面版：本地 XLSX / 文档脱敏、还原与分析工作台",
+        prog="mgiaudit-desktop",
+        description="mgiaudit 桌面版：本地 XLSX / 文档脱敏、还原与分析工作台",
     )
     parser.add_argument(
         "--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）"
@@ -1715,9 +1715,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.quit:
         stopped = request_shutdown()
         print(
-            "[datamask desktop] 后台守护进程已停止。"
+            "[mgiaudit desktop] 后台守护进程已停止。"
             if stopped
-            else "[datamask desktop] 后台守护进程未运行。"
+            else "[mgiaudit desktop] 后台守护进程未运行。"
         )
         return 0
     try:
@@ -1727,13 +1727,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     url = str(info["url"])
     print(
-        f"[datamask desktop] 后台服务：{url}（守护进程 PID {info.get('pid', '?')}）",
+        f"[mgiaudit desktop] 后台服务：{url}（守护进程 PID {info.get('pid', '?')}）",
         flush=True,
     )
     if args.no_window:
         return 0
     print(
-        "[datamask desktop] 后台守护进程已就绪；桌面界面请运行 ./datamask-desktop 或 ./datamask-rune-desktop。",
+        "[mgiaudit desktop] 后台守护进程已就绪；桌面界面请运行 ./mgiaudit-desktop 或 ./mgiaudit-rune-desktop。",
         flush=True,
     )
     return 0

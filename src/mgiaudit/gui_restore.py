@@ -1,4 +1,4 @@
-"""Restore masked workbooks using a datamask vault and key.
+"""Restore masked workbooks using a mgiaudit vault and key.
 
 Unlike :func:`vault_tool.unmask_workbook`, which only replaces ``⟦T:...⟧``
 tokens in reports, this module also inverts the reversible column transforms
@@ -23,7 +23,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from datamask.masker import TOKEN_RE, load_vault
+from mgiaudit.masker import TOKEN_RE, load_vault
 
 AUX_SHEETS = {"脱敏策略", "脱敏后结构"}
 REVERSIBLE_KINDS = {"token", "text_redact", "affine", "scale", "date_shift"}
@@ -306,7 +306,7 @@ def restore_workbook_bytes(
         raise RestoreError("脱敏文件内容为空。")
     if len(key_data) != 32:
         raise RestoreError("还原密钥长度不正确（应为 32 字节）。")
-    with tempfile.TemporaryDirectory(prefix="datamask-restore-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="mgiaudit-restore-") as tmp:
         base = Path(tmp)
         input_path = base / "masked.xlsx"
         vault_path = base / "vault.enc"
