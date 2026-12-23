@@ -366,6 +366,7 @@ def test_policy_audit_and_workspace_settings(desktop_server):
                     "api_key": "sk-test-secret",
                     "mode": "direct",
                     "mock": False,
+                    "reasoning_effort": "medium",
                 },
             }
         ).encode(),
@@ -390,8 +391,10 @@ def test_policy_audit_and_workspace_settings(desktop_server):
     assert updated["llm"]["has_api_key"] is True
     assert "api_key" not in updated["llm"]
     assert updated["llm"]["model"] == "deepseek-chat"
+    assert updated["llm"]["reasoning_effort"] == "medium"
     saved = json.loads((home / "settings.json").read_text(encoding="utf-8"))
     assert saved["llm"]["api_key"] == "sk-test-secret"
+    assert saved["llm"]["reasoning_effort"] == "medium"
     assert saved["close_behavior"] == "quit"
     assert saved["ui"] == {"font_size": 15.5, "font_family": "mono"}
     assert saved["preferences"]["theme"] == "opencode"
@@ -612,6 +615,7 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     settings = desktop_settings.load_settings()
     assert settings["close_behavior"] == "background"
     assert settings["llm"]["mode"] == "code"
+    assert settings["llm"]["reasoning_effort"] == ""
     assert settings["ui"] == {"font_size": 13.5, "font_family": "sans"}
     assert settings["preferences"] == {
         "language": "zh",
@@ -623,6 +627,15 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         "queue_enabled": True,
         "restore_failed_draft": True,
         "preview_rows": 6,
+    }
+    assert settings["harness"] == {
+        "preset": "balanced",
+        "language": "auto",
+        "style": "standard",
+        "file_policy": "optional",
+        "history_messages": 20,
+        "allow_general_knowledge": True,
+        "custom_instructions": "",
     }
     settings["close_behavior"] = "quit"
     settings["ui"]["font_size"] = 16.0
@@ -636,8 +649,20 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     settings["preferences"]["queue_enabled"] = False
     settings["preferences"]["restore_failed_draft"] = False
     settings["preferences"]["preview_rows"] = 10
+    settings["harness"].update(
+        {
+            "preset": "data_analyst",
+            "language": "zh",
+            "style": "detailed",
+            "file_policy": "required",
+            "history_messages": 12,
+            "allow_general_knowledge": False,
+            "custom_instructions": "引用工作表与列名。",
+        }
+    )
     settings["llm"]["api_key"] = "sk-secret"
     settings["llm"]["model"] = "deepseek-chat"
+    settings["llm"]["reasoning_effort"] = "high"
     saved = desktop_settings.save_settings(settings)
     loaded = desktop_settings.load_settings()
     assert loaded["close_behavior"] == "quit"
@@ -654,10 +679,30 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         "preview_rows": 10,
     }
     assert loaded["llm"]["api_key"] == "sk-secret"
+    assert loaded["llm"]["reasoning_effort"] == "high"
+    assert loaded["harness"] == {
+        "preset": "data_analyst",
+        "language": "zh",
+        "style": "detailed",
+        "file_policy": "required",
+        "history_messages": 12,
+        "allow_general_knowledge": False,
+        "custom_instructions": "引用工作表与列名。",
+    }
     normalized = desktop_settings.save_settings(
         {
             **loaded,
             "ui": {"font_size": 999, "font_family": "serif"},
+            "llm": {**loaded["llm"], "reasoning_effort": "extreme"},
+            "harness": {
+                "preset": "bad",
+                "language": "xx",
+                "style": "bad",
+                "file_policy": "bad",
+                "history_messages": 1,
+                "allow_general_knowledge": "no",
+                "custom_instructions": "y" * 3000,
+            },
             "preferences": {
                 "language": "xx",
                 "theme": "neon",
@@ -672,6 +717,11 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         }
     )
     assert normalized["ui"] == {"font_size": 13.5, "font_family": "sans"}
+    assert normalized["llm"]["reasoning_effort"] == ""
+    assert normalized["harness"]["preset"] == "balanced"
+    assert normalized["harness"]["history_messages"] == 2
+    assert normalized["harness"]["allow_general_knowledge"] is True
+    assert len(normalized["harness"]["custom_instructions"]) == 2000
     assert normalized["preferences"] == {
         "language": "zh",
         "theme": "everforest",
@@ -688,6 +738,9 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     assert public["preferences"]["language"] == "en"
     assert public["preferences"]["theme"] == "light"
     assert public["llm"]["has_api_key"] is True and "api_key" not in public["llm"]
+    assert public["llm"]["reasoning_effort"] == "high"
+    assert public["harness"]["preset"] == "data_analyst"
+    assert public["harness"]["file_policy"] == "required"
     assert oct((tmp_path / "home" / "settings.json").stat().st_mode & 0o777) == "0o600"
     workspace = tmp_path / "ws"
     path = desktop_settings.validate_workspace(str(workspace))
@@ -696,6 +749,89 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     assert layout["downloads"] == workspace.resolve() / "downloads"
     assert layout["sessions"].is_dir()
     assert layout["uploads"].is_dir() and layout["keys"].is_dir()
+
+
+def test_agent_harness_settings_policy_and_snapshot(desktop_server):
+    base, _state, _workspace, _home = desktop_server
+    status, _h, raw = _request(
+        base,
+        "/api/settings",
+        method="PUT",
+        data=json.dumps(
+            {
+                "harness": {
+                    "preset": "data_analyst",
+                    "language": "zh",
+                    "style": "concise",
+                    "file_policy": "required",
+                    "history_messages": 6,
+                    "allow_general_knowledge": False,
+                    "custom_instructions": "先给结论，再列依据。",
+                }
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    settings = json.loads(raw.decode())["settings"]
+    assert status == 200
+    assert settings["harness"]["preset"] == "data_analyst"
+    assert settings["harness"]["file_policy"] == "required"
+
+    # Harness file policy blocks file-less questions before calling the model.
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {"paths": [], "question": "你好", "mock": True}, ensure_ascii=False
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    blocked = json.loads(raw.decode())
+    assert status == 400 and "必须添加文件" in blocked["error"]
+
+    # With a file, the harness snapshot is persisted on the assistant message.
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "paths": ["uploads/缺失.xlsx"],
+                "question": "分析一下",
+                "mock": True,
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 400
+
+    # Allow file-less questions again (keep custom snapshot via QA) to verify metadata.
+    status, _h, raw = _request(
+        base,
+        "/api/settings",
+        method="PUT",
+        data=json.dumps({"harness": {"file_policy": "optional"}}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert status == 200
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {"paths": [], "question": "你好", "mock": True}, ensure_ascii=False
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    result = json.loads(raw.decode())
+    assert status == 200
+    assert result["harness"]["preset"] == "data_analyst"
+    assert result["harness"]["file_policy"] == "optional"
+    assert result["session"]["messages"][-1]["harness"]["preset"] == "data_analyst"
+    assert result["session"]["messages"][-1]["harness"]["has_custom_instructions"] is True
 
 
 def test_workspace_file_actions_and_llm_connection_test(desktop_server, monkeypatch):
@@ -888,6 +1024,54 @@ def test_opencode_connection_headers_and_probe(monkeypatch):
     assert captured["url"].endswith("/chat/completions")
     assert captured["payload"]["model"] == "deepseek-v4.1-flash"
     assert any(k.lower() == "x-opencode-session" for k in captured["headers"])
+
+
+def test_openai_compat_reasoning_effort_payload(monkeypatch):
+    from mgiaudit import llm_client
+
+    captured = []
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return json.dumps(
+                {"choices": [{"message": {"content": "OK"}}]}
+            ).encode("utf-8")
+
+    def fake_urlopen(request, timeout):
+        captured.append(
+            {
+                "payload": json.loads(request.data.decode("utf-8")),
+            }
+        )
+        return FakeResponse()
+
+    monkeypatch.setattr(llm_client.urllib.request, "urlopen", fake_urlopen)
+    client = llm_client.OpenAICompatLLM(
+        "https://example.com/v1",
+        "sk-test",
+        "reasoning-model",
+        reasoning_effort="HIGH",
+    )
+    assert client.chat([{"role": "user", "content": "hi"}]) == "OK"
+    assert captured[-1]["payload"]["reasoning_effort"] == "high"
+
+    default_client = llm_client.OpenAICompatLLM(
+        "https://example.com/v1", "sk-test", "plain-model"
+    )
+    assert default_client.chat([{"role": "user", "content": "hi"}]) == "OK"
+    assert "reasoning_effort" not in captured[-1]["payload"]
+
+    invalid_client = llm_client.OpenAICompatLLM(
+        "https://example.com/v1", "sk-test", "plain-model", reasoning_effort="extreme"
+    )
+    assert invalid_client.chat([{"role": "user", "content": "hi"}]) == "OK"
+    assert "reasoning_effort" not in captured[-1]["payload"]
 
 
 def test_agent_sessions_persist_multi_turn_and_delete(desktop_server):

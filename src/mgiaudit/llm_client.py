@@ -128,6 +128,7 @@ class OpenAICompatLLM(BaseLLM):
         model: str,
         temperature: float = 0.2,
         timeout: float = 120.0,
+        reasoning_effort: str = "",
     ):
         if not api_key:
             raise LLMError("缺少 API key")
@@ -136,6 +137,10 @@ class OpenAICompatLLM(BaseLLM):
         self.model = model
         self.temperature = temperature
         self.timeout = timeout
+        effort = str(reasoning_effort or "").strip().lower()
+        self.reasoning_effort = (
+            effort if effort in {"minimal", "low", "medium", "high"} else ""
+        )
 
     def chat(
         self, messages: list[dict[str, str]], temperature: float | None = None
@@ -149,6 +154,8 @@ class OpenAICompatLLM(BaseLLM):
             "messages": messages,
             "temperature": self.temperature if temperature is None else temperature,
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = _connection_headers(self.base_url, self.api_key)
 

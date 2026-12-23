@@ -16,10 +16,11 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use opencode_kit::model::{Transcript, parse_messages};
 use rune::{
     Align, App, AppHandle, AppSpec, Color, Curve, Cursor, Cx, Easing, El, Icon, Key, KeyEvent,
     Live, LiveRev, Phase, ScrollSpec, Side, Spring, TextEdit, TextStyle, Transition, Tx,
-    auto_grow, canvas_with, canvas_with_live, col, el, icon, row, spacer, text, text_input,
+    Waker, auto_grow, canvas_with, canvas_with_live, col, el, icon, row, spacer, text, text_input,
 };
 use rune_theme_opencode::{FAMILIES as OC_FAMILIES, FONTS as OC_FONTS, icons as ic};
 use serde_json::{Value, json};
@@ -45,7 +46,7 @@ impl Page {
     fn labels(self) -> (&'static str, &'static str) {
         if ui_language_en() {
             match self {
-                Page::Task => ("LLM", "LLM"),
+                Page::Task => ("新建", "New"),
                 Page::Mask => ("Mask", "Mask"),
                 Page::Restore => ("Restore", "Restore"),
                 Page::Files => ("Downloads", "Files"),
@@ -53,7 +54,7 @@ impl Page {
             }
         } else {
             match self {
-                Page::Task => ("LLM", "LLM"),
+                Page::Task => ("新建", "New"),
                 Page::Mask => ("脱敏", "Mask"),
                 Page::Restore => ("还原", "Restore"),
                 Page::Files => ("下载", "Files"),
@@ -220,6 +221,7 @@ struct State {
     api_mode: String,
     api_mock: bool,
     api_loaded: bool,
+    api_reasoning_effort: String,
     ui_font_size: TextEdit,
     ui_font_family: String,
     ui_loaded: bool,
@@ -232,6 +234,20 @@ struct State {
     pref_queue_enabled: bool,
     pref_restore_draft: bool,
     pref_preview_rows: usize,
+    harness_preset: String,
+    harness_language: String,
+    harness_style: String,
+    harness_file_policy: String,
+    harness_history: usize,
+    harness_allow_general: bool,
+    harness_custom: TextEdit,
+    sv_knobs: rune_knobs::Knobs,
+    sv_view: session_view::ViewState,
+    sv_clock: f64,
+    sv_base_ms: i64,
+    sv_session_id: String,
+    sv_transcript_key: String,
+    sv_transcript: Option<Transcript>,
     api_test_ok: Option<bool>,
     api_test_sig: Option<String>,
     api_test_msg: String,
@@ -308,6 +324,7 @@ impl State {
             api_mode: "code".to_owned(),
             api_mock: false,
             api_loaded: false,
+            api_reasoning_effort: String::new(),
             ui_font_size: TextEdit::default(),
             ui_font_family: "sans".to_owned(),
             ui_loaded: false,
@@ -320,6 +337,23 @@ impl State {
             pref_queue_enabled: true,
             pref_restore_draft: true,
             pref_preview_rows: 6,
+            harness_preset: "balanced".to_owned(),
+            harness_language: "auto".to_owned(),
+            harness_style: "standard".to_owned(),
+            harness_file_policy: "optional".to_owned(),
+            harness_history: 20,
+            harness_allow_general: true,
+            harness_custom: TextEdit::default(),
+            sv_knobs: rune_knobs::Knobs::default(),
+            sv_view: session_view::ViewState::default(),
+            sv_clock: 0.0,
+            sv_base_ms: SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(1_700_000_000_000),
+            sv_session_id: String::new(),
+            sv_transcript_key: String::new(),
+            sv_transcript: None,
             api_test_ok: None,
             api_test_sig: None,
             api_test_msg: String::new(),
@@ -369,6 +403,10 @@ impl State {
                 .replace_text(&format!("{:.0}", llm["timeout"].as_f64().unwrap_or(120.0)));
             self.api_mode = llm["mode"].as_str().unwrap_or("code").to_owned();
             self.api_mock = llm["mock"].as_bool().unwrap_or(false);
+            self.api_reasoning_effort = llm["reasoning_effort"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned();
             self.api_loaded = true;
         }
         self.files = value["files"]["files"]
@@ -522,6 +560,7 @@ impl State {
         self.task_popup_index = 0;
         self.task_popup_dismissed.clear();
         self.task_history.reset();
+        self.sync_session_transcript();
     }
 
     fn restore_composer_for_session(
@@ -617,6 +656,7 @@ impl State {
             self.apply_draft(draft);
         }
         self.page = Page::Task;
+        self.sync_session_transcript();
         tx.color_motion(Spring::new(0.18, 0.0));
         tx.motion(Spring::new(0.26, 0.0));
         tx.instant();
@@ -656,6 +696,7 @@ impl State {
                     }
                 }
                 s.session_messages = messages;
+                s.sync_session_transcript();
                 let fallback_files = session["files"]
                     .as_array()
                     .map(|files| {
@@ -854,6 +895,7 @@ impl State {
             "files": files_json,
             "pending": true,
         }));
+        self.sync_session_transcript();
         self.task_pending = Some(prompt);
         let busy_msg = if !has_files {
             tr("正在生成回答…", "Generating answer…")
@@ -898,6 +940,7 @@ impl State {
         {
             self.session_messages.pop();
         }
+        self.sync_session_transcript();
         self.task_pending = None;
         self.task_phase = RunPhase::Idle;
         self.error = None;
@@ -929,6 +972,7 @@ impl State {
         {
             self.session_messages.pop();
         }
+        self.sync_session_transcript();
         if let Some(prompt) = failed_prompt {
             self.task_history.remove(&prompt.question);
             if ui_restore_failed_draft()
@@ -970,6 +1014,7 @@ impl State {
         {
             self.session_messages.pop();
         }
+        self.sync_session_transcript();
         let pending = self.task_pending.take();
         let queued = self.task_queue.len();
         self.task_queue.clear();
@@ -1242,6 +1287,7 @@ impl State {
             "timeout": timeout,
             "mode": self.api_mode,
             "mock": self.api_mock,
+            "reasoning_effort": self.api_reasoning_effort,
         });
         let key = self.api_key.text.trim().to_owned();
         if !key.is_empty() {
@@ -1307,6 +1353,65 @@ impl State {
             .as_u64()
             .unwrap_or(6)
             .clamp(2, 20) as usize;
+        let harness = self.settings["harness"].clone();
+        self.harness_preset = harness["preset"]
+            .as_str()
+            .unwrap_or("balanced")
+            .to_owned();
+        self.harness_language = harness["language"]
+            .as_str()
+            .unwrap_or("auto")
+            .to_owned();
+        self.harness_style = harness["style"]
+            .as_str()
+            .unwrap_or("standard")
+            .to_owned();
+        self.harness_file_policy = harness["file_policy"]
+            .as_str()
+            .unwrap_or("optional")
+            .to_owned();
+        self.harness_history = harness["history_messages"]
+            .as_u64()
+            .unwrap_or(20)
+            .clamp(2, 40) as usize;
+        self.harness_allow_general = harness["allow_general_knowledge"]
+            .as_bool()
+            .unwrap_or(true);
+        self.harness_custom.replace_text(
+            harness["custom_instructions"]
+                .as_str()
+                .unwrap_or(""),
+        );
+    }
+
+    fn sync_session_transcript(&mut self) {
+        let sid = self
+            .current_session_id
+            .clone()
+            .unwrap_or_else(|| "ses_pending".to_owned());
+        let len = self.session_messages.len();
+        let last_id = self
+            .session_messages
+            .last()
+            .map(|msg| as_str(msg, "id"))
+            .unwrap_or_default();
+        let last_len = self
+            .session_messages
+            .last()
+            .map(|msg| as_str(msg, "content").len())
+            .unwrap_or(0);
+        let active = self.task_phase.active();
+        let key = format!("{sid}|{len}|{last_id}|{last_len}|{active}");
+        if key == self.sv_transcript_key {
+            return;
+        }
+        self.sv_transcript_key = key;
+        self.sv_session_id = sid.clone();
+        self.sv_transcript = Some(build_session_transcript(
+            &self.session_messages,
+            &sid,
+            self.sv_base_ms,
+        ));
     }
 
     fn save_preferences(&mut self) {
@@ -1334,6 +1439,15 @@ impl State {
                 "queue_enabled": self.pref_queue_enabled,
                 "restore_failed_draft": self.pref_restore_draft,
                 "preview_rows": self.pref_preview_rows,
+            },
+            "harness": {
+                "preset": self.harness_preset,
+                "language": self.harness_language,
+                "style": self.harness_style,
+                "file_policy": self.harness_file_policy,
+                "history_messages": self.harness_history,
+                "allow_general_knowledge": self.harness_allow_general,
+                "custom_instructions": self.harness_custom.text.clone(),
             }
         });
         self.spawn_job(
@@ -1360,13 +1474,13 @@ impl State {
         self.pref_queue_enabled = true;
         self.pref_restore_draft = true;
         self.pref_preview_rows = 6;
-        self.notice = Some(
-            tr(
-                "已恢复默认偏好，点击“保存偏好设置”生效。",
-                "Defaults restored. Click “Save preferences” to apply.",
-            )
-            .to_owned(),
-        );
+        self.harness_preset = "balanced".to_owned();
+        self.harness_language = "auto".to_owned();
+        self.harness_style = "standard".to_owned();
+        self.harness_file_policy = "optional".to_owned();
+        self.harness_history = 20;
+        self.harness_allow_general = true;
+        self.harness_custom.replace_text("");
     }
 
     fn toggle_sidebar(&mut self) {
@@ -2953,6 +3067,43 @@ fn tr(zh: &'static str, en: &'static str) -> &'static str {
     if ui_language_en() { en } else { zh }
 }
 
+fn harness_preset_label(value: &str) -> &'static str {
+    match value {
+        "data_analyst" => tr("数据分析", "Data analyst"),
+        "concise" => tr("简洁", "Concise"),
+        "custom" => tr("自定义", "Custom"),
+        _ => tr("标准", "Balanced"),
+    }
+}
+
+fn harness_style_label(value: &str) -> &'static str {
+    match value {
+        "concise" => tr("简洁", "Concise"),
+        "detailed" => tr("详细", "Detailed"),
+        _ => tr("标准", "Standard"),
+    }
+}
+
+fn harness_policy_label(value: &str) -> &'static str {
+    match value {
+        "required" => tr("必须添加文件", "File required"),
+        "preferred" => tr("优先使用文件", "Prefer file"),
+        _ => tr("可选", "Optional"),
+    }
+}
+
+fn harness_summary_value(value: &Value) -> String {
+    let preset = value["preset"].as_str().unwrap_or("balanced");
+    let style = value["style"].as_str().unwrap_or("standard");
+    let policy = value["file_policy"].as_str().unwrap_or("optional");
+    format!(
+        "{} · {} · {}",
+        harness_preset_label(preset),
+        harness_style_label(style),
+        harness_policy_label(policy)
+    )
+}
+
 fn ui_zoom() -> f32 {
     f32::from_bits(UI_ZOOM_BITS.load(Ordering::Relaxed)).clamp(0.8, 1.5)
 }
@@ -3470,7 +3621,7 @@ fn sidebar(s: &State, o: Pal) -> El {
         .px(if expanded { 10.0 } else { 8.0 })
         .pt(8.0);
     for (page, label, glyph) in [
-        (Page::Task, "LLM", &ic::NEW_SESSION),
+        (Page::Task, tr("新建", "New"), &ic::NEW_SESSION),
         (Page::Mask, tr("脱敏", "Mask"), &ic::SHIELD),
         (Page::Restore, tr("还原", "Restore"), &ic::ARROW_UNDO_DOWN),
     ] {
@@ -4222,27 +4373,27 @@ fn page_task(s: &State, o: Pal) -> El {
                     .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
             ),
     );
-    let mut messages_col = col()
-        .key("session-messages-list")
-        .w_full()
-        .gap(16.0)
-        .padding(16.0)
-        .items_center();
-    for (idx, message) in s.session_messages.iter().enumerate() {
-        messages_col = messages_col.child(session_message_row(idx, message, o));
-    }
-    if s.task_phase.active() {
-        messages_col = messages_col.child(agent_working_row(s, o));
-    }
     root = root.child(
         col()
             .key("session-messages")
             .w_full()
+            .max_w(820.0)
             .grow(1.0)
             .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: true })
-            .child(messages_col),
+            .items_center()
+            .child(session_timeline_el(s)),
     );
+    if s.task_phase.active() {
+        root = root.child(
+            col()
+                .key("session-working-slot")
+                .w_full()
+                .max_w(820.0)
+                .pt(4.0)
+                .items_center()
+                .child(agent_working_row(s, o)),
+        );
+    }
     root = root.child(
         col()
             .w_full()
@@ -4333,212 +4484,263 @@ fn agent_working_row(s: &State, o: Pal) -> El {
         )
 }
 
-fn session_message_row(idx: usize, msg: &Value, o: Pal) -> El {
-    let role = as_str(msg, "role");
-    if role == "user" {
-        let content = as_str(msg, "content");
-        let mut bubble = col()
-            .key(format!("msg-user-{idx}"))
-            .max_w(620.0)
-            .gap(6.0)
-            .padding(12.0)
-            .radius(14.0)
-            .fill(o.layer2)
-            .border(1.0, o.border_weak)
-            .child(text(content).font(f_body()).color(o.text).wrap());
-        if let Some(files) = msg["files"].as_array()
-            && !files.is_empty()
-        {
-            let mut chips = row().gap(5.0).flex_wrap();
-            for file in files {
-                let name = as_str(file, "name");
-                if name.is_empty() {
-                    continue;
-                }
-                chips = chips.child(
-                    row()
-                        .h(24.0)
-                        .px(7.0)
-                        .gap(4.0)
-                        .center_y()
-                        .radius(6.0)
-                        .fill(o.surface)
-                        .border(1.0, o.border_weak)
-                        .child(icon(&ic::FILE_DOCUMENT, 12.0).color(o.muted))
-                        .child(text(name).font(f_small()).color(o.muted).truncate()),
-                );
-            }
-            bubble = bubble.child(chips);
-        }
-        if msg.get("pending").and_then(Value::as_bool).unwrap_or(false) {
-            bubble = bubble.child(
-                text(tr("发送中…", "Sending…"))
-                    .font(f_small())
-                    .color(o.faint),
-            );
-        }
-        return row()
-            .key(format!("msg-row-{idx}"))
-            .w_full()
-            .child(spacer())
-            .child(bubble);
+fn markdown_cell(value: &Value) -> String {
+    let raw = match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    raw.replace('|', "\\|").replace('\n', " ").replace('\r', " ")
+}
+
+fn preview_markdown(preview: &Value) -> Option<String> {
+    let columns = preview.get("columns")?.as_array()?;
+    let rows = preview.get("rows")?.as_array()?;
+    if columns.is_empty() || rows.is_empty() {
+        return None;
     }
-    let kind = as_str(msg, "kind");
-    let content = as_str(msg, "content");
-    let mut block = col()
-        .key(format!("msg-assistant-{idx}"))
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(icon(&ic::MODELS, 15.0).color(o.accent))
-                .child(
-                    text(if kind == "qa" {
-                        tr("mgiaudit · 回答", "mgiaudit · Answer")
-                    } else {
-                        tr("mgiaudit · 文件回答", "mgiaudit · File answer")
-                    })
-                    .font(f_small())
-                    .color(o.faint),
-                ),
-        )
-        .child(text(content).font(f_body()).color(o.fg_soft).w_full().wrap());
-    if kind == "analysis" {
-        let mut meta_lines = col()
-            .w_full()
-            .gap(4.0)
-            .padding(10.0)
-            .radius(8.0)
-            .fill(o.panel)
-            .border(1.0, o.border_weak);
-        let mut has_meta = false;
-        if let Some(masked) = msg["masked"].as_object() {
-            let name = masked.get("output_name").and_then(Value::as_str).unwrap_or("");
-            let path = masked.get("saved_path").and_then(Value::as_str).unwrap_or("");
-            if !name.is_empty() {
-                has_meta = true;
-                meta_lines = meta_lines.child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon(&ic::SHIELD, 14.0).color(o.muted))
-                        .child(
-                            text(format!("{}：{name}", tr("脱敏副本", "Masked copy")))
-                                .font(f_small())
-                                .color(o.muted)
-                                .truncate(),
-                        )
-                        .child(text(path.to_owned()).font(f_small()).color(o.faint).truncate()),
-                );
-            }
-        }
-        if let Some(analysis) = msg["analysis"].as_object() {
-            let errors = analysis
-                .get("errors")
-                .and_then(Value::as_array)
-                .map(|items| items.len())
-                .unwrap_or(0);
-            if errors > 0 {
-                has_meta = true;
-                meta_lines = meta_lines.child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(icon(&ic::WARNING, 14.0).color(o.danger))
-                        .child(
-                            text(if ui_language_en() {
-                                format!("{errors} notice(s) during analysis; check the file format or model reply.")
-                            } else {
-                                format!("分析过程中有 {errors} 条提示，可检查文件格式或模型返回。")
-                            })
-                                .font(f_small())
-                                .color(o.muted)
-                                .wrap(),
-                        ),
-                );
-            }
-        }
-        if has_meta {
-            block = block.child(meta_lines);
-        }
-        if let Some(preview) = msg["analysis"]["result_preview"].as_object()
-            && let Some(columns) = preview.get("columns").and_then(Value::as_array)
-        {
-            let header = columns
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("  │  ");
-            let rows = preview
-                .get("rows")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let shown = rows.len().min(ui_preview_rows());
-            let mut table = col()
-                .w_full()
-                .gap(3.0)
-                .padding(10.0)
-                .radius(8.0)
-                .fill(o.input)
-                .child(
-                    text(if ui_language_en() {
-                        format!("Restored result preview (first {shown} rows)")
-                    } else {
-                        format!("还原后的结果预览（前 {shown} 行）")
-                    })
-                        .font(f_small())
-                        .color(o.faint),
-                )
-                .child(text(header).font(f_mono()).color(o.text).wrap());
-            for row_values in rows.iter().take(shown) {
-                let line = row_values
-                    .as_array()
-                    .map(|cells| {
-                        cells
-                            .iter()
-                            .map(|cell| {
-                                cell.as_str()
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| cell.to_string())
-                            })
-                            .collect::<Vec<_>>()
-                            .join("  │  ")
-                    })
-                    .unwrap_or_default();
-                table = table.child(text(line).font(f_mono()).color(o.muted).wrap());
-            }
-            block = block.child(table);
-        }
-    } else if let Some(qa) = msg["qa"].as_object() {
-        let provider = qa.get("provider").and_then(Value::as_str).unwrap_or("");
-        let model = qa.get("model").and_then(Value::as_str).unwrap_or("");
-        let meta = match (provider, model) {
-            ("mock", _) => tr("离线 Mock 回答", "Offline Mock answer").to_owned(),
-            ("", "") => tr("直接回答", "Direct answer").to_owned(),
-            ("", m) => m.to_owned(),
-            (p, "") => p.to_owned(),
-            (p, m) => format!("{p} · {m}"),
+    let mut out = String::new();
+    out.push_str(&format!(
+        "**{}**\n\n| ",
+        tr("还原后的结果预览", "Restored result preview")
+    ));
+    out.push_str(
+        &columns
+            .iter()
+            .map(markdown_cell)
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    out.push_str(" |\n| ");
+    out.push_str(
+        &columns
+            .iter()
+            .map(|_| "---")
+            .collect::<Vec<_>>()
+            .join(" | "),
+    );
+    out.push_str(" |\n");
+    for row in rows.iter().take(ui_preview_rows()) {
+        let Some(cells) = row.as_array() else {
+            continue;
         };
-        block = block.child(text(meta).font(f_small()).color(o.faint));
+        out.push_str("| ");
+        out.push_str(
+            &cells
+                .iter()
+                .map(markdown_cell)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
+        out.push_str(" |\n");
     }
-    row()
-        .key(format!("msg-row-{idx}"))
-        .w_full()
-        .gap(10.0)
-        .child(
-            col()
-                .size(30.0, 30.0)
-                .center()
-                .radius(8.0)
-                .fill(o.panel)
-                .border(1.0, o.border_weak)
-                .child(icon(&ic::MODELS, 15.0).color(o.accent)),
-        )
-        .child(block)
+    Some(out)
+}
+
+fn build_session_transcript(messages: &[Value], session_id: &str, base_ms: i64) -> Transcript {
+    let mut data: Vec<Value> = Vec::new();
+    for (idx, msg) in messages.iter().enumerate() {
+        let role = as_str(msg, "role");
+        let raw_id = as_str(msg, "id");
+        let id = if raw_id.is_empty() {
+            format!("msg_{idx}")
+        } else {
+            raw_id
+        };
+        let created = base_ms + (idx as i64) * 1000;
+        if role == "user" {
+            let mut text = as_str(msg, "content");
+            if msg
+                .get("pending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                text.push_str("\n\n_");
+                text.push_str(tr("发送中…", "Sending…"));
+                text.push('_');
+            }
+            let mut files = Vec::new();
+            if let Some(items) = msg["files"].as_array() {
+                for file in items {
+                    let name = as_str(file, "name");
+                    if name.is_empty() {
+                        continue;
+                    }
+                    files.push(json!({
+                        "name": name,
+                        "mime": "application/octet-stream",
+                        "uri": "data:application/octet-stream;base64,"
+                    }));
+                }
+            }
+            data.push(json!({
+                "id": id,
+                "type": "user",
+                "time": {"created": created},
+                "text": text,
+                "files": files
+            }));
+        } else if role == "assistant" {
+            let kind = as_str(msg, "kind");
+            let mut text = as_str(msg, "content");
+            if kind == "analysis" {
+                if let Some(masked) = msg["masked"].as_object() {
+                    let name = masked
+                        .get("output_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let path = masked
+                        .get("saved_path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !name.is_empty() {
+                        text.push_str(&format!(
+                            "\n\n> **{}** · {name}",
+                            tr("脱敏副本", "Masked copy")
+                        ));
+                        if !path.is_empty() {
+                            text.push_str(&format!(" · {path}"));
+                        }
+                    }
+                }
+                if let Some(analysis) = msg["analysis"].as_object() {
+                    let errors = analysis
+                        .get("errors")
+                        .and_then(Value::as_array)
+                        .map(|items| items.len())
+                        .unwrap_or(0);
+                    if errors > 0 {
+                        text.push_str(&format!(
+                            "\n\n> ⚠ {} {errors}",
+                            tr("分析提示数：", "Notices:")
+                        ));
+                    }
+                    if let Some(table) = preview_markdown(&msg["analysis"]["result_preview"]) {
+                        text.push_str("\n\n");
+                        text.push_str(&table);
+                    }
+                    let mode = analysis
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let provider = analysis
+                        .get("provider")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let model = analysis
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if provider != "mock" && (!model.is_empty() || !provider.is_empty()) {
+                        text.push_str(&format!(
+                            "\n\n> {} · {model} · {mode}",
+                            if provider.is_empty() { "mgiaudit" } else { provider }
+                        ));
+                    }
+                }
+            } else if let Some(qa) = msg["qa"].as_object() {
+                let provider = qa
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let model = qa.get("model").and_then(Value::as_str).unwrap_or("");
+                if provider != "mock" && !(provider.is_empty() && model.is_empty()) {
+                    text.push_str(&format!(
+                        "\n\n> {} · {model}",
+                        if provider.is_empty() { "mgiaudit" } else { provider }
+                    ));
+                }
+            }
+            if msg.get("harness").is_some() {
+                text.push_str("\n\n> **Harness** · ");
+                text.push_str(&harness_summary_value(&msg["harness"]));
+            }
+            if text.trim().is_empty() {
+                text = tr("（无内容）", "(empty)").to_owned();
+            }
+            data.push(json!({
+                "id": id,
+                "type": "assistant",
+                "time": {"created": created, "completed": created + 800},
+                "content": [{"type": "text", "text": text}]
+            }));
+        }
+    }
+    Transcript::new(
+        session_id.to_owned(),
+        parse_messages(&json!({"data": data})),
+    )
+}
+
+fn session_view_theme() -> &'static str {
+    match ui_theme() {
+        1 => "",
+        _ => "everforest",
+    }
+}
+
+fn session_timeline_el(s: &State) -> El {
+    session_view::themes::set_active(session_view_theme());
+    let p = session_view::palette::pal(ui_dark());
+    let id = if s.sv_session_id.is_empty() {
+        "ses_pending"
+    } else {
+        s.sv_session_id.as_str()
+    };
+    session_view::read_only(s, &p, id, s.sv_transcript.as_ref())
+}
+
+impl session_view::TimelineHost for State {
+    fn knobs(&self) -> &rune_knobs::Knobs {
+        &self.sv_knobs
+    }
+
+    fn clock(&self) -> f64 {
+        self.sv_clock
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.sv_base_ms + (self.sv_clock.max(0.0) * 1000.0) as i64
+    }
+
+    fn active_session_id(&self) -> Option<&str> {
+        if self.sv_session_id.is_empty() {
+            None
+        } else {
+            Some(self.sv_session_id.as_str())
+        }
+    }
+
+    fn with_transcript<R>(
+        &self,
+        session: &str,
+        f: impl FnOnce(&Transcript) -> R,
+    ) -> Option<R> {
+        if session != self.sv_session_id {
+            return None;
+        }
+        self.sv_transcript.as_ref().map(f)
+    }
+
+    fn is_session_live(&self, _session: &str) -> bool {
+        // The host draws its own working/stop row above the composer; keep the
+        // embedded OpenCode timeline from rendering a second Working row.
+        false
+    }
+
+    fn timeline_busy(&self, _transcript: &Transcript) -> bool {
+        false
+    }
+
+    fn is_timeline_visible(&self) -> bool {
+        self.page == Page::Task
+    }
+
+    fn fold_user_messages(&self) -> bool {
+        true
+    }
+
+    session_view::delegate_view_state!(sv_view);
 }
 
 fn pick_tile(
@@ -5829,17 +6031,12 @@ fn settings_nav(s: &State, o: Pal) -> El {
         .unwrap_or_else(|| tr("未配置", "Not configured"));
     let has_key = llm["has_api_key"].as_bool().unwrap_or(false);
     let api_sub = format!(
-        "{} · {}{}",
+        "{} · {}",
         api_model,
         if has_key {
             tr("Key 已配置", "Key set")
         } else {
             tr("未配置 Key", "No key")
-        },
-        if llm["mock"].as_bool().unwrap_or(false) {
-            " · Mock"
-        } else {
-            ""
         }
     );
     let ws = s.settings["workspace_dir"]
@@ -6014,8 +6211,8 @@ fn page_settings(s: &State, o: Pal) -> El {
         )
         .child(
             text(tr(
-                "支持任意 OpenAI 兼容接口：自定义 Base URL、模型与 API Key；API Key 仅保存在本机（0600）。",
-                "Works with any OpenAI-compatible API: custom base URL, model and API key; the key stays local (0600).",
+                "支持任意 OpenAI 兼容接口：自定义 Base URL、模型、API Key 与思考强度；API Key 仅保存在本机（0600）。",
+                "Works with any OpenAI-compatible API: custom base URL, model, API key and thinking effort; the key stays local (0600).",
             ))
                 .font(f_body())
                 .color(o.muted)
@@ -6133,83 +6330,46 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .grow(1.0),
                 ),
         )
-        .child(
-            row()
+        .child({
+            let mut effort_row = row()
                 .w_full()
                 .center_y()
-                .gap(8.0)
+                .gap(6.0)
+                .flex_wrap()
                 .child(
-                    text(tr("温度", "Temperature"))
+                    text(tr("思考强度", "Thinking effort"))
                         .font(f_label())
-                        .color(o.muted),
-                )
-                .child(
-                    ui_input(
-                        &s.api_temperature,
-                        "api-temperature",
-                        tr("温度", "Temperature"),
-                        "0.2",
-                        o,
-                        |s: &mut State| &mut s.api_temperature,
-                    )
-                    .w(76.0),
-                )
-                .child(
-                    text(tr("超时(s)", "Timeout(s)"))
-                        .font(f_label())
-                        .color(o.muted),
-                )
-                .child(
-                    ui_input(
-                        &s.api_timeout,
-                        "api-timeout",
-                        tr("超时", "Timeout"),
-                        "120",
-                        o,
-                        |s: &mut State| &mut s.api_timeout,
-                    )
-                    .w(76.0),
-                )
-                .child(
-                    ui_button(
-                        "api-mode",
-                        if s.api_mode == "direct" {
-                            tr("模式：direct · 直出", "Mode: direct")
-                        } else {
-                            tr("模式：code · 本地执行", "Mode: code · local execution")
-                        },
-                        None,
-                        false,
-                        s.busy,
-                        o,
-                    )
-                    .on_press(|s: &mut State| {
-                        s.api_mode = if s.api_mode == "direct" {
-                            "code".to_owned()
-                        } else {
-                            "direct".to_owned()
-                        };
-                        s.invalidate_api_test();
-                    }),
-                )
-                .child(
-                    ui_button(
-                        "api-mock",
-                        if s.api_mock {
-                            tr("离线 Mock：开", "Offline Mock: on")
-                        } else {
-                            tr("离线 Mock：关", "Offline Mock: off")
-                        },
-                        None,
-                        s.api_mock,
-                        s.busy,
-                        o,
-                    )
-                    .on_press(|s: &mut State| {
-                        s.api_mock = !s.api_mock;
-                        s.invalidate_api_test();
-                    }),
-                ),
+                        .color(o.muted)
+                        .w(82.0),
+                );
+            for (value, key, label) in [
+                ("", "api-effort-default", tr("默认", "Default")),
+                ("minimal", "api-effort-minimal", tr("最低", "Minimal")),
+                ("low", "api-effort-low", tr("低", "Low")),
+                ("medium", "api-effort-medium", tr("中", "Medium")),
+                ("high", "api-effort-high", tr("高", "High")),
+            ] {
+                let selected = s.api_reasoning_effort == value;
+                let value_owned = value.to_owned();
+                effort_row = effort_row.child(
+                    ui_button(key, label, None, selected, s.busy, o)
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(move |s: &mut State| {
+                            s.api_reasoning_effort = value_owned.clone();
+                        }),
+                );
+            }
+            effort_row
+        })
+        .child(
+            text(tr(
+                "以 reasoning_effort 参数发送给兼容接口；默认不发送，仅支持该参数的模型/网关生效。",
+                "Sent as reasoning_effort to OpenAI-compatible endpoints; omitted by default and only effective where supported.",
+            ))
+            .font(f_small())
+            .color(o.faint)
+            .wrap(),
         )
         .child(
             row()
@@ -6266,8 +6426,8 @@ fn page_settings(s: &State, o: Pal) -> El {
                         })
                         .child(
                             text(tr(
-                                "设置仅在点击保存后生效；Mock 开启时不调用外部 API。",
-                                "Changes apply after saving; Mock mode makes no external API calls.",
+                                "设置仅在点击保存后生效；连接测试通过后才能保存。",
+                                "Changes apply after saving; saving is enabled after the connection test passes.",
                             ))
                                 .font(f_small())
                                 .color(o.faint),
@@ -6387,13 +6547,6 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .h(32.0)
                     .on_press(|s: &mut State| {
                         s.pref_language = "zh".to_owned();
-                        s.notice = Some(
-                            tr(
-                                "已选择界面语言：中文，点击“保存偏好设置”生效。",
-                                "Interface language set to 中文; save preferences to apply.",
-                            )
-                            .to_owned(),
-                        );
                     }),
                 )
                 .child(
@@ -6408,13 +6561,6 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .h(32.0)
                     .on_press(|s: &mut State| {
                         s.pref_language = "en".to_owned();
-                        s.notice = Some(
-                            tr(
-                                "已选择界面语言：English，点击“保存偏好设置”生效。",
-                                "Interface language set to English; save preferences to apply.",
-                            )
-                            .to_owned(),
-                        );
                     }),
                 )
                 .child(
@@ -6449,13 +6595,6 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .h(32.0)
                     .on_press(|s: &mut State| {
                         s.pref_theme = "everforest".to_owned();
-                        s.notice = Some(
-                            tr(
-                                "已选择主题：Everforest Dark，点击“保存偏好设置”生效。",
-                                "Theme set to Everforest Dark; save preferences to apply.",
-                            )
-                            .to_owned(),
-                        );
                     }),
                 )
                 .child(
@@ -6470,13 +6609,6 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .h(32.0)
                     .on_press(|s: &mut State| {
                         s.pref_theme = "opencode".to_owned();
-                        s.notice = Some(
-                            tr(
-                                "已选择主题：OpenCode Dark，点击“保存偏好设置”生效。",
-                                "Theme set to OpenCode Dark; save preferences to apply.",
-                            )
-                            .to_owned(),
-                        );
                     }),
                 )
                 .child(
@@ -6491,13 +6623,6 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .h(32.0)
                     .on_press(|s: &mut State| {
                         s.pref_theme = "light".to_owned();
-                        s.notice = Some(
-                            tr(
-                                "已选择主题：浅色，点击“保存偏好设置”生效。",
-                                "Theme set to Light; save preferences to apply.",
-                            )
-                            .to_owned(),
-                        );
                     }),
                 ),
         )
@@ -6634,13 +6759,6 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .h(32.0)
                     .on_press(|s: &mut State| {
                         s.ui_font_family = "sans".to_owned();
-                        s.notice = Some(
-                            tr(
-                                "已选择无衬线字族，点击“保存偏好设置”生效。",
-                                "Sans family selected; save preferences to apply.",
-                            )
-                            .to_owned(),
-                        );
                     }),
                 )
                 .child(
@@ -6655,43 +6773,7 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .h(32.0)
                     .on_press(|s: &mut State| {
                         s.ui_font_family = "mono".to_owned();
-                        s.notice = Some(
-                            tr(
-                                "已选择等宽字族，点击“保存偏好设置”生效。",
-                                "Mono family selected; save preferences to apply.",
-                            )
-                            .to_owned(),
-                        );
                     }),
-                ),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .padding(12.0)
-                .radius(8.0)
-                .fill(o.input)
-                .border(1.0, o.border_weak)
-                .child(
-                    text(tr("外观预览", "Appearance preview"))
-                        .font(f_title())
-                        .color(o.text),
-                )
-                .child(
-                    text(if ui_language_en() {
-                        "Zhang San's order total is 12,800.00 · phone 13800138000."
-                    } else {
-                        "张三的订单金额为 12,800.00 元，联系电话 13800138000。"
-                    })
-                    .font(f_body())
-                    .color(o.fg_soft)
-                    .wrap(),
-                )
-                .child(
-                    text("mono · token ⟦T:7f3a9c⟧ → restored")
-                        .font(f_mono())
-                        .color(o.muted),
                 ),
         );
     let behavior_card = ui_card(o)
@@ -6993,45 +7075,449 @@ fn page_settings(s: &State, o: Pal) -> El {
                     .wrap(),
                 ),
         );
+    let harness_card = {
+        let harness_summary = format!(
+            "{} · {} · {}",
+            harness_preset_label(&s.harness_preset),
+            harness_style_label(&s.harness_style),
+            harness_policy_label(&s.harness_file_policy)
+        );
+        let custom_input = auto_grow(
+            text_input(&s.harness_custom, f_body())
+                .key("pref-harness-custom")
+                .label(tr("自定义 Harness 指令", "Custom harness instructions"))
+                .placeholder(
+                    tr(
+                        "可选：追加到系统提示词的回复约束，例如“先给结论，再列依据；引用工作表和列名”。",
+                        "Optional instructions appended to the system prompt, e.g. “Lead with the conclusion, then evidence; cite sheets and columns”.",
+                    ),
+                    o.faint,
+                )
+                .color(o.text)
+                .w_full()
+                .min_h(24.0)
+                .px(8.0)
+                .pt(6.0)
+                .pb(8.0)
+                .radius(8.0)
+                .fill(o.input)
+                .border(1.0, o.border_weak)
+                .focus_border(o.accent.alpha(0.6))
+                .on_edit(|s: &mut State| &mut s.harness_custom),
+            2,
+            5,
+        );
+        ui_card(o)
+            .key("pref-harness-card")
+            .padding(16.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&ic::CODE, 16.0).color(o.accent))
+                    .child(
+                        text("Agent Harness")
+                            .font(f_title())
+                            .color(o.text)
+                            .grow(1.0),
+                    )
+                    .child(
+                        text(harness_summary)
+                            .font(f_small())
+                            .color(o.faint)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                text(tr(
+                    "约束对话与文件回答的系统提示词、回复语言、风格、文件策略、历史窗口、通用知识与自定义指令；保存后对新请求生效。",
+                    "Controls the system prompt, reply language/style, file policy, history window, general knowledge and custom instructions; applied to new requests after saving.",
+                ))
+                .font(f_body())
+                .color(o.muted)
+                .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        text(tr("预设", "Preset"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-preset-balanced",
+                            tr("标准", "Balanced"),
+                            None,
+                            s.harness_preset == "balanced",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_preset = "balanced".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-preset-data-analyst",
+                            tr("数据分析", "Data analyst"),
+                            None,
+                            s.harness_preset == "data_analyst",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_preset = "data_analyst".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-preset-concise",
+                            tr("简洁", "Concise"),
+                            None,
+                            s.harness_preset == "concise",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_preset = "concise".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-preset-custom",
+                            tr("自定义", "Custom"),
+                            None,
+                            s.harness_preset == "custom",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_preset = "custom".to_owned();
+                        }),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        text(tr("回复语言", "Reply language"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-lang-auto",
+                            tr("自动", "Auto"),
+                            None,
+                            s.harness_language == "auto",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_language = "auto".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-lang-zh",
+                            "中文",
+                            None,
+                            s.harness_language == "zh",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_language = "zh".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-lang-en",
+                            "English",
+                            None,
+                            s.harness_language == "en",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_language = "en".to_owned();
+                        }),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        text(tr("回答风格", "Answer style"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-style-concise",
+                            tr("简洁", "Concise"),
+                            None,
+                            s.harness_style == "concise",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_style = "concise".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-style-standard",
+                            tr("标准", "Standard"),
+                            None,
+                            s.harness_style == "standard",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_style = "standard".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-style-detailed",
+                            tr("详细", "Detailed"),
+                            None,
+                            s.harness_style == "detailed",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_style = "detailed".to_owned();
+                        }),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .child(
+                        text(tr("文件策略", "File policy"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-policy-optional",
+                            tr("可选", "Optional"),
+                            None,
+                            s.harness_file_policy == "optional",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_file_policy = "optional".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-policy-preferred",
+                            tr("优先使用文件", "Prefer file"),
+                            None,
+                            s.harness_file_policy == "preferred",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_file_policy = "preferred".to_owned();
+                        }),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-policy-required",
+                            tr("必须添加文件", "File required"),
+                            None,
+                            s.harness_file_policy == "required",
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(10.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_file_policy = "required".to_owned();
+                        }),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.0)
+                    .child(
+                        text(tr("历史消息数", "History messages"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button("pref-harness-history-dec", "−", None, false, s.busy, o)
+                            .h(30.0)
+                            .px(11.0)
+                            .on_press(|s: &mut State| {
+                                s.harness_history = s.harness_history.saturating_sub(1).max(2);
+                            }),
+                    )
+                    .child(
+                        text(format!("{}", s.harness_history))
+                            .font(f_label())
+                            .color(o.text)
+                            .w(36.0),
+                    )
+                    .child(
+                        ui_button("pref-harness-history-inc", "+", None, false, s.busy, o)
+                            .h(30.0)
+                            .px(11.0)
+                            .on_press(|s: &mut State| {
+                                s.harness_history = (s.harness_history + 1).min(40);
+                            }),
+                    )
+                    .child(
+                        text(tr(
+                            "带入模型的历史消息条数（2–40）",
+                            "Prior messages included for context (2–40)",
+                        ))
+                        .font(f_small())
+                        .color(o.faint)
+                        .grow(1.0)
+                        .wrap(),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text(tr("允许通用知识", "Allow general knowledge"))
+                            .font(f_label())
+                            .color(o.muted)
+                            .w(170.0),
+                    )
+                    .child(
+                        ui_button(
+                            "pref-harness-general-toggle",
+                            if s.harness_allow_general {
+                                tr("开", "On")
+                            } else {
+                                tr("关", "Off")
+                            },
+                            None,
+                            s.harness_allow_general,
+                            s.busy,
+                            o,
+                        )
+                        .h(30.0)
+                        .px(12.0)
+                        .on_press(|s: &mut State| {
+                            s.harness_allow_general = !s.harness_allow_general;
+                        }),
+                    )
+                    .child(
+                        text(tr(
+                            "关闭后仅依据已提供文件、结果预览与会话上下文回答",
+                            "When off, answer only from attached files, previews and conversation context",
+                        ))
+                        .font(f_small())
+                        .color(o.faint)
+                        .grow(1.0)
+                        .wrap(),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(tr("自定义指令", "Custom instructions"))
+                            .font(f_label())
+                            .color(o.muted),
+                    )
+                    .child(custom_input),
+            )
+            .child(
+                text(tr(
+                    "Harness 仅约束本地提示词、历史窗口、文件策略与回复风格；当前不启用外部工具调用。",
+                    "The harness constrains prompts, history, file policy and reply style locally; external tool calls are not enabled yet.",
+                ))
+                .font(f_small())
+                .color(o.faint)
+                .wrap(),
+            )
+    };
     let preference_panel = col()
         .w_full()
         .gap(14.0)
         .child(appearance_card)
         .child(behavior_card)
+        .child(harness_card)
         .child(
-            ui_card(o)
+            row()
                 .key("pref-save-card")
-                .padding(12.0)
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(spacer())
                 .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.0)
-                        .child(
-                            text(tr(
-                                "偏好保存在本机 settings.json（0600），不上传云端；保存后立即应用。",
-                                "Saved locally in settings.json (0600), never uploaded; applied immediately after saving.",
-                            ))
-                            .font(f_small())
-                            .color(o.faint)
-                            .grow(1.0)
-                            .wrap(),
-                        )
-                        .child(
-                            ui_button("pref-reset", tr("恢复默认", "Reset defaults"), None, false, s.busy, o)
-                                .on_press(|s: &mut State| s.reset_preference_defaults()),
-                        )
-                        .child(
-                            ui_button(
-                                "pref-save",
-                                tr("保存偏好设置", "Save preferences"),
-                                Some(&ic::CHECK),
-                                true,
-                                s.busy,
-                                o,
-                            )
-                            .on_press(|s: &mut State| s.save_preferences()),
-                        ),
+                    ui_button("pref-reset", tr("恢复默认", "Reset defaults"), None, false, s.busy, o)
+                        .on_press(|s: &mut State| s.reset_preference_defaults()),
+                )
+                .child(
+                    ui_button(
+                        "pref-save",
+                        tr("保存偏好设置", "Save preferences"),
+                        Some(&ic::CHECK),
+                        true,
+                        s.busy,
+                        o,
+                    )
+                    .on_press(|s: &mut State| s.save_preferences()),
                 ),
         );
     let (subtitle, panel) = match s.settings_section {
@@ -7044,8 +7530,8 @@ fn page_settings(s: &State, o: Pal) -> El {
         ),
         SettingsSection::Api => (
             tr(
-                "配置 OpenAI 兼容接口、模型、API Key、温度/超时与模式；修改后请先测试连接再保存。",
-                "Configure the OpenAI-compatible base URL, model, API key, temperature/timeout and mode; test before saving.",
+                "配置 OpenAI 兼容接口、模型、API Key 与思考强度；修改后请先测试连接再保存。",
+                "Configure the OpenAI-compatible base URL, model, API key and thinking effort; test before saving.",
             ),
             api_card,
         ),
@@ -8279,12 +8765,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(target) = &s.delete_target {
         root = root.child(delete_modal(target, o));
     }
+    session_view::themes::set_active(session_view_theme());
+    let sv_pal = session_view::palette::pal(ui_dark());
+    for overlay in session_view::overlays(s, &sv_pal, cx) {
+        root = root.child(overlay);
+    }
     root
 }
 
 fn poll_spinner(s: &mut State, t: f64, tx: &mut Tx) -> bool {
-    let mut dirty = false;
-    let mut keep_going = false;
+    s.sv_clock = t;
+    let sv_dirty = session_view::poll(s, t, tx);
+    let mut dirty = sv_dirty;
+    let mut keep_going = sv_dirty;
 
     if let Some(job) = s.active_job.as_ref()
         && !job.paused
@@ -8323,6 +8816,10 @@ fn poll_spinner(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     dirty
 }
 
+fn setup_session_view(s: &mut State, waker: Waker) {
+    s.sv_view.setup(waker, false);
+}
+
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Function(11) = event.key {
         tx.toggle_full_screen();
@@ -8358,6 +8855,7 @@ fn main() {
         min_size: Some((920.0, 600.0)),
         fonts: OC_FONTS,
         families: OC_FAMILIES,
+        setup: Some(setup_session_view),
         poll: Some(poll_spinner),
         on_key: Some(on_key),
         ..AppSpec::new(

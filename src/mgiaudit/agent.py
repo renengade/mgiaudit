@@ -29,6 +29,7 @@ from mgiaudit.direct_mode import (
     restore_direct_result,
 )
 from mgiaudit.executor import CodeRejected, normalize_result, run_code
+from mgiaudit.harness import build_file_harness_instructions, normalise_harness
 from mgiaudit.llm_client import BaseLLM
 from mgiaudit.risk import assess_sheet, overall_risk, profile_sheet
 from mgiaudit.masker import (
@@ -979,6 +980,8 @@ def _analyze_direct_sheet(
 ) -> dict[str, Any]:
     """Direct mode: send all masked rows to the LLM and restore its JSON."""
     llm_cfg = cfg.get("llm", {}) or {}
+    harness = normalise_harness(cfg.get("harness"))
+    direct_harness = "\n\n" + build_file_harness_instructions(harness, "direct")
     direct_max_rows = int(llm_cfg.get("direct_max_rows", 5000) or 0)
     if direct_max_rows > 0 and len(preview) > direct_max_rows:
         raise ValueError(
@@ -1010,7 +1013,7 @@ def _analyze_direct_sheet(
                 + parse_errors[-1]
                 + "\n请只返回修正后的 JSON 对象。"
             )
-        raw = llm.direct(SYSTEM_DIRECT, attempt_prompt)
+        raw = llm.direct(SYSTEM_DIRECT + direct_harness, attempt_prompt)
         try:
             parsed = parse_direct_response(raw)
             break
@@ -1141,6 +1144,11 @@ def _analyze_sheet(
     df: pd.DataFrame | None = None,
     llm_mode: str = "code",
 ) -> dict[str, Any]:
+    harness = normalise_harness(cfg.get("harness"))
+    plan_harness = "\n\n" + build_file_harness_instructions(harness, "plan")
+    interpret_harness = "\n\n" + build_file_harness_instructions(
+        harness, "interpret"
+    )
     # The orchestrator may pass a cached frame so each sheet is read from disk
     # only once (the preload pass already read it).
     if df is None:
@@ -1193,7 +1201,7 @@ def _analyze_sheet(
         params_desc,
         rules_desc,
     )
-    plan_text = llm.plan(SYSTEM_PLAN, prompt)
+    plan_text = llm.plan(SYSTEM_PLAN + plan_harness, prompt)
     code = extract_code(plan_text)
 
     run_kwargs = {
@@ -1219,7 +1227,7 @@ def _analyze_sheet(
             + str(first_error)
             + "\n请修正后重新输出一个完整的 python 代码块，仍然把最终结果赋给 result。"
         )
-        plan_text = llm.plan(SYSTEM_PLAN, retry_prompt)
+        plan_text = llm.plan(SYSTEM_PLAN + plan_harness, retry_prompt)
         code = extract_code(plan_text)
         try:
             result, warnings, exec_logs = run_code(
@@ -1251,7 +1259,7 @@ def _analyze_sheet(
         exec_logs = "\n".join(part for part in [exec_logs, *audit_log] if part)
 
     interp_prompt = build_interp_prompt(safe_question, shared, share_meta, sheet_name)
-    narrative = llm.interpret(SYSTEM_INTERPRET, interp_prompt)
+    narrative = llm.interpret(SYSTEM_INTERPRET + interpret_harness, interp_prompt)
     if restore_tokens:
         narrative = masker.unmask_text(narrative)
         report_result = masker.unmask_dataframe(result_df)
@@ -1334,6 +1342,11 @@ def analyze(
     if not dry_run and llm is None:
         raise ValueError("非 dry-run 模式需要传入 llm")
     llm_mode = _llm_mode(cfg)
+    harness = normalise_harness(cfg.get("harness"))
+    plan_harness = "\n\n" + build_file_harness_instructions(harness, "plan")
+    interpret_harness = "\n\n" + build_file_harness_instructions(
+        harness, "interpret"
+    )
 
     source_sha256 = sha256_file(excel_path)
     all_meta = _sheet_meta(excel_path)

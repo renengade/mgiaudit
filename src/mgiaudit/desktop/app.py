@@ -1113,10 +1113,35 @@ def update_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
             if key in prefs_patch:
                 prefs[key] = prefs_patch[key]
         settings["preferences"] = desktop_settings._normalise_preferences(prefs)
+    harness_patch = payload.get("harness")
+    if isinstance(harness_patch, dict):
+        harness = dict(settings.get("harness") or {})
+        for key in (
+            "preset",
+            "language",
+            "style",
+            "file_policy",
+            "history_messages",
+            "allow_general_knowledge",
+            "custom_instructions",
+        ):
+            if key in harness_patch:
+                harness[key] = harness_patch[key]
+        from mgiaudit.harness import normalise_harness
+
+        settings["harness"] = normalise_harness(harness)
     llm_patch = payload.get("llm")
     if isinstance(llm_patch, dict):
         llm = dict(settings.get("llm") or {})
-        for key in ("base_url", "model", "temperature", "timeout", "mode", "mock"):
+        for key in (
+            "base_url",
+            "model",
+            "temperature",
+            "timeout",
+            "mode",
+            "mock",
+            "reasoning_effort",
+        ):
             if key in llm_patch:
                 llm[key] = llm_patch[key]
         if llm_patch.get("clear_api_key"):
@@ -1228,6 +1253,7 @@ def _build_agent_llm(
         model=str(llm.get("model") or "deepseek-v4.1-flash"),
         temperature=float(llm.get("temperature", 0.2)),
         timeout=float(llm.get("timeout", 120)),
+        reasoning_effort=str(llm.get("reasoning_effort") or ""),
     )
     return client, mode, "api"
 
@@ -1275,6 +1301,11 @@ def _conversation_context(messages: list[dict[str, Any]], limit: int = 8) -> str
 
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     from mgiaudit.agent import analyze as agent_analyze
+    from mgiaudit.harness import (
+        build_qa_system_prompt,
+        normalise_harness,
+        snapshot as harness_snapshot,
+    )
     from mgiaudit.llm_client import LLMError
 
     question = str(payload.get("question") or "").strip()
@@ -1288,6 +1319,13 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_paths, list):
         raise svc.GuiError("paths 参数格式无效。")
     paths = [str(item).strip() for item in raw_paths if str(item).strip()]
+    harness = normalise_harness((state.settings or {}).get("harness"))
+    harness_snap = harness_snapshot(harness)
+    if not paths and harness["file_policy"] == "required":
+        raise svc.GuiError(
+            "当前 Agent Harness 要求必须添加文件；请通过 + 或 @ 添加文件后再发送，"
+            "或在偏好设置中调整 Harness 的文件策略。"
+        )
     file_entries: list[dict[str, str]] = []
     upload: Path | None = None
     for rel in paths:
@@ -1342,13 +1380,10 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
         chat_messages: list[dict[str, str]] = [
             {
                 "role": "system",
-                "content": (
-                    "你是 mgiaudit 本地数据分析助手。请用中文简洁、准确地回答用户问题；"
-                    "如果问题需要具体数据文件才能回答，请提示用户通过 @ 添加文件。"
-                ),
+                "content": build_qa_system_prompt(harness),
             }
         ]
-        for msg in history[-20:]:
+        for msg in history[-int(harness["history_messages"]) :]:
             role = str(msg.get("role") or "")
             if role not in {"user", "assistant"}:
                 continue
@@ -1393,6 +1428,7 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
             "qa": qa_meta,
             "analysis": None,
             "masked": None,
+            "harness": harness_snap,
         }
         detail = _save_turn(assistant_message)
         return {
@@ -1413,6 +1449,7 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
             },
             "session_id": detail["id"],
             "session": detail,
+            "harness": harness_snap,
         }
 
     assert upload is not None
@@ -1443,9 +1480,12 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
         }
     cfg = _agent_cfg(state, "code")
     cfg["audit"] = {**(cfg.get("audit") or {}), "enabled": False}
+    cfg["harness"] = harness
     llm, mode, provider = _build_agent_llm(state, payload)
     cfg["llm"]["mode"] = mode
-    context = _conversation_context(history)
+    context = _conversation_context(
+        history, limit=int(harness["history_messages"])
+    )
     agent_question = (
         "以下为本会话此前的对话记录（供理解上下文）：\n"
         + context
@@ -1527,6 +1567,7 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
             "masked": masked_payload,
             "qa": None,
             "question": question,
+            "harness": harness_snap,
         }
         desktop_jobs.checkpoint()
         detail = _save_turn(assistant_message)
@@ -1536,6 +1577,7 @@ def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
             "analysis": analysis_payload,
             "session_id": detail["id"],
             "session": detail,
+            "harness": harness_snap,
         }
 
 # ---------------------------------------------------------------------------

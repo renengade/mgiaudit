@@ -17,8 +17,10 @@ mgiaudit version             # 任意目录运行
 ## 桌面版（Rune 原生桌面 + 本地 Python 守护进程）
 
 桌面版基于 **Rune 原生 GPU UI 框架**（[anomalyco/rune](https://github.com/anomalyco/rune)，
-Rust，`rune` 依赖固定在 `080b6271`）构建：原生窗口与原生控件由 Rust 渲染，后端复用
-本地 Python 守护进程（脱敏 / vault / OCR / 审计）。首次启动会自动拉起守护进程。
+Rust，`rune` 依赖固定在 `d1bc8097`，与 OpenCode Rune 对齐）构建，并内嵌 OpenCode Rune 的
+`session-view` / `opencode-kit` 会话时间线组件（rev `015fd913`）；后端继续复用本地 Python
+守护进程（脱敏 / vault / OCR / 审计 / 会话存储）。首次启动会自动拉起守护进程；构建原生端时
+需要 cargo 拉取上述 git 依赖。
 
 ```bash
 # 首次会自动构建原生 Rune 可执行文件（依赖 Rust 工具链；Linux/WSL 需 libxkbcommon0 libwayland-client0）
@@ -33,7 +35,7 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
 ```
 
 原生版功能：
-- **LLM 对话**：侧栏精简为 **LLM / 脱敏 / 还原** 三个模块（设置固定入口在侧栏底部）。
+- **新建 / LLM 对话**：侧栏精简为 **新建 / 脱敏 / 还原** 三个模块（设置固定入口在侧栏底部）。
   `@` 列出当前目录文件（Windows 下载 / 桌面 / 文档优先，其次工作区）并引用，
   `/` 调出命令面板（`/mask`、`/restore`、`/analyze`、`/files`、`/policy`、`/audit`、`/model`、
   `/workspace`、`/prefs`、`/clear`、`/help`）；支持点击 `+` 添加附件。**会话按 OpenCode / Pi 方式管理**：
@@ -44,12 +46,15 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
   （适合已经脱敏过的文件，不预先生成新的脱敏副本），需要时可点击方式按钮切换为“先脱敏 · 再分析”；
   无论哪种方式，调用模型前仍会在本机脱敏，结果按 vault 在本机还原。仅“先脱敏 · 再分析”模式会额外把
   脱敏副本保存到设置的工作区 `downloads/`。
-- **OpenCode Rune 输入框与会话运行逻辑（路线 B 移植）**：`rune-desktop/src/session_runtime.rs` 实现提示词
-  历史（↑/↓ 召回并恢复未发送草稿）、自动增高输入框（`auto_grow`，1→8 行后内部滚动，Enter 发送 /
-  Shift+Enter 换行）、`@`/`/` 联想与附件去重；发送后立即在时间线插入用户消息与工作状态行，生成中继续发送
-  会进入排队条（可单项移除或清空，当前完成后自动发送）；发送按钮在空草稿+生成中变为停止，
-  支持 `Esc` / `Ctrl+G`、时间线停止按钮与进度卡片取消；取消或失败会把问题放回输入框（失败时撤回历史项），
-  切换会话会保存/恢复各自的未发送草稿，历史从会话消息回填。
+- **OpenCode Rune 时间线、输入框与会话运行逻辑（路线 B）**：`rune-desktop` 已将 Rune 升级到
+  `d1bc8097` 并内嵌 OpenCode Rune `session-view`（rev `015fd913`）与 `opencode-kit`；会话消息转换为
+  `Transcript` 后通过 `session_view::read_only` 渲染 OpenCode 原生虚拟化时间线（Markdown、表格、代码块、
+  用户附件芯片、复制/折叠/滚动与主题叠加层）。`rune-desktop/src/session_runtime.rs` 实现提示词历史
+  （↑/↓ 召回并恢复未发送草稿）、自动增高输入框（`auto_grow`，2–16 行上限后内部滚动，Enter 或
+  Ctrl/⌘+Enter 发送可切换）、`@`/`/` 联想与附件去重；发送后立即插入用户消息、工作状态行与停止按钮，
+  生成中继续发送进入排队条（可单项移除或清空，当前完成后自动发送）；支持 `Esc` / `Ctrl+G`、停止按钮与
+  进度卡片取消；取消或失败会把问题放回输入框（失败时撤回历史项），切换会话保存/恢复各自的未发送草稿。
+  结果预览、脱敏副本、错误提示、provider 元信息与 Harness 摘要转为 Markdown 渲染在回复中。
 - **脱敏**：Excel 逐列策略循环切换与生成；Word/PDF 字段级脱敏（候选字段、Token/▇ 打码切换、扫描版自动 OCR）。
   选择文件后进入脱敏工作流时显示进度卡片（旋转进度环、当前阶段、已用时），支持**暂停/继续**与**取消**。
 - **还原**：历史记录一键还原本机 vault；也可点击“浏览文件…”选择其他经过筛选/汇总/透视处理的
@@ -62,7 +67,8 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
   **本地工作区 / LLM API 连接 / 偏好设置 / 脱敏与还原日志**，右侧只展示当前选中项
   （也可用 `/prefs` 直达偏好设置）。
   本地工作区支持文件夹选择器修改（Windows 目录优先，支持 `C:\Users\...` 路径）；LLM API 连接支持自定义
-  Base URL / 模型 / API Key / 温度 / 超时 / code|direct / 离线 Mock，默认 **OpenCode Go**
+  Base URL / 模型 / API Key / **思考强度**（默认 / 最低 / 低 / 中 / 高，对应 `reasoning_effort` 参数，
+  默认不发送，仅支持该参数的模型/网关生效），默认 **OpenCode Go**
   （`https://opencode.ai/inference/go/openai/v1`），内置 OpenCode Go / DeepSeek / GLM / Kimi / Qwen 预设，
   先**测试连接**再保存；**脱敏与还原日志**只展示脱敏/还原事件元数据（文件名、时间、统计），不再拆分
   “任务记录”和“审计日志”，`/api/audit` 也仅返回这些事件，不包含原始值。
@@ -70,12 +76,18 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
   - **外观**：界面语言（中文 / English，切换主导航、会话、设置、弹窗与文件选择器文案）、主题
     （**Everforest Dark** / **OpenCode Dark** / **Light**）、整界面缩放 **80%–150%**（5% 步进，
     通过 `Cx::zoom` 缩放全部布局与控件）、字号 11–20 pt（默认 13.5 pt，A-/A+ 步进）与字族
-    （无衬线 Inter / 等宽 IBM Plex Mono），附实时样式预览；
+    （无衬线 Inter / 等宽 IBM Plex Mono）；
   - **输入与会话（路线 B）**：发送按键（`Enter` 发送 / `Ctrl/⌘+Enter` 发送，另一键换行）、输入框自动增高
     最大行数（2–16，默认 8）、↑/↓ 历史召回开关、生成中允许排队开关、停止/失败时恢复输入草稿开关、
-    回答中结果预览行数（2–20，默认 6）。
-  所有偏好保存到本机 `settings.json`（0600）的 `ui` / `preferences` 字段，保存后立即应用；
-  `PUT /api/settings` 支持 `preferences` 局部更新并校验范围（无效值回退默认，行数/缩放等按范围归一）。
+    回答中结果预览行数（2–20，默认 6）；
+  - **Agent Harness**：预设（标准 / 数据分析 / 简洁 / 自定义）、回复语言（自动 / 中文 / English）、
+    回答风格（简洁 / 标准 / 详细）、文件策略（可选 / 优先使用文件 / 必须添加文件）、历史消息数（2–40，
+    默认 20）、允许通用知识开关，以及追加到系统提示词的自定义指令（最多 2000 字）。Harness 约束会注入
+    纯问答 system prompt 与文件分析的 `SYSTEM_PLAN` / `SYSTEM_DIRECT` / `SYSTEM_INTERPRET`；
+    `file_policy=required` 时无文件提问会被本地拦截；每条助手回复把 Harness 摘要写入会话并显示为
+    `Harness · …` 标记。
+  所有偏好与 Harness 保存到本机 `settings.json`（0600）的 `ui` / `preferences` / `harness` 字段，
+  保存后立即应用；`PUT /api/settings` 支持 `preferences` / `harness` 局部更新并校验范围/枚举。
 - **界面风格**：默认 Everforest 深色主题（`#21282d` 侧栏 / `#2d353b` 主面板 / `#a7c080` 绿色强调），
   可在偏好设置切换 OpenCode Dark（中性深色 + 蓝色强调）与 Light（浅色纸张主题）；点阵字标与居中 composer
   保留，页面切换和侧栏收起/展开均有平滑过渡动画。

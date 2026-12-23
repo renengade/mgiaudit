@@ -3,7 +3,15 @@
 Native desktop shell for mgiaudit built on the [Rune](https://github.com/anomalyco/rune)
 GPU UI framework (Rust).
 
-- Rune dependency is pinned to `080b6271e3f0d3e15b2d7c0a718265217a6a8084`.
+- Rune dependency is pinned to `d1bc8097ac0fc9231a1e20c6ba032f9107046232` (matching OpenCode Rune)
+  with the Rune crate patches (`wgpu-hal`, `winit`, `sctk-adwaita`, `parley_engine`, `naga`) required
+  by that revision. `rustls` is enabled with the `ring` provider for `opencode-kit`/`net-trust`.
+- Route B embeds OpenCode Rune (`anomalyco/opencode-rune` rev
+  `015fd9139798e77a7f8a1de9cf5e7d4be256acb8`) crates `session-view`, `opencode-kit`, `opencode-ui`,
+  `opencode-runtime` and Rune `rune-kit`/`rune-knobs`. Session messages are converted into an
+  `opencode_kit::model::Transcript` and rendered with `session_view::read_only` (virtualized OpenCode
+  timeline: Markdown, tables, code blocks, attachment chips, copy/fold controls, overlays, theme support);
+  `session_view::overlays` are mounted from the root view. Python remains the session/agent backend.
 - UI keeps the original mgiaudit Everforest dark theme (`#21282d` sidebar, `#2d353b`
   main panel, `#a7c080` green accent, uppercase `MGIAUDIT` wordmark, centered composer),
   with animated page transitions and a smoothly collapsible sidebar.
@@ -38,14 +46,15 @@ GPU UI framework (Rust).
   floor, and column-wave reassembly after 2 s idle (max 6 s). Hovering shows the eyes
   peeking from the `D` counter; `Enter`/Space knocks too. The titlebar uses matching flat
   uppercase `MGIAUDIT` blocks.
-- OpenCode/Pi-style interactive sessions ported on route B (`src/session_runtime.rs`): each send creates or
+- Interactive sessions (OpenCode Rune session-view + `src/session_runtime.rs`): each send creates or
   continues a persisted session under the workspace `sessions/` directory (`/api/agent/run` accepts
   `session_id`; `/api/sessions`, `/api/sessions/<id>`, `/api/sessions/delete`). The sidebar lists sessions
-  (select, delete, new); a session page shows a scrollable user/assistant timeline with result preview cards
-  and a fixed bottom composer. The composer auto-grows up to the configured line cap (`auto_grow`, default 8,
-  preference 2–16), submits on Enter or Ctrl/⌘+Enter (preference), recalls prompt history with ↑/↓
-  (toggleable, restoring unsent drafts), keeps per-session drafts, dedupes attachments, and inserts an
-  optimistic user message plus inline working row on send.
+  (select, delete, new); the session page renders the OpenCode `session-view` timeline from a converted
+  `Transcript` with a fixed bottom composer. Result previews, masked-copy info, provider meta and harness
+  labels are converted to Markdown so they render in the OpenCode timeline. The composer auto-grows up to
+  the configured line cap (`auto_grow`, default 8, preference 2–16), submits on Enter or Ctrl/⌘+Enter
+  (preference), recalls prompt history with ↑/↓ (toggleable, restoring unsent drafts), keeps per-session
+  drafts, dedupes attachments, and inserts an optimistic user message plus working/stop row on send.
   Sending while a run is active queues the prompt (visible above the draft, removable/clearable) and dispatches
   it automatically when the current run finishes. Send turns into Stop for an empty draft; `Esc` / `Ctrl+G`,
   the inline Stop button and the progress-card Cancel stop generation and restore the prompt to the composer
@@ -56,14 +65,22 @@ GPU UI framework (Rust).
   mask & restore log) and a right detail pane showing only the selected section. **Preferences** holds:
   - **Appearance**: language 中文 / English (switches navigation, sessions, settings, dialogs and picker
     copy), theme Everforest Dark / OpenCode Dark / Light, whole-UI zoom 80%–150% (5% steps via `Cx::zoom`),
-    11–20 pt font size (default 13.5, A-/A+) and Inter / IBM Plex Mono family, with a live style preview.
+    11–20 pt font size (default 13.5, A-/A+) and Inter / IBM Plex Mono family.
   - **Composer & sessions (route B)**: send key Enter or Ctrl/⌘+Enter (the other inserts newlines),
     auto-grow max lines 2–16 (default 8), ↑/↓ history recall on/off, queue-while-running on/off,
     restore draft on stop/failure on/off, result preview rows 2–20 (default 6).
-  Preferences persist to `settings.json` (0600) under `ui` / `preferences` and apply immediately after
-  saving; `PUT /api/settings` validates partial updates. The log page shows only mask/restore metadata (no
-  separate task records/audit split; `/api/audit` returns mask/restore events only). The settings entry is
-  pinned at the bottom of the sidebar; the main sidebar keeps only LLM / 脱敏 / 还原.
+  - **Agent Harness**: preset (Balanced / Data analyst / Concise / Custom), reply language (Auto / 中文 /
+    English), answer style (Concise / Standard / Detailed), file policy (Optional / Prefer file / File
+    required), history messages 2–40, allow-general-knowledge toggle, and custom instructions (max 2000
+    chars). The Python backend (`mgiaudit/harness.py`) injects these constraints into the pure-QA system
+    prompt and the file-analysis system prompts, rejects file-less requests when `file_policy=required`,
+    and stores a harness snapshot on every assistant message (rendered as `Harness · …` in the timeline).
+  Preferences and Harness persist to `settings.json` (0600) under `ui` / `preferences` / `harness` and
+  apply immediately after saving; `PUT /api/settings` validates partial updates. The LLM API card exposes
+  Base URL, model, API key and thinking effort (Default / Minimal / Low / Medium / High, sent as
+  `reasoning_effort` only when set). The log page shows only mask/restore metadata (no separate task
+  records/audit split; `/api/audit` returns mask/restore events only). The settings entry is pinned at the
+  bottom of the sidebar; the main sidebar keeps only 新建 / 脱敏 / 还原.
 - The workspace line under the composer is clickable and opens the folder picker to switch the
   working directory directly (saving via `/api/settings` and refreshing sessions/files).
 - The task composer no longer requires a data file: sending a question with no attached/`@` file
@@ -85,7 +102,7 @@ GPU UI framework (Rust).
 - `./mgiaudit-rune-desktop` prefers `target/release`; first-time builds default to release
   for smoother rendering (`MGIAUDIT_RUNE_DEBUG=1` forces the debug build for development).
 - Settings now includes: workspace folder browser, editable OpenAI-compatible Base URL /
-  model / API key / temperature / timeout / mode / Mock with presets, a “测试连接” action
+  model / API key / thinking effort with presets, a “测试连接” action
   (`POST /api/llm/test`) that must pass before “保存 API 设置” is enabled, the preferences page
   (appearance + composer/session options), and the mask/restore log. The default preset is OpenCode Go
   (`https://opencode.ai/inference/go/openai/v1`, model `deepseek-v4.1-flash`), and requests

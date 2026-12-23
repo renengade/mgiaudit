@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mgiaudit.harness import DEFAULT_HARNESS, normalise_harness
+
 DEFAULT_WORKSPACE = Path.home() / "mgiaudit-workspace"
 DEFAULT_UI = {"font_size": 13.5, "font_family": "sans"}
 DEFAULT_PREFERENCES = {
@@ -30,6 +32,7 @@ DEFAULT_LLM = {
     "timeout": 120.0,
     "mode": "code",
     "mock": False,
+    "reasoning_effort": "",
 }
 
 
@@ -63,6 +66,7 @@ def default_settings() -> dict[str, Any]:
         "close_behavior": "background",  # background | quit
         "ui": dict(DEFAULT_UI),
         "preferences": dict(DEFAULT_PREFERENCES),
+        "harness": dict(DEFAULT_HARNESS),
         "llm": dict(DEFAULT_LLM),
     }
 
@@ -85,6 +89,7 @@ def load_settings() -> dict[str, Any]:
     settings["preferences"] = _normalise_preferences(
         raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
     )
+    settings["harness"] = normalise_harness(raw.get("harness"))
     llm = dict(DEFAULT_LLM)
     if isinstance(raw.get("llm"), dict):
         for key in DEFAULT_LLM:
@@ -167,6 +172,12 @@ def _normalise_llm(raw: dict[str, Any]) -> dict[str, Any]:
         "direct" if str(raw.get("mode") or "code").lower() == "direct" else "code"
     )
     llm["mock"] = bool(raw.get("mock", False))
+    effort = str(raw.get("reasoning_effort") or "").strip().lower()
+    if effort in {"default", "none", "off", "auto"}:
+        effort = ""
+    if effort not in {"", "minimal", "low", "medium", "high"}:
+        effort = ""
+    llm["reasoning_effort"] = effort
     return llm
 
 
@@ -179,6 +190,7 @@ def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
         else "background",
         "ui": _normalise_ui(settings.get("ui") or {}),
         "preferences": _normalise_preferences(settings.get("preferences") or {}),
+        "harness": normalise_harness(settings.get("harness")),
         "llm": _normalise_llm(settings.get("llm") or {}),
     }
     path = settings_path()
@@ -212,6 +224,7 @@ def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
             if isinstance(settings.get("preferences"), dict)
             else {}
         ),
+        "harness": normalise_harness(settings.get("harness")),
         "llm": llm,
     }
 

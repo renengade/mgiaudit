@@ -25,23 +25,48 @@
 
 ### Changed
 
+- **路线 B：内嵌 OpenCode Rune 会话时间线与 Agent Harness**：
+  - 将 `rune-desktop` 的 Rune 依赖升级/对齐到 `d1bc8097`（附 `wgpu-hal` / `winit` / `sctk-adwaita` /
+    `parley_engine` / `naga` patch 与 `rustls` ring provider），引入 `anomalyco/opencode-rune`
+    （rev `015fd913`）的 `session-view`、`opencode-kit`（以及其传递的 `opencode-ui` / `opencode-runtime`）
+    和 Rune `rune-kit` / `rune-knobs`；补齐 `rune-desktop/Cargo.lock`。
+  - 会话页不再用自绘简单消息行，改为把 mgiaudit 会话消息转换为 `opencode_kit::model::Transcript`，
+    通过 `session_view::read_only` 渲染 OpenCode 原生虚拟化时间线（Markdown/表格/代码块、附件芯片、
+    复制/折叠/滚动与 theme overlays），并实现 `TimelineHost`（transcript 缓存同步、主题映射、
+    `setup` waker 与 `poll` 动画驱动、overlays 挂载）。结果预览、脱敏副本、错误提示、provider meta 与
+    Harness 摘要转为 Markdown 嵌入回复；保留 mgiaudit 的 composer/队列/停止逻辑与工作状态行（避免重复
+    Working 行）。
+  - 新增 Agent Harness 配置（`settings.json` 顶层 `harness`）：预设（balanced / data_analyst / concise /
+    custom）、语言（auto / zh / en）、风格（concise / standard / detailed）、文件策略（optional /
+    preferred / required）、历史消息数（2–40）、允许通用知识开关、自定义指令（≤2000 字）；新增
+    `src/mgiaudit/harness.py` 负责规范化、提示词组装与 snapshot。偏好设置新增 “Agent Harness” 卡片，
+    支持 `/api/settings` 局部更新与校验。
+  - Harness 在 `agent_run` 纯问答（system prompt + 动态历史窗口）与 `agent.analyze` 文件分析的
+    `SYSTEM_PLAN` / `SYSTEM_DIRECT` / `SYSTEM_INTERPRET` 中生效；`file_policy=required` 时无文件问题直接
+    返回提示；每条助手消息保存 Harness snapshot（不含自定义指令正文），会话时间线显示 `Harness · …`
+    标记。补充 `tests/test_harness.py` 与桌面 API/Harness 集成测试（总计 106 项通过）。
 - **设置页改为项目导航布局**：左侧“设置项目”栏列出
   **本地工作区 / LLM API 连接 / 偏好设置 / 脱敏与还原日志**，右侧只显示所选项目详情
   （`SettingsSection`）；设置页不再同时堆叠多张完整卡片。从首页模型状态或 `/model`、`/workspace`、
-  `/prefs`、`/audit` 命令进入时自动定位对应项目；侧栏精简为 **LLM / 脱敏 / 还原**，设置入口固定在侧栏底部。
+  `/prefs`、`/audit` 命令进入时自动定位对应项目；侧栏精简为 **新建 / 脱敏 / 还原**，设置入口固定在侧栏底部。
+- **LLM API 设置精简与思考强度**：移除 API 卡片中的温度/超时/模式/离线 Mock 控件行，新增“思考强度”
+  选项（默认 / 最低 / 低 / 中 / 高），保存为 `llm.reasoning_effort` 并仅在非默认值时作为
+  `reasoning_effort` 字段发送给 OpenAI 兼容接口；后端兼容保留原有 `temperature`/`timeout`/`mode`/`mock`
+  配置字段与校验。偏好设置页移除“外观预览”演示框与保存区底部说明文字。
 - **脱敏与还原日志合并**：设置页不再拆分“任务记录”与“审计日志”，只显示脱敏/还原事件元数据
   （文件名、时间与统计）；`/api/audit` 同步过滤为 `gui_mask` / `gui_restore` / `gui_restore_processed`
   并移除 `runs` 列表，原始 JSONL 与 `/api/audit/download` 保留完整审计供追溯。
-- **偏好设置（外观 + 路线 B 行为）**：设置 →“偏好设置”包含两张卡片：
+- **偏好设置（外观 + 路线 B 行为）**：设置 →“偏好设置”依次提供外观、输入与会话、Agent Harness 三张卡片：
   - **外观**：语言（中文 / English，切换主界面、会话、设置、弹窗与文件选择器文案）、主题
     （Everforest Dark / OpenCode Dark / Light，调色板由 `pal()` 动态选择且标题栏图标适配明暗）、
     整界面缩放 80%–150%（5% 步进，通过 `Cx::zoom` 缩放布局与控件）、字号 11–20 pt（A-/A+ 步进）与
-    字族无衬线 Inter / 等宽 IBM Plex Mono，并带样式预览；
+    字族无衬线 Inter / 等宽 IBM Plex Mono；
   - **输入与会话**：发送按键（Enter / Ctrl/⌘+Enter）、输入框自动增高最大行数 2–16（默认 8）、
     ↑/↓ 历史召回开关、生成中允许排队开关、停止/失败恢复草稿开关、结果预览行数 2–20（默认 6）；
   - 偏好保存到本机 `settings.json`（0600）的 `ui` / `preferences`，保存后立即应用到全界面、会话时间线、
     输入框与弹窗；后端新增 `preferences` 规范化校验（`PUT /api/settings` 支持局部更新，无效枚举回退默认，
-    数值按范围归一），并补充 `/prefs` 命令、bootstrap 命令说明与相关测试。
+    数值按范围归一），并补充 `/prefs` 命令、bootstrap 命令说明与相关测试。切换语言/主题/字族或恢复默认时
+  不再弹出“点击保存生效”的顶部提示条（选项高亮即已表达选中状态，仅在保存后显示结果）。
 - **交互式会话管理（OpenCode / Pi 风格）**：新增 `src/mgiaudit/desktop/sessions.py`，会话按当前工作区
   `sessions/ses_*.json`（0600）持久化，包含标题、时间、附件和完整多轮消息；`/api/agent/run` 支持
   `session_id`（首轮自动创建、后续续写），纯问答把历史消息一并传给模型，文件分析把历史对话摘要并入
@@ -90,7 +115,7 @@
 ### Added
 
 - **Rune 原生桌面版**：新增 `rune-desktop/` Rust 工程，基于 `anomalyco/rune`（固定 rev
-  `080b6271e3f0d3e15b2d7c0a718265217a6a8084`，启用 `native-file-dialog`）实现原生 GPU 窗口：
+  `d1bc8097ac0fc9231a1e20c6ba032f9107046232`，启用 `native-file-dialog`/内嵌 `session-view`）实现原生 GPU 窗口：
   侧边栏导航、新建任务/分析、Excel 逐列策略切换、Word/PDF 字段脱敏、还原、文件、审计、设置；
   原生应用通过本地 HTTP API 驱动 Python 守护进程并自动拉起后端；新增 `mgiaudit-rune-desktop`
   启动脚本，`mgiaudit-desktop` 无参数时默认进入 Rune 原生桌面。
