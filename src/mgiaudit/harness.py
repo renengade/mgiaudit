@@ -818,7 +818,10 @@ def _tool_policy_note(harness: dict[str, Any]) -> str:
         "deny": "禁止",
     }
     return (
-        "当前不启用外部工具调用；预留能力策略："
+        "本地读写与 bash 工具仅允许在隔离沙盒工作区（/workspace）内执行："
+        "沙盒使用 bubblewrap 隔离、无网络、隐藏宿主文件系统与密钥；"
+        "OpenCode 原生 read/write/shell 工具保持禁用。"
+        "外部工具能力策略（预留）："
         + "，".join(
             f"{cap['label_zh']}={labels.get(policy.get(cap['id'], 'deny'), '禁止')}"
             for cap in TOOL_CAPABILITIES

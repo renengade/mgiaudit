@@ -29,8 +29,11 @@ Python 守护进程负责，真实模型对话由隔离的 OpenCode agent sideca
 
    也可以在“系统环境变量”或快捷方式中设置 `MGIAUDIT_DESKTOP_URL`。
    WSL2 默认启用 localhost 转发；若无法连接，请在 WSL 中确认端口和防火墙/转发设置。
-3. 真实模型对话需要 OpenCode CLI（后端所在环境中安装 `opencode` v2），或在 mgiaudit
-   设置中配置好 LLM API Key。离线 Mock 模式仍可使用原有本地流程。
+3. 真实模型对话需要 OpenCode CLI（后端所在环境中安装 `opencode` v2+），或在 mgiaudit
+   设置中配置好 LLM API Key。离线 Mock 仅用于测试/离线演示。Agent 的读写与 bash 通过会话沙盒
+   工作区执行：连接 WSL daemon 时请在 WSL 中安装 `bubblewrap`（`sudo apt install bubblewrap`）；
+   若直接使用 Windows 本地 Python 后端，`sandbox_bash` 因缺少 `bwrap` 会 fail-closed 拒绝执行，
+   读取/写入仍仅限会话沙盒工作区。
 
 ### 方式 2：Windows 本地 Python 后端
 

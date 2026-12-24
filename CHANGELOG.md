@@ -11,6 +11,18 @@
 
 ### Added
 
+- **OpenCode 沙盒读写与 bash 工具**：新增 `src/mgiaudit/agent_sandbox.py`，通过本地 MCP 暴露
+  `mgiaudit_sandbox_list` / `mgiaudit_sandbox_read` / `mgiaudit_sandbox_write` / `mgiaudit_sandbox_bash`
+  （`mcp_server.py`、`/api/mcp/tool` 分发）。每个 OpenCode 会话拥有独立工作区
+  `~/.config/mgiaudit-desktop/sandbox/<会话哈希>/workspace/`（沙盒内 `/workspace`），读写仅允许工作区内
+  相对路径，拒绝绝对路径、`..`、符号链接与大小超限；`sandbox_bash` 在 bubblewrap 沙盒中运行
+  `/bin/bash -c`（`--unshare-net/pid/ipc/uts`、只读宿主根 + tmpfs 遮蔽 home/桌面配置/项目/凭据目录、
+  仅 `/workspace` 与私有 `/tmp` 可写、`--clearenv` 最小环境、超时与输出上限、进程组终止），缺少
+  `bwrap` 时 fail-closed 不回退宿主 shell；所有沙盒操作串行执行，删除会话时同步清理工作区。
+- **OpenCode 版本校验与 sidecar 自动更新**：`opencode_bridge` 启动/复用 sidecar 时检查 `/api/info`
+  版本（要求 OpenCode v2+，v1 返回明确的升级错误），把 MCP 工具清单/说明纳入配置指纹与
+  `MGIAUDIT_MCP_REVISION`，工具或提示词变化时自动重启 sidecar；配置与提示词补充沙盒工具约束
+  （OpenCode 原生 read/write/shell 工具保持 deny）。
 - **页面返回与命令跳转返回**：通过 `/` 命令跳转到脱敏、还原、下载或设置页后，主区域标题栏左侧显示
   “返回”按钮，点击或按 `Esc` 会回到原来的对话/输入页，保留当前会话、草稿与输入内容；其他非新建页
   同样可通过返回按钮或 `Esc` 回到新建/对话页。
@@ -36,6 +48,10 @@
 
 ### Changed
 
+- **Agent 核心统一为 OpenCode**：移除 `MGIAUDIT_AGENT_BACKEND=legacy` 开关，桌面端所有真实模型请求一律走
+  OpenCode agent 核心（MCP 工具循环、会话、上下文压缩、权限均由 OpenCode 驱动）；原 Python 单轮流水线仅
+  保留为显式 `mock` 离线测试夹具，不调用模型、不再作为可选后端。会话失效重建与删除时同步清理本地数据集与
+  沙盒工作区；Harness `tool_policy` 说明更新为沙盒工具状态。
 - **Windows 原生桌面构建与标签发布**：新增 `.github/workflows/windows-release.yml`，在
   `windows-latest` 上用 Rust stable 构建 `mgiaudit-rune-desktop.exe`，打包
   `mgiaudit-rune-desktop-windows-x64.zip`（含 `WINDOWS.md`）并在 `v*` tag 时创建 GitHub Release；
@@ -57,8 +73,8 @@
     只留在 Python 守护进程，inspect 返回脱敏 schema/样例/统计，run_code 复用现有 AST 校验/沙箱在脱敏
     执行帧运行 pandas 并本地 vault 还原，只向模型返回脱敏/缩放后的结果预览；最终回答与结果预览在本地
     还原；问题文本先脱敏、原始文件名/路径不进入云端 prompt。
-  - `agent_run` 真实模型路径改走 OpenCode（离线 Mock / `MGIAUDIT_AGENT_BACKEND=legacy` 保留原流水线
-    作为离线/降级路径）：支持多附件数据集、OpenCode 会话 ID 持久化与多轮复用、取消 interrupt、删除
+  - `agent_run` 真实模型路径改走 OpenCode（原 Python 流水线后续仅保留为显式 `mock` 离线测试夹具，
+    `MGIAUDIT_AGENT_BACKEND` 开关已移除）：支持多附件数据集、OpenCode 会话 ID 持久化与多轮复用、取消 interrupt、删除
     会话同步清理；Harness v2 约束/技能/工作区规则作为本地约束块注入；新增 `/api/mcp/tool` 内部端点；
     时间线显示工具调用摘要。新增 `tests/test_opencode_backend.py` 与桥接集成测试。
 - **文件选择器修复（扫描遗漏与路径定位）**：

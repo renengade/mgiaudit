@@ -1429,21 +1429,21 @@ def _conversation_context(
 
 
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
-    """Route real model requests through the OpenCode agent sidecar."""
+    """Run agent requests on the OpenCode agent core.
+
+    Every real-model request goes through the OpenCode sidecar. The only
+    exception is the explicitly offline ``mock`` fixture used by tests/offline
+    demos, which never calls a model and is not a second agent backend.
+    """
     llm_settings = state.settings.get("llm") or {}
-    backend = (
-        str(os.environ.get("MGIAUDIT_AGENT_BACKEND") or "opencode").strip().lower()
-    )
-    if (
-        backend == "legacy"
-        or bool(payload.get("mock"))
-        or bool(llm_settings.get("mock"))
-    ):
-        return _agent_run_legacy(state, payload)
+    if bool(payload.get("mock")) or bool(llm_settings.get("mock")):
+        return _agent_run_offline_mock(state, payload)
     return _agent_run_opencode(state, payload)
 
 
-def _agent_run_legacy(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
+def _agent_run_offline_mock(
+    state: DesktopState, payload: dict[str, Any]
+) -> dict[str, Any]:
     import hashlib
 
     from mgiaudit.agent import analyze as agent_analyze
@@ -1965,6 +1965,12 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         except bridge.OpenCodeError:
             existing = None
         if existing is None:
+            # The OpenCode session expired or was removed: release its local
+            # datasets/sandbox workspace and create a fresh OpenCode session.
+            from mgiaudit import agent_sandbox
+
+            agent_datasets.clear_session(oc_sid)
+            agent_sandbox.clear_session(oc_sid)
             oc_sid = ""
         else:
             reused_oc = True
@@ -2239,7 +2245,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
 
 def mcp_tool_call(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     """Dispatch one MCP tool call from the OpenCode sidecar (local loopback)."""
-    from mgiaudit import agent_datasets
+    from mgiaudit import agent_datasets, agent_sandbox
 
     name = str(payload.get("name") or "").strip()
     short = name[len("mgiaudit_") :] if name.startswith("mgiaudit_") else name
@@ -2262,6 +2268,38 @@ def mcp_tool_call(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any
                 str(arguments.get("code") or ""),
                 session_id=session_id,
                 sheet=arguments.get("sheet"),
+            )
+        elif short == "sandbox_list":
+            result = agent_sandbox.list_files(
+                session_id or "",
+                str(arguments.get("path") or ""),
+                recursive=bool(arguments.get("recursive")),
+            )
+        elif short == "sandbox_read":
+            result = agent_sandbox.read_file(
+                session_id or "",
+                str(arguments.get("path") or ""),
+                offset=int(arguments.get("offset") or 1),
+                limit=int(arguments.get("limit") or 200),
+            )
+        elif short == "sandbox_write":
+            result = agent_sandbox.write_file(
+                session_id or "",
+                str(arguments.get("path") or ""),
+                str(
+                    arguments.get("content")
+                    if arguments.get("content") is not None
+                    else ""
+                ),
+                append=bool(arguments.get("append")),
+            )
+        elif short == "sandbox_bash":
+            result = agent_sandbox.run_bash(
+                session_id or "",
+                str(arguments.get("command") or ""),
+                timeout=float(
+                    arguments.get("timeout") or agent_sandbox.DEFAULT_BASH_TIMEOUT
+                ),
             )
         else:
             return {
@@ -2750,10 +2788,11 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(existing, dict):
                     oc_sid = str(existing.get("opencode_session_id") or "").strip()
                     if oc_sid:
-                        from mgiaudit import agent_datasets
+                        from mgiaudit import agent_datasets, agent_sandbox
                         from mgiaudit.desktop import opencode_bridge as bridge
 
                         agent_datasets.clear_session(oc_sid)
+                        agent_sandbox.clear_session(oc_sid)
                         bridge.delete_if_running(oc_sid)
                 self._json(
                     200,

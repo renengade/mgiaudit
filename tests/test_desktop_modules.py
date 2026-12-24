@@ -1028,11 +1028,13 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
 ):
     import re
 
-    from mgiaudit import agent_datasets
+    from mgiaudit import agent_datasets, agent_sandbox
     from mgiaudit.desktop import opencode_bridge as bridge
 
     base, state, workspace, _home = desktop_server
     state.daemon_info = {"url": base}
+    # Real-model requests always use OpenCode; the old legacy override is gone.
+    monkeypatch.setenv("MGIAUDIT_AGENT_BACKEND", "legacy")
     # Real-model path uses the OpenCode sidecar; the fixture default is mock mode.
     status, _h, raw = _request(
         base,
@@ -1229,6 +1231,8 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
     assert created == ["ses_oc_fake_1"]  # reused existing OpenCode session
     assert "继续总结" in prompts[1]
 
+    agent_sandbox.write_file("ses_oc_fake_1", "out/report.md", "sandbox output")
+    assert agent_sandbox.session_dir("ses_oc_fake_1").exists()
     status, _h, raw = _request(
         base,
         "/api/sessions/delete",
@@ -1238,6 +1242,8 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
     )
     assert status == 200
     assert deleted == ["ses_oc_fake_1"]
+    # Deleting the desktop session also removes its OpenCode sandbox workspace.
+    assert not agent_sandbox.session_dir("ses_oc_fake_1").exists()
     agent_datasets.clear_session("ses_oc_fake_1")
 
 

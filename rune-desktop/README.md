@@ -46,21 +46,30 @@ GPU UI framework (Rust).
   floor, and column-wave reassembly after 2 s idle (max 6 s). Hovering shows the eyes
   peeking from the `D` counter; `Enter`/Space knocks too. The titlebar uses matching flat
   uppercase `MGIAUDIT` blocks.
-- **OpenCode Agent backend (route A)**: non-mock model requests use an isolated `opencode serve`
-  sidecar managed by the Python daemon (`src/mgiaudit/desktop/opencode_bridge.py`; separate HOME/XDG
-  dirs, config, SQLite and random port/password under `~/.config/mgiaudit-desktop/opencode/`, requires
-  `opencode` v2 CLI or `MGIAUDIT_OPENCODE_BIN`). It defines a dedicated primary agent `mgiaudit` with
-  permission rules that deny `*` and allow only `mgiaudit_*` MCP tools (no read/edit/shell/web/subagent
-  tools). The local MCP server (`src/mgiaudit/mcp_server.py`, `codemode: false`) exposes
-  `list_datasets`, `inspect_dataset` and `run_code`; the daemon (`src/mgiaudit/agent_datasets.py`) keeps
-  raw files local, returns only masked schema/samples and masked/scaled result previews to the model,
-  runs model-written pandas code in the existing validator/sandbox on the masked frame, restores results
-  locally via the vault, scrubs questions/filenames before sending, and restores tokens in the final
-  answer. mgiaudit sessions persist `opencode_session_id`, reuse OpenCode multi-turn context, interrupt
-  OpenCode on cancel, and delete the remote session/datasets with the local session. Harness v2 is sent
-  as a local constraint block in each prompt. Offline mock mode or `MGIAUDIT_AGENT_BACKEND=legacy` keeps
-  the previous single-turn Python pipeline. The timeline also shows a compact tool summary
-  (`Tools: mgiaudit_run_code ×n`).
+- **OpenCode Agent core (route A)**: this is the only real agent backend; all non-mock model
+  requests use an isolated `opencode serve` sidecar managed by the Python daemon
+  (`src/mgiaudit/desktop/opencode_bridge.py`; separate HOME/XDG dirs, config, SQLite and random
+  port/password under `~/.config/mgiaudit-desktop/opencode/`, requires `opencode` v2+ CLI or
+  `MGIAUDIT_OPENCODE_BIN`). Startup validates the OpenCode major version (v1 is rejected with an
+  upgrade message), and upgrades follow OpenCode releases; MCP catalog changes are part of the
+  config fingerprint so the sidecar restarts to pick up new tools. It defines a dedicated primary
+  agent `mgiaudit` with permission rules that deny `*` and allow only `mgiaudit_*` MCP tools (no
+  native read/edit/shell/web/subagent tools). The local MCP server (`src/mgiaudit/mcp_server.py`,
+  `codemode: false`) exposes `list_datasets`, `inspect_dataset`, `run_code`, and the sandbox tools
+  `sandbox_list`, `sandbox_read`, `sandbox_write`, `sandbox_bash`; the daemon
+  (`src/mgiaudit/agent_datasets.py`) keeps raw files local, returns only masked schema/samples and
+  masked/scaled result previews to the model, runs model-written pandas code in the existing
+  validator/sandbox on the masked frame, restores results locally via the vault, scrubs
+  questions/filenames before sending, and restores tokens in the final answer. All read/write/bash
+  operations are limited to a per-OpenCode-session sandbox workspace (`/workspace`): relative paths
+  only, no traversal/symlink escape, and `sandbox_bash` runs in bubblewrap (`--unshare-net/pid/ipc/
+  uts`, read-only host root with home/config/project/credentials masked, only `/workspace` and a
+  private `/tmp` writable, clean environment, timeout and output cap); missing `bwrap` fails closed.
+  mgiaudit sessions persist `opencode_session_id`, reuse OpenCode multi-turn context, interrupt
+  OpenCode on cancel, and delete the remote session/datasets/sandbox workspace with the local
+  session. Harness v2 is sent as a local constraint block in each prompt. Only an explicitly
+  offline `mock` fixture (tests/offline demos only, no model call) uses the old deterministic
+  Python path. The timeline also shows a compact tool summary (`Tools: mgiaudit_sandbox_bash ×n`).
 - Interactive sessions (OpenCode Rune session-view + `src/session_runtime.rs`): each send creates or
   continues a persisted session under the workspace `sessions/` directory (`/api/agent/run` accepts
   `session_id`; `/api/sessions`, `/api/sessions/<id>`, `/api/sessions/delete`). The sidebar lists sessions
@@ -88,8 +97,9 @@ GPU UI framework (Rust).
     Audit review / Concise / Custom); editing a bundled field marks it overridden. Fields: reply language,
     answer style, file policy, citations (Off / Recommended / Required), general knowledge (Strict /
     Hybrid / Open), history messages 0–40 (0=none), history char budget 2000–80000, custom instructions
-    (max 2000 chars), plus a reserved `tool_policy` (read_workspace/local_compute/write_downloads/network/
-    shell allow/ask/deny). The Python backend resolves global `settings.json.harness` → workspace
+    (max 2000 chars), plus `tool_policy` (read_workspace/local_compute/write_downloads/network/shell
+    allow/ask/deny) shown/injected as constraints while actual file/bash operations are always confined
+    to the bubblewrap-backed `mgiaudit_sandbox_*` workspace tools. The Python backend resolves global `settings.json.harness` → workspace
     `.mgiaudit/harness.json` → session override → request `harness_override`, loads `.mgiaudit/AGENTS.md`
     or `HARNESS.md`, composes QA and file prompts with fixed precedence, enforces `file_policy=required`
     and validates required citations (`【依据：工作表=…；列=…】`). Workspace skills

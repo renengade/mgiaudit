@@ -28,7 +28,10 @@ Rust，`rune` 依赖固定在 `d1bc8097`，与 OpenCode Rune 对齐）构建，�
 `session-view` / `opencode-kit` 会话时间线组件（rev `015fd913`）；真实模型对话由隔离的 OpenCode
 server sidecar + 专用 `mgiaudit` agent/MCP 工具执行多步分析，本地 Python 守护进程负责脱敏 / vault /
 OCR / 审计 / 会话存储与结果还原。首次启动会自动拉起守护进程；真实 Agent 模式还需要系统已安装
-OpenCode v2 CLI（`opencode`）；构建原生端时需要 cargo 拉取上述 git 依赖。
+OpenCode v2+ CLI（`opencode`，`MGIAUDIT_OPENCODE_BIN` 可指定路径）；Agent 的文件读写与 bash
+走会话级沙盒工作区，`sandbox_bash` 需要 bubblewrap（Debian/Ubuntu: `sudo apt install bubblewrap`，
+缺失时拒绝执行而不是回退宿主 shell；Windows 原生后端请连接 WSL 中的 daemon 以获得完整沙盒能力）；
+构建原生端时需要 cargo 拉取上述 git 依赖。
 
 ```bash
 # 首次会自动构建原生 Rune 可执行文件（依赖 Rust 工具链；Linux/WSL 需 libxkbcommon0 libwayland-client0）
@@ -65,24 +68,35 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
   进度卡片取消；取消或失败会把问题放回输入框（失败时撤回历史项），切换会话保存/恢复各自的未发送草稿。
   结果预览、脱敏副本、错误提示、provider 元信息、工具调用摘要（`工具：mgiaudit_run_code ×n`）与
   Harness 摘要转为 Markdown 渲染在回复中。
-- **OpenCode Agent 后端（方案 A）**：真实模型请求（非离线 Mock）由 Python 守护进程启动/复用隔离的
+- **OpenCode Agent 核心（唯一 Agent 后端）**：所有真实模型请求均由 Python 守护进程启动/复用隔离的
   `opencode serve` sidecar（独立 `HOME`/XDG/配置/SQLite/随机端口/密码，位于
-  `~/.config/mgiaudit-desktop/opencode/`；需要已安装 OpenCode v2 CLI，或设置 `MGIAUDIT_OPENCODE_BIN`），
-  并使用专用 primary agent `mgiaudit`：
-  - agent 权限先 `*` deny，再只允许 `mgiaudit_*` 工具；不开放 read/edit/shell/write/web/subagent 等
-    通用工具，系统提示要求仅通过 mgiaudit 工具访问数据。
-  - mgiaudit 以本地 MCP stdio 服务（`src/mgiaudit/mcp_server.py`，`codemode: false`，legacy protocol）暴露
-    `list_datasets` / `inspect_dataset` / `run_code`（OpenCode 侧命名为 `mgiaudit_list_datasets` /
-    `mgiaudit_inspect_dataset` / `mgiaudit_run_code`）；原始文件始终留在 Python 守护进程内。
+  `~/.config/mgiaudit-desktop/opencode/`；需要已安装 OpenCode v2+ CLI，或设置 `MGIAUDIT_OPENCODE_BIN`），
+  项目不再保留其他 Agent 后端或 `MGIAUDIT_AGENT_BACKEND` 切换开关。启动时通过 `/api/info` 校验
+  OpenCode 版本（v2+；v1 会给出明确升级错误），后续升级随 `opencode` 发布跟进；MCP 工具清单或提示词
+  变化会改变配置指纹，自动重启 sidecar 以加载新工具。使用专用 primary agent `mgiaudit`：
+  - agent 权限先 `*` deny，再只允许 `mgiaudit_*` 工具；不开放 OpenCode 原生 read/edit/shell/write/
+    webfetch/websearch/subagent 等工具，所有能力只通过 mgiaudit 的 MCP 工具提供。
+  - mgiaudit 以本地 MCP stdio 服务（`src/mgiaudit/mcp_server.py`，`codemode: false`，legacy protocol）暴露：
+    - 数据工具：`list_datasets` / `inspect_dataset` / `run_code`（OpenCode 侧为 `mgiaudit_list_datasets` /
+      `mgiaudit_inspect_dataset` / `mgiaudit_run_code`）；原始上传文件始终留在 Python 守护进程内。
+    - **沙盒工具（唯一的读写与 bash 入口）**：`sandbox_list` / `sandbox_read` / `sandbox_write` /
+      `sandbox_bash`（OpenCode 侧为 `mgiaudit_sandbox_*`）。每个 OpenCode 会话拥有独立的沙盒工作区
+      `~/.config/mgiaudit-desktop/sandbox/<会话哈希>/workspace/`（沙盒内挂载为 `/workspace`）：
+      读写工具只接受 `/workspace` 内相对路径，拒绝绝对路径、`..` 穿越与符号链接逃逸；
+      `sandbox_bash` 通过 bubblewrap 运行 `/bin/bash -c`：`--unshare-net/pid/ipc/uts`、只读宿主根、
+      用 tmpfs 遮蔽 home/桌面配置/项目目录/凭据目录（仅 `/workspace` 与私有 `/tmp` 可写）、
+      `--clearenv` 最小环境、超时（默认 60s，最大 300s）与输出上限；**未找到 `bwrap` 时直接拒绝执行
+      （fail closed），不会回退到宿主 shell**。所有沙盒操作串行执行并在删除 mgiaudit 会话时清理工作区。
   - 上传文件在本地准备为脱敏数据集（`src/mgiaudit/agent_datasets.py`）：`inspect_dataset` 只返回脱敏
     schema/样例/统计；`run_code` 用现有 AST 校验/沙箱在脱敏执行帧上运行 pandas 代码、按 vault 本地还原结果表，
     只把脱敏/缩放后的结果预览返回给模型；最终回答与结果预览在本地还原 Token/数值后展示，原文件名/路径、
     原始手机号/姓名等不会进入云端 prompt（问题文本也会先经过脱敏 `scrub_text`）。
   - 会话映射：mgiaudit 会话保存 `opencode_session_id` 并复用 OpenCode 多轮上下文；取消时调用 OpenCode
-    interrupt；删除会话同步清理 OpenCode 会话与数据集；超时/无 API Key 时会给出明确错误。
+    interrupt；OpenCode 会话失效时自动重建并清理旧数据集/沙盒；删除会话同步清理 OpenCode 会话、数据集与
+    沙盒工作区；超时/无 API Key 时会给出明确错误。
   - Harness v2（预设/语言/风格/文件策略/引用/工作区规则/技能/自定义指令）作为每个请求的本地约束块注入
-    OpenCode prompt；OpenCode 自身负责多步工具循环、上下文与 compaction；离线 Mock 或
-    `MGIAUDIT_AGENT_BACKEND=legacy` 仍走原 Python 单轮流水线（便于离线测试/降级）。
+    OpenCode prompt；OpenCode 自身负责多步工具循环、上下文与 compaction。仅在显式 `mock` 离线模式下保留
+    不调用模型的 Python 确定性流程作为测试夹具（不是第二种 Agent 后端，真实请求不会走该路径）。
 - **脱敏**：Excel 逐列策略循环切换与生成；Word/PDF 字段级脱敏（候选字段、Token/▇ 打码切换、扫描版自动 OCR）。
   选择文件后进入脱敏工作流时显示进度卡片（旋转进度环、当前阶段、已用时），支持**暂停/继续**与**取消**。
 - **还原**：历史记录一键还原本机 vault；也可点击“浏览文件…”选择其他经过筛选/汇总/透视处理的
@@ -129,7 +143,9 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
       `summary-report`（汇总汇报）/ `field-check`（字段口径确认），工作区 `.mgiaudit/skills/*.md`
       （含 frontmatter `id/name/description/triggers`）可扩展；输入框用 `/skill <id> <问题>` 或请求
       `skills` 列表启用，不常驻 system prompt；
-    - 预留 `tool_policy`（读取工作区/本地计算/下载写入/网络/Shell 的 allow/ask/deny，当前不启用外部工具）；
+    - `tool_policy`（读取工作区/本地计算/下载写入/网络/Shell 的 allow/ask/deny）当前用于展示与提示词约束；
+      所有实际文件读写与 bash 已统一收口到受 bubblewrap 隔离的 `mgiaudit_sandbox_*` 工具
+      （仅当前会话 `/workspace` 内，无网络、无宿主访问），OpenCode 原生通用工具保持 deny；
       新增 `GET /api/harness/schema|preview|export`、`POST /api/harness/import`、`GET /api/skills`、
       `PUT /api/sessions/<id>/harness`、`POST /api/sessions/compact`；设置页 Harness 卡片显示后端解析的生效
       来源/工作区规则/覆盖字段/配置提示/工具策略与“提示词预览”弹窗（`/api/harness/preview`），并显示预设
@@ -290,7 +306,8 @@ mgiaudit/
 ├── rune-desktop/        # Rune 原生桌面（Rust，Everforest 主题 + Windows 风格标题栏）
 ├── mgiaudit-rune-desktop # 原生桌面启动脚本（后台启动，可关闭终端）
 ├── src/mgiaudit/        # Python 包：cli / main / agent / masker / mask_flow / risk
-│                        #   executor(+worker) / llm_client / vault_tool / desktop(后端守护进程)
+│                        #   executor(+worker) / agent_datasets / agent_sandbox / mcp_server /
+│                        #   harness / llm_client / vault_tool / desktop(后端守护进程)
 ├── rules.py             # 业务规则（用户编辑，LLM 只见签名）
 ├── config.yaml          # 全局 + 按sheet 脱敏/参数/执行配置
 ├── mgiaudit             # CLI 启动脚本

@@ -42,15 +42,54 @@ class OpenCodeSessionMissing(OpenCodeError):
 
 AGENT_SYSTEM_PROMPT = """\
 你是 mgiaudit 本地的隐私安全数据分析助手。所有原始文件由 mgiaudit 本地守护进程管理，
-你无法直接读取本机文件；你只能调用名称以 mgiaudit_ 开头的工具。
+你无法直接读取宿主文件系统；你只能调用名称以 mgiaudit_ 开头的工具。
 
 工作约束：
 1. 需要查看数据时先调用 mgiaudit_list_datasets / mgiaudit_inspect_dataset，只依据工具返回的脱敏结构、样例与统计。
 2. 需要计算、筛选、聚合时调用 mgiaudit_run_code，在本地数据上执行 pandas 代码（最终结果赋给 result；聚合包含“记录数”列）。
 3. 工具只返回脱敏/缩放后的结果预览；严禁编造原始值、列名或结论，也不要要求工具返回原值。
-4. 最终回答展示前会在本地按 vault 还原 Token；不要尝试猜测或反推原始值。
-5. 必须遵守用户消息中提供的 Harness 约束（语言/风格/文件策略/引用依据/工作区规则/技能）。
+4. 所有文件读写与 bash 命令只能通过 mgiaudit_sandbox_list / mgiaudit_sandbox_read /
+   mgiaudit_sandbox_write / mgiaudit_sandbox_bash 在本次会话的隔离沙盒工作区
+   （/workspace）中完成；沙盒无网络、不可见宿主文件系统/密钥/原始上传，仅 /workspace
+   与私有 /tmp 可写。不要尝试访问宿主机其他路径，也不要要求用户提供宿主路径。
+5. 最终回答展示前会在本地按 vault 还原 Token；不要尝试猜测或反推原始值。
+6. 必须遵守用户消息中提供的 Harness 约束（语言/风格/文件策略/引用依据/工作区规则/技能）。
 """
+
+# mgiaudit integrates with the OpenCode v2 HTTP API and v2 configuration schema.
+# We intentionally do not pin an upper version: upgrades follow `opencode`
+# releases, and older v1 servers are rejected with an actionable error.
+MIN_OPENCODE_MAJOR = 2
+
+
+def parse_opencode_version(value: Any) -> int | None:
+    """Return the semantic major version from strings like ``2.6.7``/``v2.6.7``."""
+    text = str(value or "").strip().lstrip("vV")
+    if not text:
+        return None
+    head = text.split(".", 1)[0].split("-", 1)[0].strip()
+    return int(head) if head.isdigit() else None
+
+
+def version_supported(value: Any, *, min_major: int = MIN_OPENCODE_MAJOR) -> bool:
+    major = parse_opencode_version(value)
+    return major is not None and major >= min_major
+
+
+def _mcp_revision() -> str:
+    """Fingerprint the local MCP tool catalog so the sidecar restarts when it changes."""
+    from mgiaudit import __version__, mcp_server
+
+    payload = json.dumps(
+        {
+            "version": __version__,
+            "tools": mcp_server.TOOLS,
+            "instructions": mcp_server.INSTRUCTIONS,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _base_dir() -> Path:
@@ -120,6 +159,7 @@ def build_config(
     root = str(_project_root())
     mcp_env = {
         "MGIAUDIT_DAEMON_URL": daemon_url,
+        "MGIAUDIT_MCP_REVISION": _mcp_revision(),
         "PYTHONPATH": root
         + (
             os.pathsep + os.environ["PYTHONPATH"]
@@ -252,12 +292,19 @@ def _request(
         raise OpenCodeError(f"OpenCode 连接失败：{exc.reason}") from exc
 
 
-def _healthy(base: str, password: str) -> bool:
+def _server_info(base: str, password: str) -> dict[str, Any] | None:
     try:
         info = _request(base, password, "GET", "/api/info", timeout=2.0)
-        return isinstance(info, dict) and bool(info.get("version"))
     except Exception:  # noqa: BLE001
-        return False
+        return None
+    if isinstance(info, dict) and info.get("version"):
+        return info
+    return None
+
+
+def _healthy(base: str, password: str) -> bool:
+    info = _server_info(base, password)
+    return bool(info and version_supported(info.get("version")))
 
 
 def _pid_alive(pid: int) -> bool:
@@ -330,12 +377,14 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
             if old.get("config_hash") == config_hash and _pid_alive(old_pid):
                 base = str(old.get("url") or "")
                 password = str(old.get("password") or "")
-                if base and password and _healthy(base, password):
+                info = _server_info(base, password) if base and password else None
+                if info and version_supported(info.get("version")):
                     _RUNTIME = {
                         "base": base,
                         "password": password,
                         "pid": old_pid,
                         "config_hash": config_hash,
+                        "version": str(info.get("version") or ""),
                     }
                     return _RUNTIME
             _terminate_pid(old_pid)
@@ -401,6 +450,8 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
             log_handle.close()
         base = f"http://127.0.0.1:{port}"
         password = ""
+        server_version = ""
+        unsupported_version = ""
         deadline = time.time() + 20.0
         while time.time() < deadline:
             if proc.poll() is not None:
@@ -412,9 +463,28 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
             matches = _PASSWORD_RE.findall(text)
             if matches:
                 password = matches[-1]
-                if _healthy(base, password):
+                info = _server_info(base, password)
+                if info is not None:
+                    version = str(info.get("version") or "")
+                    if version_supported(version):
+                        server_version = version
+                        break
+                    unsupported_version = version or "unknown"
                     break
             time.sleep(0.15)
+        if unsupported_version:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise OpenCodeError(
+                f"OpenCode 版本 v{unsupported_version} 不受支持：mgiaudit 基于 OpenCode "
+                f"v{MIN_OPENCODE_MAJOR}+ 的 HTTP/MCP API，请升级 `opencode` 后重试。"
+            )
         if not password or not _healthy(base, password):
             try:
                 proc.terminate()
@@ -435,6 +505,7 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
             "password": password,
             "pid": int(proc.pid),
             "config_hash": config_hash,
+            "version": server_version,
         }
         _write_private(
             state_path,
@@ -444,6 +515,7 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
                     "url": base,
                     "password": password,
                     "config_hash": config_hash,
+                    "version": server_version,
                     "started_at": time.time(),
                 },
                 ensure_ascii=False,
@@ -658,7 +730,9 @@ def extract_turn(
                 state = part.get("state") if isinstance(part.get("state"), dict) else {}
                 raw_name = str(part.get("name") or "")
                 name = "".join(
-                    ch for ch in raw_name if ch.isprintable() and ch not in "\u2066\u2069\u200e\u200f"
+                    ch
+                    for ch in raw_name
+                    if ch.isprintable() and ch not in "\u2066\u2069\u200e\u200f"
                 ).strip()
                 tools.append(
                     {

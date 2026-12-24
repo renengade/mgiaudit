@@ -69,13 +69,108 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "sandbox_list",
+        "description": (
+            "List files in this conversation's isolated sandbox workspace (mounted at "
+            "/workspace inside sandbox_bash). Paths are relative to /workspace and cannot "
+            "escape it. Use this to inspect notes, scripts or documents you created."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative directory, default root.",
+                },
+                "recursive": {
+                    "type": "boolean",
+                    "description": "List subdirectories recursively.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sandbox_read",
+        "description": (
+            "Read a UTF-8 text file from the sandbox workspace (same isolated /workspace as "
+            "sandbox_bash). Returns line-numbered content. Only text files inside /workspace "
+            "are accessible; host files, raw uploads and secrets are hidden."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative file path inside /workspace.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based first line.",
+                },
+                "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sandbox_write",
+        "description": (
+            "Create or overwrite a UTF-8 text file inside the sandbox workspace (mounted at "
+            "/workspace inside sandbox_bash). Creates parent directories as needed. Use this "
+            "to write reports, notes, scripts or data files for later sandbox_bash processing."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative file path inside /workspace.",
+                },
+                "content": {"type": "string"},
+                "append": {
+                    "type": "boolean",
+                    "description": "Append instead of overwrite.",
+                },
+            },
+            "required": ["path", "content"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sandbox_bash",
+        "description": (
+            "Run a bash command in a bubblewrap sandbox. The working directory /workspace is "
+            "this conversation's sandbox workspace (the only persistent writable directory; "
+            "/tmp is private scratch). The host filesystem is read-only with home, desktop "
+            "config, project data and credentials masked, network is disabled, environment is "
+            "minimal, and a timeout/output limit applies. Fails if bubblewrap is unavailable."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout": {"type": "number", "minimum": 1, "maximum": 300},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 INSTRUCTIONS = """\
-mgiaudit local data tools. Raw files are managed by the mgiaudit daemon and are never \
-directly readable by you. Use mgiaudit_inspect_dataset to see masked schemas/samples and \
-mgiaudit_run_code to run pandas code locally; results you receive are masked/scaled and \
-are restored locally for the user. Never invent raw values or claim columns that do not exist.
+mgiaudit local data and sandbox tools. Raw uploads are managed by the mgiaudit daemon \
+and are never directly readable by you. Use mgiaudit_list_datasets / \
+mgiaudit_inspect_dataset to see masked schemas/samples and mgiaudit_run_code to run \
+pandas code locally on masked frames; results are restored locally for the user. \
+All file reading/writing and bash execution is only available through the \
+mgiaudit_sandbox_* tools, which operate solely inside this conversation's isolated \
+sandbox workspace (/workspace). The sandbox has no host file access, no network and no \
+secrets; native read/write/shell tools are disabled. Never invent raw values or claim \
+columns/files that do not exist.
 """
 
 
