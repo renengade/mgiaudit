@@ -1257,7 +1257,7 @@ impl State {
             return;
         }
         if !dir.is_dir() {
-            picker.error = Some(format!("目录不存在：{}", dir.display()));
+            picker.error = Some(format!("目录不存在：{}", windows_display_path(&dir)));
             return;
         }
         match read_picker_entries(&dir, picker.purpose) {
@@ -3045,9 +3045,9 @@ impl State {
                         self.begin_upload_task(path);
                     } else {
                         self.error = Some(if ui_language_en() {
-                        format!("File not found: {}", path.display())
+                        format!("File not found: {}", windows_display_path(&path))
                     } else {
-                        format!("文件不存在：{}", path.display())
+                        format!("文件不存在：{}", windows_display_path(&path))
                     });
                     }
                 } else if matches!(ext.as_str(), "docx" | "pdf") {
@@ -4891,7 +4891,7 @@ fn page_task(s: &State, o: Pal) -> El {
             format!(
                 "{} · {}",
                 tr("@ 当前目录文件", "@ files in"),
-                s.recent_dir.display()
+                windows_display_path(&s.recent_dir)
             )
         } else {
             tr("/ 可用命令", "/ commands").to_owned()
@@ -6671,7 +6671,11 @@ fn page_files(s: &State, o: Pal) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(icon(&ic::FOLDER, 13.0).color(o.faint))
-                .child(text(ws.to_owned()).font(f_small()).color(o.faint)),
+                .child(
+                    text(windows_display_path(Path::new(ws)))
+                        .font(f_small())
+                        .color(o.faint),
+                ),
         );
     }
     panel = panel.child(hairline("files-rule", o.border_weak));
@@ -9085,7 +9089,11 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         .gap(8.0)
         .center_y()
         .child(
-            text(format!("{}: {}", tr("当前目录", "Current folder"), cwd.display()))
+            text(format!(
+                "{}: {}",
+                tr("当前目录", "Current folder"),
+                windows_display_path(&cwd)
+            ))
                 .font(f_small())
                 .color(o.faint)
                 .grow(1.0)
