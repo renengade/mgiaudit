@@ -109,7 +109,11 @@ GPU UI framework (Rust).
   Base URL, model, API key and thinking effort (Default / Minimal / Low / Medium / High, sent as
   `reasoning_effort` only when set). The log page shows only mask/restore metadata (no separate task
   records/audit split; `/api/audit` returns mask/restore events only). The settings entry is pinned at the
-  bottom of the sidebar; the main sidebar keeps only 新建 / 脱敏 / 还原.
+  bottom of the sidebar; the main sidebar keeps only 新建 / 脱敏 / 还原. After navigating from the
+  composer with a `/` command (Mask / Restore / Downloads / Settings), use the header “返回” button or
+  `Esc` to return to the previous conversation and keep its draft. Sessions are archived first from the
+  session list; archived sessions live in a collapsed “已归档” section where they can be restored or
+  permanently deleted via a confirmation dialog (`POST /api/sessions/archive`).
 - The workspace line under the composer is clickable and opens the folder picker to switch the
   working directory directly (saving via `/api/settings` and refreshing sessions/files).
 - The task composer no longer requires a data file: sending a question with no attached/`@` file

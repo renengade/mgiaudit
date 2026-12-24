@@ -361,9 +361,7 @@ def _resolved_harness_payload(resolved: dict[str, Any]) -> dict[str, Any]:
         "workspace_instructions_sources": list(
             resolved.get("workspace_instructions_sources") or []
         ),
-        "workspace_instructions_loaded": bool(
-            resolved.get("workspace_instructions")
-        ),
+        "workspace_instructions_loaded": bool(resolved.get("workspace_instructions")),
     }
 
 
@@ -603,7 +601,9 @@ def reveal_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
             )
             return {"ok": True, "opened": True, "path": str(path)}
         try:
-            is_wsl = "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
+            is_wsl = (
+                "microsoft" in Path("/proc/version").read_text(encoding="utf-8").lower()
+            )
         except OSError:
             is_wsl = False
         explorer = shutil.which("explorer.exe")
@@ -639,7 +639,10 @@ def reveal_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
                 **popen_session_kwargs(),
             )
             return {"ok": True, "opened": True, "path": str(path)}
-        return {"ok": False, "error": "未找到可用的文件管理器（xdg-open / explorer.exe）。"}
+        return {
+            "ok": False,
+            "error": "未找到可用的文件管理器（xdg-open / explorer.exe）。",
+        }
     except OSError as exc:
         return {"ok": False, "error": f"打开文件位置失败：{exc}"}
 
@@ -653,7 +656,9 @@ def delete_workspace_file(state: DesktopState, rel: str) -> dict[str, Any]:
     return {"ok": True, "path": rel, "name": path.name}
 
 
-def rename_workspace_file(state: DesktopState, rel: str, new_name: str) -> dict[str, Any]:
+def rename_workspace_file(
+    state: DesktopState, rel: str, new_name: str
+) -> dict[str, Any]:
     path = _managed_workspace_path(state, rel)
     raw = str(new_name or "").strip()
     if not raw:
@@ -665,7 +670,7 @@ def rename_workspace_file(state: DesktopState, rel: str, new_name: str) -> dict[
         or any(ord(ch) < 32 for ch in raw)
         or any(ch in raw for ch in '<>:"|?*')
     ):
-        raise svc.GuiError("文件名包含非法字符（/ \\ : * ? \" < > |）。")
+        raise svc.GuiError('文件名包含非法字符（/ \\ : * ? " < > |）。')
     # Keep the original extension when the user only types a new base name.
     if path.suffix and not Path(raw).suffix:
         raw = raw + path.suffix
@@ -1264,21 +1269,21 @@ def test_llm_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str,
     from mgiaudit.llm_client import LLMError, test_llm_connection
 
     llm = dict(state.settings.get("llm") or {})
-    base_url = str(
-        payload.get("base_url")
-        if payload.get("base_url") is not None
-        else (llm.get("base_url") or "")
-    ).strip().rstrip("/")
+    base_url = (
+        str(
+            payload.get("base_url")
+            if payload.get("base_url") is not None
+            else (llm.get("base_url") or "")
+        )
+        .strip()
+        .rstrip("/")
+    )
     model = str(
         payload.get("model")
         if payload.get("model") is not None
         else (llm.get("model") or "")
     ).strip()
-    mock = (
-        bool(payload.get("mock"))
-        if "mock" in payload
-        else bool(llm.get("mock"))
-    )
+    mock = bool(payload.get("mock")) if "mock" in payload else bool(llm.get("mock"))
     if not base_url:
         return {"ok": False, "message": "请填写 Base URL。"}
     if not model:
@@ -1289,9 +1294,10 @@ def test_llm_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str,
             "message": "离线 Mock 模式：无需访问外部 API，测试通过。",
             "mock": True,
         }
-    api_key = str(payload.get("api_key") or "").strip() or str(
-        llm.get("api_key") or ""
-    ).strip()
+    api_key = (
+        str(payload.get("api_key") or "").strip()
+        or str(llm.get("api_key") or "").strip()
+    )
     if not api_key:
         return {"ok": False, "message": "请填写 API Key。"}
     try:
@@ -1347,7 +1353,9 @@ def _build_agent_llm(
             "尚未配置 LLM API Key：请在“设置 → API 连接”中填写，或启用离线 Mock 模式。"
         )
     client = OpenAICompatLLM(
-        base_url=str(llm.get("base_url") or "https://opencode.ai/inference/go/openai/v1"),
+        base_url=str(
+            llm.get("base_url") or "https://opencode.ai/inference/go/openai/v1"
+        ),
         api_key=api_key,
         model=str(llm.get("model") or "deepseek-v4.1-flash"),
         temperature=float(llm.get("temperature", 0.2)),
@@ -1423,7 +1431,9 @@ def _conversation_context(
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     """Route real model requests through the OpenCode agent sidecar."""
     llm_settings = state.settings.get("llm") or {}
-    backend = str(os.environ.get("MGIAUDIT_AGENT_BACKEND") or "opencode").strip().lower()
+    backend = (
+        str(os.environ.get("MGIAUDIT_AGENT_BACKEND") or "opencode").strip().lower()
+    )
     if (
         backend == "legacy"
         or bool(payload.get("mock"))
@@ -1579,6 +1589,7 @@ def _agent_run_legacy(state: DesktopState, payload: dict[str, Any]) -> dict[str,
             )
             if current is None:
                 current = session
+            current["archived_at"] = None
             current["files"] = file_entries
             if not current.get("messages"):
                 current["title"] = desktop_sessions.make_title(question)
@@ -1592,8 +1603,7 @@ def _agent_run_legacy(state: DesktopState, payload: dict[str, Any]) -> dict[str,
         llm, mode, provider = _build_agent_llm(state, payload)
         cfg["llm"]["mode"] = mode
         model_name = str(
-            llm_settings.get("model")
-            or ("MockLLM" if provider == "mock" else "")
+            llm_settings.get("model") or ("MockLLM" if provider == "mock" else "")
         )
         selected_messages, history_stats = select_history(
             active_history,
@@ -1629,7 +1639,9 @@ def _agent_run_legacy(state: DesktopState, payload: dict[str, Any]) -> dict[str,
         harness_snap = _snapshot(
             model_name,
             context=context_stats,
-            prompt_sha256=hashlib.sha256(system_content.encode("utf-8")).hexdigest()[:16],
+            prompt_sha256=hashlib.sha256(system_content.encode("utf-8")).hexdigest()[
+                :16
+            ],
         )
         desktop_jobs.set_stage("正在生成回答…")
         desktop_jobs.checkpoint()
@@ -1850,6 +1862,7 @@ def _agent_run_legacy(state: DesktopState, payload: dict[str, Any]) -> dict[str,
             "harness": harness_snap,
         }
 
+
 def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     import hashlib
     from datetime import datetime
@@ -1928,11 +1941,15 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     llm_settings = state.settings.get("llm") or {}
     daemon_url = str(state.daemon_info.get("url") or "").strip().rstrip("/")
     if not daemon_url:
-        daemon_url = str(
-            os.environ.get("MGIAUDIT_DESKTOP_URL")
-            or os.environ.get("MGIAUDIT_DAEMON_URL")
-            or ""
-        ).strip().rstrip("/")
+        daemon_url = (
+            str(
+                os.environ.get("MGIAUDIT_DESKTOP_URL")
+                or os.environ.get("MGIAUDIT_DAEMON_URL")
+                or ""
+            )
+            .strip()
+            .rstrip("/")
+        )
     if not daemon_url:
         raise svc.GuiError("无法确定 mgiaudit 本地服务地址，OpenCode agent 不可用。")
     try:
@@ -2022,9 +2039,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     if not reused_oc and history:
         summary = compact_session_summary(history, max_items=8, max_chars=1200)
         if summary.get("text"):
-            prompt_parts.append(
-                "【历史会话主题（本地摘要）】\n" + str(summary["text"])
-            )
+            prompt_parts.append("【历史会话主题（本地摘要）】\n" + str(summary["text"]))
     prompt_parts.append("【用户问题】\n" + safe_question)
     prompt_text = "\n\n".join(prompt_parts)
 
@@ -2034,9 +2049,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         float(llm_settings.get("timeout") or 120.0) * 4.0,
     )
     desktop_jobs.set_stage(
-        "正在由 OpenCode agent 分析…"
-        if datasets
-        else "正在由 OpenCode agent 生成回答…"
+        "正在由 OpenCode agent 分析…" if datasets else "正在由 OpenCode agent 生成回答…"
     )
     desktop_jobs.checkpoint()
     prompt_id = ""
@@ -2201,12 +2214,11 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     assistant_message["created_at"] = now
     with state.lock:
         current = (
-            desktop_sessions.load_session(state, session["id"])
-            if session_id
-            else None
+            desktop_sessions.load_session(state, session["id"]) if session_id else None
         )
         if current is None:
             current = session
+        current["archived_at"] = None
         current["opencode_session_id"] = oc_sid
         current["files"] = file_entries
         if not current.get("messages"):
@@ -2679,7 +2691,11 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/harness/import":
                 payload = self._read_json()
-                harness = payload.get("harness") if isinstance(payload.get("harness"), dict) else payload
+                harness = (
+                    payload.get("harness")
+                    if isinstance(payload.get("harness"), dict)
+                    else payload
+                )
                 if not isinstance(harness, dict):
                     raise svc.GuiError("缺少 Harness 配置。")
                 self._json(
@@ -2701,6 +2717,27 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                         "id": sid,
                         "session": detail,
                         "compacted": detail.get("compacted_summary"),
+                    },
+                )
+                return
+            if path == "/api/sessions/archive":
+                payload = self._read_json()
+                sid = str(payload.get("id") or "").strip()
+                archived = payload.get("archived", True)
+                if not isinstance(archived, bool):
+                    raise svc.GuiError("archived 参数必须为布尔值。")
+                detail = desktop_sessions.archive_session(state, sid, archived)
+                if detail is None:
+                    self._error(404, "会话不存在或已被删除。")
+                    return
+                self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "id": sid,
+                        "archived": bool(detail.get("archived_at")),
+                        "session": detail,
+                        "sessions": desktop_sessions.list_sessions(state),
                     },
                 )
                 return

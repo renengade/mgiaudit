@@ -854,7 +854,9 @@ def test_agent_harness_settings_policy_and_snapshot(desktop_server):
     assert result["harness"]["preset"] == "data_analyst"
     assert result["harness"]["file_policy"] == "optional"
     assert result["session"]["messages"][-1]["harness"]["preset"] == "data_analyst"
-    assert result["session"]["messages"][-1]["harness"]["has_custom_instructions"] is True
+    assert (
+        result["session"]["messages"][-1]["harness"]["has_custom_instructions"] is True
+    )
 
 
 def test_harness_layers_session_override_compact_skills_and_preview(desktop_server):
@@ -1021,7 +1023,9 @@ def test_harness_layers_session_override_compact_skills_and_preview(desktop_serv
     assert imported["preset"] == "concise" and imported["style"] == "standard"
 
 
-def test_opencode_agent_backend_datasets_and_session_bridge(desktop_server, monkeypatch):
+def test_opencode_agent_backend_datasets_and_session_bridge(
+    desktop_server, monkeypatch
+):
     import re
 
     from mgiaudit import agent_datasets
@@ -1169,9 +1173,7 @@ def test_opencode_agent_backend_datasets_and_session_bridge(desktop_server, monk
     monkeypatch.setattr(bridge, "send_prompt", fake_send_prompt)
     monkeypatch.setattr(bridge, "wait_session", lambda *a, **k: None)
     monkeypatch.setattr(bridge, "fetch_messages", fake_fetch_messages)
-    monkeypatch.setattr(
-        bridge, "delete_if_running", lambda sid: deleted.append(sid)
-    )
+    monkeypatch.setattr(bridge, "delete_if_running", lambda sid: deleted.append(sid))
 
     question = "张三 13800138000 按部门汇总金额"
     status, _h, raw = _request(
@@ -1190,9 +1192,7 @@ def test_opencode_agent_backend_datasets_and_session_bridge(desktop_server, monk
     assert result["session"]["opencode_session_id"] == "ses_oc_fake_1"
     assistant = result["session"]["messages"][-1]
     assert assistant["content"].startswith("结论：销售部合计较高")
-    assert assistant["tools"] == [
-        {"name": "mgiaudit_run_code", "status": "completed"}
-    ]
+    assert assistant["tools"] == [{"name": "mgiaudit_run_code", "status": "completed"}]
     assert result["harness"]["backend"] == "opencode"
     assert result["harness"]["preset"] == "audit_review"
     assert result["analysis"]["result_preview"]["columns"] == [
@@ -1412,9 +1412,9 @@ def test_opencode_connection_headers_and_probe(monkeypatch):
             return False
 
         def read(self):
-            return json.dumps(
-                {"choices": [{"message": {"content": "OK"}}]}
-            ).encode("utf-8")
+            return json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode(
+                "utf-8"
+            )
 
     def fake_urlopen(request, timeout):
         captured["url"] = request.full_url
@@ -1446,9 +1446,9 @@ def test_openai_compat_reasoning_effort_payload(monkeypatch):
             return False
 
         def read(self):
-            return json.dumps(
-                {"choices": [{"message": {"content": "OK"}}]}
-            ).encode("utf-8")
+            return json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode(
+                "utf-8"
+            )
 
     def fake_urlopen(request, timeout):
         captured.append(
@@ -1569,3 +1569,98 @@ def test_agent_sessions_persist_multi_turn_and_delete(desktop_server):
     assert not session_file.exists()
     status, _h, raw = _request(base, f"/api/sessions/{session_id}")
     assert status == 404
+
+
+def test_session_archive_restore_and_permanent_delete(desktop_server):
+    base, _state, workspace, _home = desktop_server
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "paths": [],
+                "question": "待归档会话问题",
+                "mock": True,
+                "mode": "code",
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    created = json.loads(raw.decode())
+    assert status == 200, created
+    session_id = created["session_id"]
+    session_file = workspace / "sessions" / f"{session_id}.json"
+    assert session_file.is_file()
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/archive",
+        method="POST",
+        data=json.dumps({"id": session_id, "archived": True}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    archived = json.loads(raw.decode())
+    assert status == 200, archived
+    assert archived["archived"] is True
+    assert archived["session"]["archived_at"]
+    assert len(archived["session"]["messages"]) == 2
+    summary = archived["sessions"][0]
+    assert summary["archived"] is True and summary["archived_at"]
+    assert summary["message_count"] == 2
+    assert session_file.is_file()
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/archive",
+        method="POST",
+        data=json.dumps({"id": session_id, "archived": False}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    restored = json.loads(raw.decode())
+    assert status == 200, restored
+    assert restored["archived"] is False
+    assert restored["session"]["archived_at"] is None
+    assert restored["sessions"][0]["archived"] is False
+
+    # New activity on an archived session moves it back to the active list.
+    _request(
+        base,
+        "/api/sessions/archive",
+        method="POST",
+        data=json.dumps({"id": session_id, "archived": True}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    status, _h, raw = _request(
+        base,
+        "/api/agent/run",
+        method="POST",
+        data=json.dumps(
+            {
+                "session_id": session_id,
+                "paths": [],
+                "question": "继续归档会话",
+                "mock": True,
+                "mode": "code",
+            },
+            ensure_ascii=False,
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    continued = json.loads(raw.decode())
+    assert status == 200, continued
+    assert continued["session"]["archived_at"] is None
+    assert len(continued["session"]["messages"]) == 4
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/delete",
+        method="POST",
+        data=json.dumps({"id": session_id}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    deleted = json.loads(raw.decode())
+    assert status == 200, deleted
+    assert deleted["sessions"] == []
+    assert not session_file.exists()

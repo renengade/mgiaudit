@@ -23,6 +23,7 @@ use rune::{
     Live, LiveRev, Phase, ScrollSpec, Side, Spring, TextEdit, TextStyle, Transition, Tx,
     Waker, auto_grow, canvas_with, canvas_with_live, col, el, icon, row, spacer, text, text_input,
 };
+use rune_kit::ScrollBar as _;
 use rune_theme_opencode::{FAMILIES as OC_FAMILIES, FONTS as OC_FONTS, icons as ic};
 use serde_json::{Value, json};
 
@@ -142,6 +143,12 @@ struct FileMenuTarget {
 }
 
 #[derive(Clone)]
+struct SessionDeleteTarget {
+    id: String,
+    title: String,
+}
+
+#[derive(Clone)]
 struct ActiveJob {
     id: String,
     label: String,
@@ -185,6 +192,7 @@ struct State {
     task_pending: Option<QueuedPrompt>,
     sessions: Vec<Value>,
     current_session_id: Option<String>,
+    archived_sessions_open: bool,
     session_messages: Vec<Value>,
     task_mask_first: bool,
     settings_section: SettingsSection,
@@ -216,6 +224,7 @@ struct State {
     harness_preview_open: bool,
     harness_preview_text: String,
     task_popup_index: usize,
+    task_popup_text: String,
     task_popup_dismissed: String,
     api_base_url: TextEdit,
     api_model: TextEdit,
@@ -263,6 +272,7 @@ struct State {
     rename_target: Option<FileMenuTarget>,
     rename_edit: TextEdit,
     delete_target: Option<FileMenuTarget>,
+    delete_session_target: Option<SessionDeleteTarget>,
     wm_board: Rc<RefCell<wordmark::WmBoard>>,
     wm_rev: LiveRev,
 }
@@ -294,6 +304,7 @@ impl State {
             task_pending: None,
             sessions: Vec::new(),
             current_session_id: None,
+            archived_sessions_open: false,
             session_messages: Vec::new(),
             task_mask_first: false,
             settings_section: SettingsSection::Workspace,
@@ -325,6 +336,7 @@ impl State {
             harness_preview_open: false,
             harness_preview_text: String::new(),
             task_popup_index: 0,
+            task_popup_text: String::new(),
             task_popup_dismissed: String::new(),
             api_base_url: TextEdit::default(),
             api_model: TextEdit::default(),
@@ -375,6 +387,7 @@ impl State {
             rename_target: None,
             rename_edit: TextEdit::default(),
             delete_target: None,
+            delete_session_target: None,
             wm_board: Rc::new(RefCell::new(wordmark::WmBoard::new())),
             wm_rev: LiveRev::new(),
         };
@@ -678,6 +691,17 @@ impl State {
         tx.instant();
     }
 
+    fn return_to_task(&mut self, tx: &mut Tx) {
+        if self.page == Page::Task {
+            return;
+        }
+        self.page = Page::Task;
+        self.notice = None;
+        tx.color_motion(Spring::new(0.18, 0.0));
+        tx.motion(Spring::new(0.26, 0.0));
+        tx.instant();
+    }
+
     fn select_session(&mut self, session_id: String) {
         if self.busy || self.task_phase.active() {
             return;
@@ -747,6 +771,66 @@ impl State {
         );
     }
 
+    fn archive_session(&mut self, session_id: String, archived: bool) {
+        if self.busy || self.task_phase.active() {
+            return;
+        }
+        let payload = json!({"id": session_id, "archived": archived});
+        let msg = if archived {
+            tr("正在归档会话…", "Archiving session…")
+        } else {
+            tr("正在恢复会话…", "Restoring session…")
+        };
+        self.spawn_job_with(
+            msg,
+            false,
+            move |base| post_json(&base, "/api/sessions/archive", &payload),
+            move |s, value| {
+                s.sessions = value["sessions"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if !archived && !s.sessions.iter().any(session_is_archived) {
+                    s.archived_sessions_open = false;
+                }
+                s.notice = Some(if archived {
+                    tr(
+                        "会话已归档；可在“已归档”中恢复或永久删除。",
+                        "Session archived; restore or delete it under Archived.",
+                    )
+                    .into()
+                } else {
+                    tr(
+                        "会话已恢复到会话列表。",
+                        "Session restored to the session list.",
+                    )
+                    .into()
+                });
+            },
+        );
+    }
+
+    fn request_session_delete(&mut self, id: String, title: String, tx: &mut Tx) {
+        if self.busy || self.task_phase.active() {
+            return;
+        }
+        self.delete_session_target = Some(SessionDeleteTarget { id, title });
+        tx.instant();
+    }
+
+    fn close_session_delete_modal(&mut self, tx: &mut Tx) {
+        self.delete_session_target = None;
+        tx.instant();
+    }
+
+    fn confirm_session_delete(&mut self, tx: &mut Tx) {
+        let Some(target) = self.delete_session_target.take() else {
+            return;
+        };
+        self.delete_session(target.id);
+        tx.instant();
+    }
+
     fn delete_session(&mut self, session_id: String) {
         if self.busy || self.task_phase.active() {
             return;
@@ -755,7 +839,7 @@ impl State {
         let removed_current = self.current_session_id.as_deref() == Some(session_id.as_str());
         let removed_key = session_id.clone();
         self.spawn_job_with(
-            "正在删除会话…",
+            tr("正在删除会话…", "Deleting session…"),
             false,
             move |base| post_json(&base, "/api/sessions/delete", &payload),
             move |s, value| {
@@ -770,7 +854,9 @@ impl State {
                     s.apply_draft(draft);
                     s.page = Page::Task;
                 }
-                s.notice = Some("会话已删除。".into());
+                s.notice = Some(
+                    tr("会话已永久删除。", "Session permanently deleted.").into(),
+                );
             },
         );
     }
@@ -2657,8 +2743,14 @@ impl State {
     }
 
     fn task_edit_changed(&mut self) -> &mut TextEdit {
-        self.task_popup_index = 0;
-        self.task_popup_dismissed.clear();
+        // The input accessor also runs for caret/selection syncs (e.g. arrow keys used to
+        // navigate the suggestion popup), so only reset the active row when the text itself
+        // changed.
+        if self.task_popup_text != self.task_question.text {
+            self.task_popup_text = self.task_question.text.clone();
+            self.task_popup_index = 0;
+            self.task_popup_dismissed.clear();
+        }
         &mut self.task_question
     }
 
@@ -4014,6 +4106,146 @@ fn nav_button(
     item
 }
 
+fn session_is_archived(session: &Value) -> bool {
+    session["archived"].as_bool().unwrap_or(false)
+        || !as_str(session, "archived_at").is_empty()
+}
+
+fn session_list_row(
+    s: &State,
+    session: &Value,
+    idx: usize,
+    archived: bool,
+    o: Pal,
+) -> El {
+    let id = as_str(session, "id");
+    let title = as_str(session, "title");
+    let updated_raw = parsed_date(&as_str(session, "updated_at"));
+    let updated: String = updated_raw.chars().take(16).collect();
+    let count = as_u64(session, "message_count");
+    let active = s.current_session_id.as_deref() == Some(id.as_str());
+    let id_click = id.clone();
+    let title_label = title.clone();
+    let locked = s.busy || s.task_phase.active();
+    let mut out = row()
+        .key(format!(
+            "{}-row-{idx}",
+            if archived {
+                "session-archived"
+            } else {
+                "session"
+            }
+        ))
+        .w_full()
+        .h(48.0)
+        .gap(4.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if active { o.hover } else { Color::TRANSPARENT })
+        .hover_fill(o.hover)
+        .child(
+            row()
+                .key(format!("session-{id}"))
+                .role("button")
+                .label(format!("{}：{title_label}", tr("会话", "Session")))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(42.0)
+                .px(8.0)
+                .gap(10.0)
+                .center_y()
+                .radius(7.0)
+                .hover_fill(o.hover)
+                .press_fill(o.layer2)
+                .hover_group()
+                .on_press(move |s: &mut State| s.select_session(id_click.clone()))
+                .child(
+                    icon(
+                        if archived {
+                            &ic::ARCHIVE
+                        } else {
+                            &ic::COMMENT
+                        },
+                        16.0,
+                    )
+                    .color(if active { o.accent } else { o.faint })
+                    .group_color(o.muted),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(title)
+                                .font(f_label())
+                                .color(if active { o.text } else { o.muted })
+                                .group_color(o.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!("{updated} · {count} {}", tr("条", "msgs")))
+                                .font(f_small())
+                                .color(o.faint)
+                                .truncate(),
+                        ),
+                ),
+        );
+    if archived {
+        let restore_id = id.clone();
+        let delete_id = id.clone();
+        let delete_title = as_str(session, "title");
+        out = out
+            .child(
+                ui_icon_button(
+                    format!("session-restore-{id}"),
+                    &ic::ARROW_UNDO_DOWN,
+                    tr("恢复会话", "Restore session"),
+                    locked,
+                    o.faint,
+                    o,
+                )
+                .size(24.0, 24.0)
+                .help(tr("恢复会话", "Restore session"))
+                .on_press(move |s: &mut State| s.archive_session(restore_id.clone(), false)),
+            )
+            .child(
+                ui_icon_button(
+                    format!("session-del-{id}"),
+                    &ic::TRASH,
+                    tr("永久删除会话", "Delete session permanently"),
+                    locked,
+                    o.faint,
+                    o,
+                )
+                .size(24.0, 24.0)
+                .help(tr("永久删除会话", "Delete session permanently"))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    s.request_session_delete(delete_id.clone(), delete_title.clone(), tx)
+                }),
+            );
+    } else {
+        let archive_id = id.clone();
+        out = out.child(
+            ui_icon_button(
+                format!("session-archive-{id}"),
+                &ic::ARCHIVE,
+                tr("归档会话", "Archive session"),
+                locked,
+                o.faint,
+                o,
+            )
+            .size(24.0, 24.0)
+            .help(tr("归档会话", "Archive session"))
+            .on_press(move |s: &mut State| s.archive_session(archive_id.clone(), true)),
+        );
+    }
+    out
+}
+
 fn sidebar(s: &State, o: Pal) -> El {
     let expanded = s.sidebar_open;
     let mut inner = col()
@@ -4069,6 +4301,16 @@ fn sidebar(s: &State, o: Pal) -> El {
     inner = inner.child(nav);
 
     if expanded {
+        let active_count = s
+            .sessions
+            .iter()
+            .filter(|item| !session_is_archived(item))
+            .count();
+        let archived_count = s
+            .sessions
+            .iter()
+            .filter(|item| session_is_archived(item))
+            .count();
         inner = inner.child(
             row()
                 .w_full()
@@ -4084,7 +4326,7 @@ fn sidebar(s: &State, o: Pal) -> El {
                         .grow(1.0),
                 )
                 .child(
-                    text(format!("{}", s.sessions.len()))
+                    text(format!("{active_count}"))
                         .font(f_small())
                         .color(o.faint.alpha(0.85)),
                 )
@@ -4103,7 +4345,7 @@ fn sidebar(s: &State, o: Pal) -> El {
         );
 
         let mut sessions_col = col().w_full().gap(2.0).px(10.0).pt(2.0);
-        if s.sessions.is_empty() {
+        if active_count == 0 && archived_count == 0 {
             sessions_col = sessions_col.child(
                 col()
                     .w_full()
@@ -4125,89 +4367,86 @@ fn sidebar(s: &State, o: Pal) -> El {
                     ),
             );
         } else {
-            for (idx, session) in s.sessions.iter().take(60).enumerate() {
-                let id = as_str(session, "id");
-                if id.is_empty() {
+            if active_count == 0 {
+                sessions_col = sessions_col.child(
+                    text(tr("暂无进行中的会话", "No active sessions"))
+                        .font(f_small())
+                        .color(o.faint)
+                        .padding(10.0),
+                );
+            }
+            for (idx, session) in s
+                .sessions
+                .iter()
+                .filter(|item| !session_is_archived(item))
+                .take(60)
+                .enumerate()
+            {
+                if as_str(session, "id").is_empty() {
                     continue;
                 }
-                let title = as_str(session, "title");
-                let updated_raw = parsed_date(&as_str(session, "updated_at"));
-                let updated: String = updated_raw.chars().take(16).collect();
-                let count = as_u64(session, "message_count");
-                let active = s.current_session_id.as_deref() == Some(id.as_str());
-                let id_click = id.clone();
-                let id_del = id.clone();
-                let title_label = title.clone();
+                sessions_col = sessions_col.child(session_list_row(s, session, idx, false, o));
+            }
+            if archived_count > 0 {
                 sessions_col = sessions_col.child(
                     row()
-                        .key(format!("session-row-{idx}"))
+                        .key("sidebar-archived-toggle")
+                        .role("button")
+                        .label(tr("已归档会话", "Archived sessions"))
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
                         .w_full()
-                        .h(48.0)
-                        .gap(4.0)
+                        .h(34.0)
+                        .mt(6.0)
+                        .px(8.0)
+                        .gap(6.0)
                         .center_y()
-                        .radius(8.0)
-                        .fill(if active { o.hover } else { Color::TRANSPARENT })
+                        .radius(7.0)
                         .hover_fill(o.hover)
+                        .press_fill(o.layer2)
+                        .on_press(|s: &mut State, tx: &mut Tx| {
+                            s.archived_sessions_open = !s.archived_sessions_open;
+                            tx.instant();
+                        })
                         .child(
-                            row()
-                                .key(format!("session-{id}"))
-                                .role("button")
-                                .label(format!("{}：{title_label}", tr("会话", "Session")))
-                                .focusable(true)
-                                .press_on_return()
-                                .cursor(Cursor::Pointer)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .h(42.0)
-                                .px(8.0)
-                                .gap(10.0)
-                                .center_y()
-                                .radius(7.0)
-                                .hover_fill(o.hover)
-                                .press_fill(o.layer2)
-                                .hover_group()
-                                .on_press(move |s: &mut State| s.select_session(id_click.clone()))
-                                .child(
-                                    icon(&ic::COMMENT, 16.0)
-                                        .color(if active { o.accent } else { o.faint })
-                                        .group_color(o.muted),
-                                )
-                                .child(
-                                    col()
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(1.0)
-                                        .child(
-                                            text(title)
-                                                .font(f_label())
-                                                .color(if active { o.text } else { o.muted })
-                                                .group_color(o.text)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            text(format!(
-                                                "{updated} · {count} {}",
-                                                tr("条", "msgs")
-                                            ))
-                                                .font(f_small())
-                                                .color(o.faint)
-                                                .truncate(),
-                                        ),
-                                ),
+                            icon(
+                                if s.archived_sessions_open {
+                                    &ic::CHEVRON_DOWN
+                                } else {
+                                    &ic::CHEVRON_RIGHT
+                                },
+                                13.0,
+                            )
+                            .color(o.faint),
                         )
                         .child(
-                            ui_icon_button(
-                                format!("session-del-{id}"),
-                                &ic::CLOSE_SMALL,
-                                tr("删除会话", "Delete session"),
-                                s.busy,
-                                o.faint,
-                                o,
-                            )
-                            .size(24.0, 24.0)
-                            .on_press(move |s: &mut State| s.delete_session(id_del.clone())),
+                            text(tr("已归档", "Archived"))
+                                .font(f_small())
+                                .color(o.muted)
+                                .grow(1.0),
+                        )
+                        .child(
+                            text(format!("{archived_count}"))
+                                .font(f_small())
+                                .color(o.faint),
                         ),
                 );
+                if s.archived_sessions_open {
+                    for (idx, session) in s
+                        .sessions
+                        .iter()
+                        .filter(|item| session_is_archived(item))
+                        .take(60)
+                        .enumerate()
+                    {
+                        if as_str(session, "id").is_empty() {
+                            continue;
+                        }
+                        sessions_col =
+                            sessions_col.child(session_list_row(s, session, idx, true, o));
+                    }
+                }
             }
         }
         inner = inner.child(
@@ -4464,6 +4703,9 @@ fn page_task(s: &State, o: Pal) -> El {
                 match &ev.key {
                     Key::Down => {
                         s.task_popup_index = (s.task_popup_index + 1) % items.len();
+                        if let Some(item) = items.get(s.task_popup_index) {
+                            tx.scroll_into_view_in("task-suggestions", item.key.clone());
+                        }
                         tx.instant();
                         true
                     }
@@ -4473,6 +4715,9 @@ fn page_task(s: &State, o: Pal) -> El {
                         } else {
                             s.task_popup_index - 1
                         };
+                        if let Some(item) = items.get(s.task_popup_index) {
+                            tx.scroll_into_view_in("task-suggestions", item.key.clone());
+                        }
                         tx.instant();
                         true
                     }
@@ -4508,7 +4753,7 @@ fn page_task(s: &State, o: Pal) -> El {
         } else {
             tr("/ 可用命令", "/ commands").to_owned()
         };
-        let mut list = col()
+        let list = col()
             .key("task-suggestions")
             .role("listbox")
             .label(if is_files {
@@ -4537,6 +4782,7 @@ fn page_task(s: &State, o: Pal) -> El {
                             .truncate(),
                     ),
             );
+        let mut rows = col().w_full().gap(2.0).pr(10.0);
         for (idx, item) in items.into_iter().enumerate() {
             let SuggestionItem {
                 key,
@@ -4547,7 +4793,7 @@ fn page_task(s: &State, o: Pal) -> El {
             } = item;
             let start = trigger.start;
             let end = trigger.end;
-            list = list.child(
+            rows = rows.child(
                 row()
                     .key(key)
                     .role("button")
@@ -4586,7 +4832,19 @@ fn page_task(s: &State, o: Pal) -> El {
                     .child(text(detail).font(f_small()).color(o.faint).grow(1.0).truncate()),
             );
         }
-        list
+        let scroll = col()
+            .key("task-suggestions-scroll")
+            .w_full()
+            .max_h(226.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(rows)
+            .scroll_bar_styled(
+                rune_kit::ScrollBarStyle::native(o.border, o.muted)
+                    .inside()
+                    .always_visible(),
+            );
+        list.child(scroll)
     });
 
     let llm = &s.settings["llm"];
@@ -8589,7 +8847,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         );
     }
 
-    let mut list = col().w_full().grow(1.0).min_h(0.0).gap(2.0);
+    let mut list = col().w_full().gap(2.0);
     if entries.is_empty() {
         let empty_label = if !filter_query.trim().is_empty() {
             tr("没有符合筛选条件的文件", "No files match the filter")
@@ -8660,7 +8918,12 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: false })
-        .child(list);
+        .child(list)
+        .scroll_bar_styled(
+            rune_kit::ScrollBarStyle::native(o.border, o.muted)
+                .inside()
+                .always_visible(),
+        );
 
     let footer = row()
         .w_full()
@@ -8700,7 +8963,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         .role("dialog")
         .label(purpose.title())
         .w(640.0)
-        .h(480.0)
+        .h(540.0)
         .gap(10.0)
         .padding(14.0)
         .radius(12.0)
@@ -9508,6 +9771,91 @@ fn delete_modal(target: &FileMenuTarget, o: Pal) -> El {
     modal_backdrop(dialog)
 }
 
+fn session_delete_modal(target: &SessionDeleteTarget, o: Pal) -> El {
+    let dialog = col()
+        .key("session-delete-dialog")
+        .role("dialog")
+        .label(tr("永久删除会话", "Delete session permanently"))
+        .w(460.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(20.0, 42.0, Color::BLACK.alpha(0.32))
+        .modal_tx(true, State::close_session_delete_modal)
+        .on_escape(State::close_session_delete_modal)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::TRASH, 17.0).color(o.danger))
+                .child(
+                    text(tr("永久删除会话", "Delete session permanently"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    ui_icon_button(
+                        "session-delete-close",
+                        &ic::CLOSE,
+                        tr("关闭", "Close"),
+                        false,
+                        o.faint,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| s.close_session_delete_modal(tx)),
+                ),
+        )
+        .child(
+            text(if ui_language_en() {
+                format!(
+                    "Permanently delete “{}”? This cannot be undone. The conversation history and its temporary OpenCode context will be removed.",
+                    target.title
+                )
+            } else {
+                format!(
+                    "确定永久删除会话“{}”吗？此操作不可撤销，将删除该会话的聊天记录及其 OpenCode 临时上下文。",
+                    target.title
+                )
+            })
+            .font(f_body())
+            .color(o.muted)
+            .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(spacer())
+                .child(
+                    ui_button(
+                        "session-delete-cancel",
+                        tr("取消", "Cancel"),
+                        None,
+                        false,
+                        false,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| s.close_session_delete_modal(tx)),
+                )
+                .child(
+                    ui_danger_button(
+                        "session-delete-confirm",
+                        tr("确认永久删除", "Delete permanently"),
+                        Some(&ic::TRASH),
+                        false,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| s.confirm_session_delete(tx)),
+                ),
+        );
+    modal_backdrop(dialog)
+}
+
 // ---------------------------------------------------------------------------
 // Root view
 // ---------------------------------------------------------------------------
@@ -9529,13 +9877,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let (page_title, _page_tag) = s.page.labels();
 
-    let header = row()
+    let mut header = row()
         .key("main-header")
         .w_full()
         .h(48.0)
         .px(18.0)
         .gap(9.0)
-        .center_y()
+        .center_y();
+    if s.page != Page::Task {
+        header = header.child(
+            ui_button(
+                "page-back",
+                tr("返回", "Back"),
+                Some(&ic::ARROW_LEFT),
+                false,
+                false,
+                o,
+            )
+            .h(30.0)
+            .px(10.0)
+            .help(tr("返回上一页 (Esc)", "Back (Esc)"))
+            .on_press(|s: &mut State, tx: &mut Tx| s.return_to_task(tx)),
+        );
+    }
+    header = header
         .child(icon(&TARGET_ICON, 17.0).color(o.faint))
         .child(
             text(tr("本地工作区", "Workspace"))
@@ -9742,6 +10107,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(target) = &s.delete_target {
         root = root.child(delete_modal(target, o));
     }
+    if let Some(target) = &s.delete_session_target {
+        root = root.child(session_delete_modal(target, o));
+    }
     session_view::themes::set_active(session_view_theme());
     let sv_pal = session_view::palette::pal(ui_dark());
     for overlay in session_view::overlays(s, &sv_pal, cx) {
@@ -9808,13 +10176,18 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.picker.is_some()
         || s.file_menu.is_some()
         || s.rename_target.is_some()
-        || s.delete_target.is_some();
+        || s.delete_target.is_some()
+        || s.delete_session_target.is_some();
     if !modal_open
         && s.page == Page::Task
         && s.task_phase.active()
         && is_stop_shortcut(event)
     {
         s.stop_agent(tx);
+        return true;
+    }
+    if !modal_open && s.page != Page::Task && matches!(event.key, Key::Escape) {
+        s.return_to_task(tx);
         return true;
     }
     false

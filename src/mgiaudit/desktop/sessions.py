@@ -61,6 +61,7 @@ def new_session() -> dict[str, Any]:
         "messages": [],
         "harness_override": None,
         "compacted_summary": None,
+        "archived_at": None,
     }
 
 
@@ -86,6 +87,7 @@ def load_session(state: Any, session_id: str) -> dict[str, Any] | None:
     data.setdefault("messages", [])
     data.setdefault("harness_override", None)
     data.setdefault("compacted_summary", None)
+    data.setdefault("archived_at", None)
     return data
 
 
@@ -115,7 +117,9 @@ def session_summary(session: dict[str, Any]) -> dict[str, Any]:
     last_text = ""
     for message in reversed(messages):
         if isinstance(message, dict) and str(message.get("content") or "").strip():
-            last_text = str(message.get("content") or "").strip().replace("\n", " ")[:100]
+            last_text = (
+                str(message.get("content") or "").strip().replace("\n", " ")[:100]
+            )
             break
     return {
         "id": str(session.get("id") or ""),
@@ -126,6 +130,8 @@ def session_summary(session: dict[str, Any]) -> dict[str, Any]:
         "preview": last_text,
         "files": list(session.get("files") or []),
         "has_harness_override": isinstance(session.get("harness_override"), dict),
+        "archived_at": str(session.get("archived_at") or ""),
+        "archived": bool(session.get("archived_at")),
     }
 
 
@@ -150,6 +156,7 @@ def list_sessions(state: Any) -> list[dict[str, Any]]:
         data.setdefault("title", "新会话")
         data.setdefault("files", [])
         data.setdefault("messages", [])
+        data.setdefault("archived_at", None)
         items.append(data)
     items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
     return [session_summary(item) for item in items]
@@ -165,6 +172,24 @@ def delete_session(state: Any, session_id: str) -> bool:
         return True
     except OSError:
         return False
+
+
+def archive_session(
+    state: Any, session_id: str, archived: bool = True
+) -> dict[str, Any] | None:
+    """Archive or restore a persisted session without deleting its history."""
+    session = load_session(state, session_id)
+    if session is None:
+        return None
+    if archived:
+        if not session.get("archived_at"):
+            session["archived_at"] = _now()
+            session = save_session(state, session)
+    else:
+        if session.get("archived_at"):
+            session["archived_at"] = None
+            session = save_session(state, session)
+    return session_detail(session)
 
 
 def session_detail(session: dict[str, Any]) -> dict[str, Any]:
