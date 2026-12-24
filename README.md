@@ -45,6 +45,13 @@ cargo build --manifest-path rune-desktop/Cargo.toml
 MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
 ```
 
+> **WSL / 无 root 环境缺少 `libxkbcommon`**：安装 `libxkbcommon`（Arch: `sudo pacman -S libxkbcommon`；
+> Ubuntu/Debian: `sudo apt install libxkbcommon0 libxkbcommon-x11-0`，并确保有 `xkeyboard-config`/`xkb-data`）
+> 后窗口才能创建键盘输入；中文字体可安装 `noto-fonts-cjk`，或把字体放入 `~/.local/share/fonts` 后运行
+> `fc-cache -f`。若无法使用 root，可把 `libxkbcommon.so*` 解包到
+> `~/.local/share/mgiaudit-desktop/runtime/lib/`、把 xkeyboard-config 数据放到同目录 `runtime/xkb/`，
+> `mgiaudit-rune-desktop` 会自动注入 `LD_LIBRARY_PATH` 与 `XKB_CONFIG_ROOT`。
+
 原生版功能：
 - **新建 / LLM 对话**：侧栏精简为 **新建 / 脱敏 / 还原** 三个模块（设置固定入口在侧栏底部）。
   `@` 列出当前目录文件（Windows 下载 / 桌面 / 文档优先，其次工作区）并引用，

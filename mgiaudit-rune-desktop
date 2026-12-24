@@ -9,6 +9,43 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Optional user-local runtime fallback (e.g. WSL/containers without root):
+#   $XDG_DATA_HOME/mgiaudit-desktop/runtime/lib  -> libxkbcommon.so.0 / libxkbcommon-x11.so.0
+#   $XDG_DATA_HOME/mgiaudit-desktop/runtime/xkb  -> xkeyboard-config data (rules/symbols/keycodes/...)
+RUNTIME_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mgiaudit-desktop/runtime"
+if [ -d "$RUNTIME_DIR/xkb" ] && [ -z "${XKB_CONFIG_ROOT:-}" ]; then
+  export XKB_CONFIG_ROOT="$RUNTIME_DIR/xkb"
+fi
+if [ -f "$RUNTIME_DIR/lib/libxkbcommon.so.0" ]; then
+  has_system_xkb=0
+  if command -v ldconfig >/dev/null 2>&1; then
+    if ldconfig -p 2>/dev/null | grep -q 'libxkbcommon\.so\.0'; then
+      has_system_xkb=1
+    fi
+  fi
+  for libdir in /usr/lib /usr/lib64 /lib /lib64 /usr/local/lib; do
+    if [ -e "$libdir/libxkbcommon.so.0" ]; then
+      has_system_xkb=1
+    fi
+  done
+  if [ "$has_system_xkb" = 0 ]; then
+    export LD_LIBRARY_PATH="$RUNTIME_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+elif [ "$(uname -s 2>/dev/null || true)" = "Linux" ]; then
+  has_system_xkb=0
+  if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -q 'libxkbcommon\.so\.0'; then
+    has_system_xkb=1
+  fi
+  for libdir in /usr/lib /usr/lib64 /lib /lib64 /usr/local/lib; do
+    if [ -e "$libdir/libxkbcommon.so.0" ]; then
+      has_system_xkb=1
+    fi
+  done
+  if [ "$has_system_xkb" = 0 ]; then
+    echo "提示：未找到 libxkbcommon，桌面窗口可能无法启动。Arch: sudo pacman -S libxkbcommon；Ubuntu/Debian: sudo apt install libxkbcommon0 libxkbcommon-x11-0" >&2
+  fi
+fi
+
 RELEASE_BIN="${MGIAUDIT_RUNE_BIN:-$ROOT/rune-desktop/target/release/mgiaudit-rune-desktop}"
 DEBUG_BIN="$ROOT/rune-desktop/target/debug/mgiaudit-rune-desktop"
 

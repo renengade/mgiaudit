@@ -6,6 +6,10 @@
 
 ### Fixed
 
+- **WSL/无 root 环境客户端启动缺少 `libxkbcommon`**：`mgiaudit-rune-desktop` 支持用户级运行时目录
+  `~/.local/share/mgiaudit-desktop/runtime/{lib,xkb}`，系统缺少 `libxkbcommon` 时自动注入
+  `LD_LIBRARY_PATH`/`XKB_CONFIG_ROOT`（并提示系统安装命令）；README 补充缺库、xkeyboard-config 与
+  中文字体（`~/.local/share/fonts` + `fc-cache -f`）说明，避免 Wayland 后端 `XKBNotFound` panic。
 - **`@` / `/` 联想列表键盘选择与滚动**：修复联想弹窗输入框的 `on_edit` 访问回调在方向键同步光标时也会重置高亮索引、导致上下键只能停在首个选项的问题；现在仅在输入文本实际变化时重置索引。联想列表增加固定最大高度（约 6 行）、可见滚动条，并在上下键切换选项时通过 `Tx::scroll_into_view_in` 自动滚动到当前高亮项。
 - **文件选择器列表完整显示与滚动**：修复选择器列表子容器设置 `grow(1.0)` 导致内容高度被压缩、只能看到前 6 行且无法滚动的问题；现在列表按内容高度布局，可正常滚轮/触控板滚动，并显示 `rune-kit` 滚动条。选择器弹窗高度调整为 540pt，常见工作区目录（含 `uploads`）无需滚动即可完整看到。
 
