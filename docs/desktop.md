@@ -12,7 +12,7 @@ Rune 原生 GPU 客户端 + 本地 Python 守护进程 + OpenCode Agent sidecar�
 - **脱敏 / 还原**：Excel 逐列策略切换；Word / PDF 字段级脱敏（Token / `▇` 打码，扫描页 OCR）；进度卡片支持暂停 / 继续 / 取消。还原支持历史记录一键还原，或选择其他处理过的 `.xlsx` 自动匹配 vault。
 - **下载**：浏览工作区文件，每行 `...` 支持打开位置、复制路径、重命名、删除（仅限 `uploads/` 与 `downloads/`）。
 - **其他**：Windows 风格标题栏、F11 全屏、点击工作区行直接切换目录、后台启动（关闭终端不结束窗口，Linux/WSL 启动日志 `~/.local/state/mgiaudit-desktop/rune-desktop.log`）。
-- **应用内文件选择器**：不依赖 XDG desktop portal，仅浏览 Windows 目录（下载 / 桌面 / 文档 / OneDrive / Windows 主目录，以及工作区与上传缓存）；WSL 构建同样限制在 Windows 盘符（`/mnt/c`、`/mnt/d` 等），路径显示为 `C:\Users\...` 并支持直接输入跳转。
+- **应用内文件选择器**：不依赖 XDG desktop portal，仅浏览 Windows 目录；快捷入口按部署机器实际磁盘动态生成（扫描实际挂载的 Windows 盘符，显示对应 `X 盘` 快捷按钮）并提供 Windows 主目录（以及非文件夹选择时的当前工作区与上传缓存），可直接输入 Windows 路径跳转并浏览任意盘符下的文件夹；WSL 构建同样仅保留实际挂载的 Windows 盘符，路径统一显示为 `C:\Users\...` 形式。选择工作区文件夹时，当前目录内的文件（`.xlsx`、`.md`、`.txt` 等）也会与子文件夹一同展示（文件非可选项，仅用于查看目录内容），点击子文件夹进入、点击“选择此文件夹”确认。
 
 ## 设置
 

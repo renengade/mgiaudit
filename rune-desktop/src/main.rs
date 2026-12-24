@@ -1286,6 +1286,12 @@ impl State {
     }
 
     fn picker_choose(&mut self, path: PathBuf) {
+        if matches!(
+            self.picker.as_ref().map(|p| p.purpose),
+            Some(PickerPurpose::Folder)
+        ) {
+            return;
+        }
         let Some(picker) = self.picker.take() else {
             return;
         };
@@ -2291,6 +2297,80 @@ fn windows_path_from_mount(path: &Path) -> Option<String> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
+fn windows_drive_root_of(path: &Path) -> Option<PathBuf> {
+    let mut comps = path.components();
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    match comps.next() {
+        Some(Component::Normal(v)) if v == "mnt" => {}
+        _ => return None,
+    }
+    let drive_os = match comps.next() {
+        Some(Component::Normal(v)) => v,
+        _ => return None,
+    };
+    let drive_str = drive_os.to_str()?;
+    let mut chars = drive_str.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() || chars.next().is_some() {
+        return None;
+    }
+    Some(PathBuf::from(format!(
+        "/mnt/{}",
+        letter.to_ascii_lowercase()
+    )))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn parse_windows_drive_mounts(text: &str) -> Vec<(char, PathBuf)> {
+    let mut out: Vec<(char, PathBuf)> = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 3 {
+            continue;
+        }
+        let source = fields[0];
+        let mountpoint = fields[1];
+        let fstype = fields[2];
+        let Some(rest) = mountpoint.strip_prefix("/mnt/") else {
+            continue;
+        };
+        if rest.len() != 1 {
+            continue;
+        }
+        let Some(letter) = rest.chars().next() else {
+            continue;
+        };
+        if !letter.is_ascii_alphabetic() {
+            continue;
+        }
+        let upper = letter.to_ascii_uppercase();
+        // drvfs/9p sources look like `C:\134` (escaped `C:\`) or `C:`.
+        let src = source.as_bytes();
+        let source_is_drive = src.len() >= 2
+            && src[0].eq_ignore_ascii_case(&(upper as u8))
+            && src[1] == b':';
+        if !source_is_drive || !matches!(fstype, "9p" | "drvfs" | "virtiofs") {
+            continue;
+        }
+        out.push((upper, PathBuf::from(mountpoint)));
+    }
+    out.sort_by_key(|(letter, _)| *letter);
+    out.dedup_by_key(|(letter, _)| *letter);
+    out
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_drive_roots() -> Vec<(char, PathBuf)> {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    parse_windows_drive_mounts(&mounts)
+        .into_iter()
+        .filter(|(_, path)| path.is_dir())
+        .collect()
+}
+
 fn picker_dir_allowed(path: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -2299,19 +2379,14 @@ fn picker_dir_allowed(path: &Path) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if windows_users_root().is_some() || windows_drive_present() {
-            windows_path_from_mount(path).is_some()
+        let drives = windows_drive_roots();
+        if !drives.is_empty() {
+            windows_drive_root_of(path)
+                .is_some_and(|root| drives.iter().any(|(_, mounted)| mounted == &root))
         } else {
             true
         }
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn windows_drive_present() -> bool {
-    ["c", "d", "e", "f"]
-        .iter()
-        .any(|drive| PathBuf::from(format!("/mnt/{drive}")).is_dir())
 }
 
 fn windows_display_path(path: &Path) -> String {
@@ -2326,13 +2401,10 @@ fn windows_display_path(path: &Path) -> String {
 
 #[cfg(not(target_os = "windows"))]
 fn windows_users_root() -> Option<PathBuf> {
-    for drive in ["c", "d", "e", "f"] {
-        let root = PathBuf::from(format!("/mnt/{drive}/Users"));
-        if root.is_dir() {
-            return Some(root);
-        }
-    }
-    None
+    windows_drive_roots()
+        .into_iter()
+        .map(|(_, root)| root.join("Users"))
+        .find(|users| users.is_dir())
 }
 
 #[cfg(target_os = "windows")]
@@ -2451,6 +2523,36 @@ fn windows_special_dirs() -> Vec<(&'static str, PathBuf)> {
     out
 }
 
+fn drive_shortcut_label(letter: char) -> String {
+    if ui_language_en() {
+        format!("{letter} drive")
+    } else {
+        format!("{letter} 盘")
+    }
+}
+
+fn windows_drive_shortcuts() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        for code in b'A'..=b'Z' {
+            let letter = code as char;
+            let path = PathBuf::from(format!("{letter}:\\"));
+            if path.is_dir() {
+                out.push((drive_shortcut_label(letter), path));
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        // Only drives actually mounted from Windows (drvfs/9p) are listed.
+        for (letter, path) in windows_drive_roots() {
+            out.push((drive_shortcut_label(letter), path));
+        }
+    }
+    out
+}
+
 fn default_picker_dir() -> PathBuf {
     if let Ok(raw) = std::env::var("MGIAUDIT_PICKER_DIR") {
         let path = normalize_picker_path(Path::new(raw.trim()));
@@ -2459,15 +2561,12 @@ fn default_picker_dir() -> PathBuf {
         }
     }
     if let Some(user) = windows_user_dir() {
-        for name in ["Downloads", "Desktop", "Documents"] {
-            let path = user.join(name);
-            if path.is_dir() {
-                return path;
-            }
-        }
         if user.is_dir() {
             return user;
         }
+    }
+    if let Some((_, drive)) = windows_drive_shortcuts().into_iter().next() {
+        return drive;
     }
     let downloads = home_dir().join("Downloads");
     if downloads.is_dir() {
@@ -2481,7 +2580,10 @@ fn normalize_picker_path(path: &Path) -> PathBuf {
     let mut text = raw.trim().to_owned();
     #[cfg(target_os = "windows")]
     {
-        if text == "~" {
+        let bytes = text.as_bytes();
+        if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            text = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        } else if text == "~" {
             text = home_dir().to_string_lossy().to_string();
         } else if let Some(rest) = text
             .strip_prefix("~/")
@@ -2500,14 +2602,23 @@ fn normalize_picker_path(path: &Path) -> PathBuf {
     {
         // WSL: 支持直接粘贴 Windows 路径 C:\Users\... -> /mnt/c/Users/...
         let bytes = text.as_bytes();
-        if bytes.len() >= 3
+        if bytes.len() >= 2
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
-            && (bytes[2] == b'\\' || bytes[2] == b'/')
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
         {
             let drive = (bytes[0] as char).to_ascii_lowercase();
-            let rest = text[3..].replace('\\', "/");
-            text = format!("/mnt/{drive}/{}", rest.trim_start_matches('/'));
+            let rest = if bytes.len() > 3 {
+                text[3..].replace('\\', "/")
+            } else {
+                String::new()
+            };
+            let rest = rest.trim_matches('/');
+            text = if rest.is_empty() {
+                format!("/mnt/{drive}")
+            } else {
+                format!("/mnt/{drive}/{rest}")
+            };
         } else if text == "~" {
             text = windows_user_dir()
                 .unwrap_or_else(home_dir)
@@ -2571,11 +2682,9 @@ fn read_picker_entries(dir: &Path, purpose: PickerPurpose) -> Result<Vec<PickerE
             continue;
         };
         let is_dir = meta.is_dir();
-        if purpose == PickerPurpose::Folder {
-            if !is_dir {
-                continue;
-            }
-        } else if !is_dir && !purpose.accepts(&path) {
+        // Folder selection still lists files for context (non-selectable);
+        // file pickers filter non-directories by their purpose.
+        if purpose != PickerPurpose::Folder && !is_dir && !purpose.accepts(&path) {
             continue;
         }
         let size = if is_dir { 0 } else { meta.len() };
@@ -5735,18 +5844,27 @@ fn mask_result_card(s: &State, o: Pal) -> Option<El> {
         .child(hairline("mask-result-rule", o.border_weak))
         .child(
             row()
+                .w_full()
                 .gap(8.0)
                 .center_y()
                 .child(icon(&ic::FILE_DOCUMENT, 14.0).color(o.muted))
                 .child(
-                    text(as_str(result, "output_name"))
-                        .font(f_label())
-                        .color(o.text),
-                )
-                .child(
-                    text(as_str(result, "saved_path"))
-                        .font(f_small())
-                        .color(o.faint),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(as_str(result, "output_name"))
+                                .font(f_label())
+                                .color(o.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(as_str(result, "saved_path"))
+                                .font(f_small())
+                                .color(o.faint)
+                                .truncate(),
+                        ),
                 ),
         );
     if let Some(summary) = result["summary"].as_object() {
@@ -6468,18 +6586,27 @@ fn page_restore(s: &State, o: Pal) -> El {
             .child(hairline("restore-result-rule", o.border_weak))
             .child(
                 row()
+                    .w_full()
                     .gap(8.0)
                     .center_y()
                     .child(icon(&ic::FILE_DOCUMENT, 14.0).color(o.muted))
                     .child(
-                        text(format!(
-                            "{} · {}",
-                            as_str(result, "output_name"),
-                            as_str(result, "saved_path")
-                        ))
-                        .font(f_label())
-                        .color(o.text)
-                        .wrap(),
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(as_str(result, "output_name"))
+                                    .font(f_label())
+                                    .color(o.text)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(as_str(result, "saved_path"))
+                                    .font(f_small())
+                                    .color(o.faint)
+                                    .truncate(),
+                            ),
                     ),
             )
             .child(
@@ -7067,8 +7194,8 @@ fn page_settings(s: &State, o: Pal) -> El {
         )
         .child(
             text(tr(
-                "上传、下载、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。默认 Documents\\mgiaudit；文件选择器仅浏览 Windows 目录（Downloads / Desktop / Documents / OneDrive）。",
-                "Uploads, downloads, masked/restored files, vault and logs are stored here. Default: Documents\\mgiaudit; the picker only browses Windows folders (Downloads / Desktop / Documents / OneDrive).",
+                "上传、下载、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。默认 Documents\\mgiaudit；文件选择器仅浏览 Windows 目录，并按本机实际盘符动态展示快捷入口。",
+                "Uploads, downloads, masked/restored files, vault and logs are stored here. Default: Documents\\mgiaudit; the picker only browses Windows folders and lists the drives actually present on this PC.",
             ))
                 .font(f_body())
                 .color(o.muted)
@@ -8956,20 +9083,23 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         .unwrap_or_else(default_workspace_dir);
     let mut shortcuts = row().w_full().gap(6.0).flex_wrap();
     let mut shortcut_items: Vec<(String, PathBuf)> = Vec::new();
-    // Only Windows directories are exposed in the picker shortcuts.
-    for (label, path) in windows_special_dirs() {
+    // Expose every actually mounted Windows drive plus the Windows user home.
+    for (label, path) in windows_drive_shortcuts() {
         if !shortcut_items.iter().any(|(_, p)| p == &path) {
-            let shown = if label.starts_with("Windows") {
-                label.to_owned()
-            } else {
-                format!("Win {label}")
-            };
-            shortcut_items.push((shown, path));
+            shortcut_items.push((label, path));
         }
+    }
+    if let Some(user) = windows_user_dir()
+        && picker_dir_allowed(&user)
+        && user.is_dir()
+        && !shortcut_items.iter().any(|(_, p)| p == &user)
+    {
+        shortcut_items.push((tr("Windows 主目录", "Windows home").to_owned(), user));
     }
     if purpose != PickerPurpose::Folder
         && picker_dir_allowed(&workspace_root)
         && workspace_root.is_dir()
+        && !shortcut_items.iter().any(|(_, p)| p == &workspace_root)
     {
         shortcut_items.push((tr("工作区", "Workspace").to_owned(), workspace_root));
     }
@@ -9012,7 +9142,7 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         let empty_label = if !filter_query.trim().is_empty() {
             tr("没有符合筛选条件的文件", "No files match the filter")
         } else if purpose == PickerPurpose::Folder {
-            tr("此目录没有子文件夹", "No subfolders here")
+            tr("此目录为空", "This folder is empty")
         } else {
             tr("此目录没有匹配的文件", "No matching files here")
         };
@@ -9042,21 +9172,23 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
             } else {
                 format!("{:.1} MB", entry.size as f64 / (1024.0 * 1024.0))
             };
-            list = list.child(
-                row()
-                    .key(format!("picker-entry-{idx}"))
+            let actionable = is_dir || purpose != PickerPurpose::Folder;
+            let mut item = row()
+                .key(format!("picker-entry-{idx}"))
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(Color::TRANSPARENT);
+            if actionable {
+                item = item
                     .role("button")
                     .label(name.clone())
                     .focusable(true)
                     .press_on_return()
                     .cursor(Cursor::Pointer)
-                    .w_full()
-                    .h(32.0)
-                    .px(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(Color::TRANSPARENT)
                     .hover_fill(o.hover)
                     .press_fill(o.layer2)
                     .on_press(move |s: &mut State| {
@@ -9065,9 +9197,17 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
                         } else {
                             s.picker_choose(path.clone());
                         }
-                    })
-                    .child(icon(glyph, 15.0).color(if is_dir { o.accent } else { o.muted }))
-                    .child(text(name).font(f_body()).color(o.text).grow(1.0).truncate())
+                    });
+            }
+            list = list.child(
+                item.child(icon(glyph, 15.0).color(if is_dir { o.accent } else { o.muted }))
+                    .child(
+                        text(name)
+                            .font(f_body())
+                            .color(if actionable { o.text } else { o.muted })
+                            .grow(1.0)
+                            .truncate(),
+                    )
                     .child(text(detail).font(f_small()).color(o.faint)),
             );
         }
@@ -10434,5 +10574,58 @@ mod picker_tests {
             windows_display_path(Path::new("/mnt/c/Users/Derrick/Documents/mgiaudit")),
             "C:\\Users\\Derrick\\Documents\\mgiaudit"
         );
+        assert_eq!(normalize_picker_path(Path::new("D:")), PathBuf::from("/mnt/d"));
+        assert_eq!(normalize_picker_path(Path::new("d:\\")), PathBuf::from("/mnt/d"));
+        assert_eq!(
+            normalize_picker_path(Path::new("D:\\Projects")),
+            PathBuf::from("/mnt/d/Projects")
+        );
+        assert_eq!(
+            normalize_picker_path(Path::new("E:/Data/2025")),
+            PathBuf::from("/mnt/e/Data/2025")
+        );
+        assert_eq!(windows_display_path(Path::new("/mnt/e")), "E:\\");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn windows_drives_come_from_actual_mounts() {
+        let sample = concat!(
+            "C:\\134 /mnt/c 9p rw,noatime 0 0\n",
+            "D:\\134 /mnt/d 9p rw,noatime 0 0\n",
+            "none /mnt/e ext4 rw 0 0\n",
+            "none /mnt/wsl tmpfs rw 0 0\n",
+            "none /mnt/wslg tmpfs rw 0 0\n",
+            "X:\\134 /mnt/xdrv 9p rw 0 0\n",
+        );
+        assert_eq!(
+            parse_windows_drive_mounts(sample),
+            vec![
+                ('C', PathBuf::from("/mnt/c")),
+                ('D', PathBuf::from("/mnt/d")),
+            ]
+        );
+        assert!(parse_windows_drive_mounts("").is_empty());
+    }
+
+    #[test]
+    fn folder_picker_lists_files_and_filters_by_purpose() {
+        let dir = std::env::temp_dir().join(format!(
+            "mgiaudit-picker-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("book.xlsx"), b"x").unwrap();
+        std::fs::write(dir.join("notes.md"), b"x").unwrap();
+        std::fs::write(dir.join("data.txt"), b"x").unwrap();
+        let folder_entries = read_picker_entries(&dir, PickerPurpose::Folder).unwrap();
+        let folder_names: Vec<&str> = folder_entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(folder_names, vec!["sub", "book.xlsx", "data.txt", "notes.md"]);
+        let excel_entries = read_picker_entries(&dir, PickerPurpose::Excel).unwrap();
+        let excel_names: Vec<&str> = excel_entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(excel_names, vec!["sub", "book.xlsx"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

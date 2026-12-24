@@ -6,6 +6,8 @@
 
 ### Fixed
 
+- **选择工作区文件夹时未显示文件**：文件夹选择器不再过滤非目录项，当前目录下的 `.xlsx` / `.md` / `.txt` 等所有可见文件会与子文件夹一起展示（目录优先排序，文件呈灰显不可点击，仅用于查看目录内容；点击子目录进入，点击“选择此文件夹”确认）；非文件夹选择器仍按各自扩展名过滤。
+- **脱敏 / 还原完成卡片路径溢出**：完成卡片中的文件名与保存路径改为图标右侧纵向两行并各自截断（`col().grow(1.0).min_w(0.0)` + `truncate()`），长文件名/长路径不再撑出卡片边框。
 - **移除操作提示横幅**：桌面端不再在页面顶部显示 `s.notice` 成功/信息提示条（如切换“直接分析/先脱敏 · 再回答”、保存设置、保存工作区、脱敏/还原完成等操作提示），仅保留错误提示；操作结果通过页面状态与列表直接体现。
 - **WSL/无 root 环境客户端启动缺少 `libxkbcommon`**：`mgiaudit-rune-desktop` 支持用户级运行时目录
   `~/.local/share/mgiaudit-desktop/runtime/{lib,xkb}`，系统缺少 `libxkbcommon` 时自动注入
@@ -62,8 +64,11 @@
     `/mnt/c/Users/<用户>/Documents/mgiaudit`），上传/下载/会话/vault/日志统一落在 Windows 文档目录；
     工作区输入框/路径栏显示 `C:\Users\...` 形式，WSL 后端自动转换 Windows 路径与 `/mnt/<drive>` 路径。
   - 应用内文件选择器只浏览 Windows 目录：移除“Linux 主目录”“根目录 /”快捷入口，WSL 构建中同样限制在
-    `/mnt/<drive>` 并禁止向上越过 Windows 盘符根；快捷入口保留 Windows 下载/桌面/文档/OneDrive/主目录、
-    工作区与上传缓存；`@` 文件联想也不再展示非 Windows 目录。
+    `/mnt/<drive>` 并禁止向上越过 Windows 盘符根；快捷入口按部署电脑实际磁盘动态生成：Windows 原生扫描
+    可访问盘符，WSL 解析 `/proc/mounts` 中实际挂载的 drvfs/9p Windows 盘符（不会把空目录 `/mnt/e` 误当磁盘），
+    显示对应 `X 盘` 按钮与 Windows 主目录（移除 Win 下载 / Win 文档等特殊文件夹快捷方式），支持输入
+    `D:` / `D:\...` 直接跳转并浏览任意实际盘内文件夹；非文件夹选择时仍保留工作区与上传缓存；`@` 文件联想
+    同样不展示非 Windows 目录。
   - Rust 客户端 `ensure_backend` 查找 `daemon.json` 的默认位置同步改为 Windows AppData，使原生 Windows
     客户端与 WSL 后端共享同一份配置。
 - **Agent 核心统一为 OpenCode**：移除 `MGIAUDIT_AGENT_BACKEND=legacy` 开关，桌面端所有真实模型请求一律走
