@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
@@ -408,7 +408,8 @@ impl State {
         self.settings = value["boot"]["settings"].clone();
         apply_ui_preferences(&self.settings);
         if let Some(ws) = self.settings["workspace_dir"].as_str() {
-            self.workspace.replace_text(ws);
+            self.workspace
+                .replace_text(&windows_display_path(Path::new(ws)));
         }
         if !self.ui_loaded {
             self.sync_preference_fields();
@@ -863,6 +864,7 @@ impl State {
 
     fn apply_workspace_selection(&mut self, path: PathBuf, tx: &mut Tx) {
         let workspace = path.to_string_lossy().to_string();
+        let shown = windows_display_path(&path);
         let payload = json!({"workspace_dir": workspace});
         self.spawn_job(
             "正在切换工作区…",
@@ -871,14 +873,15 @@ impl State {
                 s.settings = value["settings"].clone();
                 apply_ui_preferences(&s.settings);
                 if let Some(ws) = s.settings["workspace_dir"].as_str() {
-                    s.workspace.replace_text(ws);
+                    s.workspace
+                        .replace_text(&windows_display_path(Path::new(ws)));
                 }
                 s.task_drafts.clear();
                 s.task_history = PromptHistory::default();
                 s.reset_task_draft();
                 s.sessions.clear();
                 s.page = Page::Task;
-                s.notice = Some(format!("已切换工作目录：{workspace}"));
+                s.notice = Some(format!("已切换工作目录：{shown}"));
                 s.refresh_all();
             },
         );
@@ -1208,16 +1211,17 @@ impl State {
     }
 
     fn open_picker(&mut self, purpose: PickerPurpose) {
+        let recent_ok = self.recent_dir.is_dir() && picker_dir_allowed(&self.recent_dir);
         let dir = if purpose == PickerPurpose::Folder {
             let typed = normalize_picker_path(Path::new(self.workspace.text.trim()));
-            if typed.is_dir() {
+            if typed.is_dir() && picker_dir_allowed(&typed) {
                 typed
-            } else if self.recent_dir.is_dir() {
+            } else if recent_ok {
                 self.recent_dir.clone()
             } else {
                 default_picker_dir()
             }
-        } else if self.recent_dir.is_dir() {
+        } else if recent_ok {
             self.recent_dir.clone()
         } else {
             default_picker_dir()
@@ -1225,7 +1229,7 @@ impl State {
         let mut picker = PickerState {
             purpose,
             cwd: dir.clone(),
-            path_edit: TextEdit::new(dir.to_string_lossy().as_ref()),
+            path_edit: TextEdit::new(&windows_display_path(&dir)),
             filter: TextEdit::new(""),
             entries: Vec::new(),
             error: None,
@@ -1242,6 +1246,16 @@ impl State {
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
+        if !picker_dir_allowed(&dir) {
+            picker.error = Some(
+                tr(
+                    "仅支持浏览 Windows 目录（例如 C:\\Users\\...）",
+                    "Only Windows folders are available (e.g. C:\\Users\\...)",
+                )
+                .into(),
+            );
+            return;
+        }
         if !dir.is_dir() {
             picker.error = Some(format!("目录不存在：{}", dir.display()));
             return;
@@ -1249,7 +1263,7 @@ impl State {
         match read_picker_entries(&dir, picker.purpose) {
             Ok(entries) => {
                 picker.cwd = dir.clone();
-                picker.path_edit.replace_text(dir.to_string_lossy().as_ref());
+                picker.path_edit.replace_text(&windows_display_path(&dir));
                 picker.filter.replace_text("");
                 picker.entries = entries;
                 picker.error = None;
@@ -1263,7 +1277,9 @@ impl State {
             .picker
             .as_ref()
             .and_then(|p| p.cwd.parent().map(Path::to_path_buf));
-        if let Some(parent) = parent {
+        if let Some(parent) = parent
+            && picker_dir_allowed(&parent)
+        {
             self.set_picker_dir(parent);
         }
     }
@@ -1272,7 +1288,9 @@ impl State {
         let Some(picker) = self.picker.take() else {
             return;
         };
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && picker_dir_allowed(parent)
+        {
             self.recent_dir = parent.to_path_buf();
         }
         match picker.purpose {
@@ -1294,10 +1312,11 @@ impl State {
             self.apply_workspace_selection(picker.cwd, tx);
             return;
         }
-        self.workspace.replace_text(picker.cwd.to_string_lossy().as_ref());
+        self.workspace
+            .replace_text(&windows_display_path(&picker.cwd));
         self.notice = Some(format!(
             "已选择工作区目录：{}，点击“保存并切换”生效。",
-            picker.cwd.display()
+            windows_display_path(&picker.cwd)
         ));
         tx.instant();
     }
@@ -2176,7 +2195,8 @@ impl State {
             |s, value| {
                 s.settings = value["settings"].clone();
                 if let Some(ws) = s.settings["workspace_dir"].as_str() {
-                    s.workspace.replace_text(ws);
+                    s.workspace
+                        .replace_text(&windows_display_path(Path::new(ws)));
                 }
                 s.notice = Some("工作区已保存。".into());
                 s.refresh_all();
@@ -2204,6 +2224,103 @@ fn home_dir() -> PathBuf {
         return PathBuf::from(home);
     }
     PathBuf::from(if cfg!(target_os = "windows") { "C:\\" } else { "/" })
+}
+
+fn desktop_home_dir() -> PathBuf {
+    if let Ok(raw) = std::env::var("MGIAUDIT_DESKTOP_HOME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("mgiaudit-desktop");
+        }
+        return home_dir()
+            .join("AppData")
+            .join("Roaming")
+            .join("mgiaudit-desktop");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(user) = windows_user_dir() {
+            return user
+                .join("AppData")
+                .join("Roaming")
+                .join("mgiaudit-desktop");
+        }
+        home_dir().join(".config").join("mgiaudit-desktop")
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_path_from_mount(path: &Path) -> Option<String> {
+    let mut comps = path.components();
+    if !matches!(comps.next(), Some(Component::RootDir)) {
+        return None;
+    }
+    match comps.next() {
+        Some(Component::Normal(v)) if v == "mnt" => {}
+        _ => return None,
+    }
+    let drive_os = match comps.next() {
+        Some(Component::Normal(v)) => v,
+        _ => return None,
+    };
+    let drive_str = drive_os.to_str()?;
+    let mut chars = drive_str.chars();
+    let letter = chars.next()?;
+    if !letter.is_ascii_alphabetic() || chars.next().is_some() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for comp in comps {
+        match comp {
+            Component::Normal(v) => parts.push(v.to_string_lossy().to_string()),
+            _ => return None,
+        }
+    }
+    let drive = letter.to_ascii_uppercase();
+    if parts.is_empty() {
+        Some(format!("{drive}:\\"))
+    } else {
+        Some(format!("{drive}:\\{}", parts.join("\\")))
+    }
+}
+
+fn picker_dir_allowed(path: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = path;
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if windows_users_root().is_some() || windows_drive_present() {
+            windows_path_from_mount(path).is_some()
+        } else {
+            true
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_drive_present() -> bool {
+    ["c", "d", "e", "f"]
+        .iter()
+        .any(|drive| PathBuf::from(format!("/mnt/{drive}")).is_dir())
+}
+
+fn windows_display_path(path: &Path) -> String {
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(win) = windows_path_from_mount(path) {
+            return win;
+        }
+    }
+    path.to_string_lossy().to_string()
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2264,6 +2381,29 @@ fn windows_user_dir() -> Option<PathBuf> {
     preferred.or_else(|| dirs.into_iter().next())
 }
 
+fn default_workspace_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        return home_dir().join("Documents").join("mgiaudit");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(user) = windows_user_dir() {
+            let docs = user.join("Documents");
+            let onedrive_docs = user.join("OneDrive").join("Documents");
+            let base = if docs.is_dir() {
+                docs
+            } else if onedrive_docs.is_dir() {
+                onedrive_docs
+            } else {
+                docs
+            };
+            return base.join("mgiaudit");
+        }
+        home_dir().join("mgiaudit-workspace")
+    }
+}
+
 fn windows_special_dirs() -> Vec<(&'static str, PathBuf)> {
     let mut out = Vec::new();
     if let Some(user) = windows_user_dir() {
@@ -2313,7 +2453,7 @@ fn windows_special_dirs() -> Vec<(&'static str, PathBuf)> {
 fn default_picker_dir() -> PathBuf {
     if let Ok(raw) = std::env::var("MGIAUDIT_PICKER_DIR") {
         let path = normalize_picker_path(Path::new(raw.trim()));
-        if path.is_dir() {
+        if path.is_dir() && picker_dir_allowed(&path) {
             return path;
         }
     }
@@ -2368,15 +2508,22 @@ fn normalize_picker_path(path: &Path) -> PathBuf {
             let rest = text[3..].replace('\\', "/");
             text = format!("/mnt/{drive}/{}", rest.trim_start_matches('/'));
         } else if text == "~" {
-            text = home_dir().to_string_lossy().to_string();
+            text = windows_user_dir()
+                .unwrap_or_else(home_dir)
+                .to_string_lossy()
+                .to_string();
         } else if let Some(rest) = text.strip_prefix("~/") {
-            text = home_dir().join(rest).to_string_lossy().to_string();
+            text = windows_user_dir()
+                .unwrap_or_else(home_dir)
+                .join(rest)
+                .to_string_lossy()
+                .to_string();
         }
         let path = PathBuf::from(text);
         if path.is_absolute() {
             path
         } else {
-            home_dir().join(path)
+            windows_user_dir().unwrap_or_else(home_dir).join(path)
         }
     }
 }
@@ -2646,8 +2793,8 @@ fn task_suggestions(s: &State, trigger: &TaskTrigger) -> Vec<SuggestionItem> {
             let per_root = if query.is_empty() { 4 } else { 4 };
             let mut seen: Vec<PathBuf> = Vec::new();
             let mut roots: Vec<(String, PathBuf)> = Vec::new();
-            if s.recent_dir.is_dir() {
-                roots.push((format!("当前目录 {}", s.recent_dir.display()), s.recent_dir.clone()));
+            if s.recent_dir.is_dir() && picker_dir_allowed(&s.recent_dir) {
+                roots.push((format!("当前目录 {}", windows_display_path(&s.recent_dir)), s.recent_dir.clone()));
             }
             for (label, path) in windows_special_dirs() {
                 if path == s.recent_dir || roots.iter().any(|(_, p)| p == &path) {
@@ -2689,41 +2836,43 @@ fn task_suggestions(s: &State, trigger: &TaskTrigger) -> Vec<SuggestionItem> {
                         .as_str()
                         .map(PathBuf::from)
                 })
-                .unwrap_or_else(|| home_dir().join("mgiaudit-workspace"));
-            for item in &s.files {
-                if out.len() >= 8 {
-                    break;
+                .unwrap_or_else(default_workspace_dir);
+            if picker_dir_allowed(&workspace_root) {
+                for item in &s.files {
+                    if out.len() >= 8 {
+                        break;
+                    }
+                    let name = as_str(item, "name");
+                    let rel = as_str(item, "path");
+                    if name.is_empty() || rel.is_empty() {
+                        continue;
+                    }
+                    let path = workspace_root.join(&rel);
+                    if !is_suggestion_file(&path) {
+                        continue;
+                    }
+                    if !query.is_empty()
+                        && !name.to_lowercase().contains(query)
+                        && !rel.to_lowercase().contains(query)
+                    {
+                        continue;
+                    }
+                    if seen.contains(&path) {
+                        continue;
+                    }
+                    seen.push(path.clone());
+                    out.push(SuggestionItem {
+                        key: format!("suggest-workspace-{}", out.len()),
+                        title: name.clone(),
+                        detail: format!("工作区 · {rel}"),
+                        is_command: false,
+                        action: SuggestionAction::AttachFile {
+                            path,
+                            name,
+                            workspace_rel: Some(rel),
+                        },
+                    });
                 }
-                let name = as_str(item, "name");
-                let rel = as_str(item, "path");
-                if name.is_empty() || rel.is_empty() {
-                    continue;
-                }
-                let path = workspace_root.join(&rel);
-                if !is_suggestion_file(&path) {
-                    continue;
-                }
-                if !query.is_empty()
-                    && !name.to_lowercase().contains(query)
-                    && !rel.to_lowercase().contains(query)
-                {
-                    continue;
-                }
-                if seen.contains(&path) {
-                    continue;
-                }
-                seen.push(path.clone());
-                out.push(SuggestionItem {
-                    key: format!("suggest-workspace-{}", out.len()),
-                    title: name.clone(),
-                    detail: format!("工作区 · {rel}"),
-                    is_command: false,
-                    action: SuggestionAction::AttachFile {
-                        path,
-                        name,
-                        workspace_rel: Some(rel),
-                    },
-                });
             }
         }
     }
@@ -2909,7 +3058,7 @@ impl State {
                         let root = self.settings["workspace"]["root"]
                             .as_str()
                             .map(PathBuf::from)
-                            .unwrap_or_else(|| home_dir().join("mgiaudit-workspace"));
+                            .unwrap_or_else(default_workspace_dir);
                         self.begin_inspect_doc(root.join(rel));
                     }
                 } else {
@@ -3151,13 +3300,7 @@ fn ensure_backend() -> Result<String, String> {
             stdout.trim()
         ));
     }
-    let home = std::env::var("MGIAUDIT_DESKTOP_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            home_dir()
-                .join(".config")
-                .join("mgiaudit-desktop")
-        });
+    let home = desktop_home_dir();
     if let Ok(text) = std::fs::read_to_string(home.join("daemon.json"))
         && let Ok(value) = serde_json::from_str::<Value>(&text)
         && let Some(url) = value["url"].as_str()
@@ -4975,7 +5118,11 @@ fn page_task(s: &State, o: Pal) -> El {
     composer = composer.child(toolbar);
 
     let ws_text = match s.settings["workspace_dir"].as_str() {
-        Some(ws) => format!("{} · {ws}", tr("本地工作区", "Workspace")),
+        Some(ws) => format!(
+            "{} · {}",
+            tr("本地工作区", "Workspace"),
+            windows_display_path(Path::new(ws))
+        ),
         None => tr("本地工作区", "Workspace").to_owned(),
     };
     let ws_row = row()
@@ -6829,7 +6976,8 @@ fn settings_nav(s: &State, o: Pal) -> El {
     );
     let ws = s.settings["workspace_dir"]
         .as_str()
-        .unwrap_or_else(|| tr("未配置", "Not configured"));
+        .map(|ws| windows_display_path(Path::new(ws)))
+        .unwrap_or_else(|| tr("未配置", "Not configured").to_owned());
     let prefs = &s.settings["preferences"];
     let language = match prefs["language"].as_str().unwrap_or("zh") {
         "en" => "EN",
@@ -6914,8 +7062,8 @@ fn page_settings(s: &State, o: Pal) -> El {
         )
         .child(
             text(tr(
-                "上传、下载、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。Windows 目录优先（默认 Downloads / Desktop / Documents）。",
-                "Uploads, downloads, masked/restored files, vault and logs are stored here. Windows folders are preferred by default (Downloads / Desktop / Documents).",
+                "上传、下载、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。默认 Documents\\mgiaudit；文件选择器仅浏览 Windows 目录（Downloads / Desktop / Documents / OneDrive）。",
+                "Uploads, downloads, masked/restored files, vault and logs are stored here. Default: Documents\\mgiaudit; the picker only browses Windows folders (Downloads / Desktop / Documents / OneDrive).",
             ))
                 .font(f_body())
                 .color(o.muted)
@@ -8718,7 +8866,13 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
             text_input(&picker.path_edit, f_mono())
                 .key("picker-path")
                 .label(tr("目录路径", "Folder path"))
-                .placeholder(tr("输入目录路径后回车", "Type a folder path and press Enter"), o.faint)
+                .placeholder(
+                    tr(
+                        "输入 Windows 目录路径（如 C:\\Users\\...）后回车",
+                        "Type a Windows folder path (e.g. C:\\Users\\...) and press Enter",
+                    ),
+                    o.faint,
+                )
                 .color(o.text)
                 .grow(1.0)
                 .h(34.0)
@@ -8784,20 +8938,20 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
     let workspace_uploads = s.settings["workspace"]["uploads"]
         .as_str()
         .map(PathBuf::from)
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && picker_dir_allowed(path))
         .or_else(|| {
             cwd.parent()
                 .map(Path::to_path_buf)
                 .map(|parent| parent.join("uploads"))
-                .filter(|path| path.is_dir())
+                .filter(|path| path.is_dir() && picker_dir_allowed(path))
         });
     let workspace_root = s.settings["workspace"]["root"]
         .as_str()
         .map(PathBuf::from)
-        .unwrap_or_else(|| home_dir().join("mgiaudit-workspace"));
+        .unwrap_or_else(default_workspace_dir);
     let mut shortcuts = row().w_full().gap(6.0).flex_wrap();
     let mut shortcut_items: Vec<(String, PathBuf)> = Vec::new();
-    // Windows 目录优先
+    // Only Windows directories are exposed in the picker shortcuts.
     for (label, path) in windows_special_dirs() {
         if !shortcut_items.iter().any(|(_, p)| p == &path) {
             let shown = if label.starts_with("Windows") {
@@ -8808,11 +8962,12 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
             shortcut_items.push((shown, path));
         }
     }
-    if purpose != PickerPurpose::Folder {
+    if purpose != PickerPurpose::Folder
+        && picker_dir_allowed(&workspace_root)
+        && workspace_root.is_dir()
+    {
         shortcut_items.push((tr("工作区", "Workspace").to_owned(), workspace_root));
     }
-    shortcut_items.push((tr("Linux 主目录", "Home").to_owned(), home_dir()));
-    shortcut_items.push((tr("根目录", "Root /").to_owned(), PathBuf::from("/")));
     for (idx, (label, path)) in shortcut_items.into_iter().enumerate() {
         if !path.is_dir() {
             continue;
@@ -10265,5 +10420,26 @@ mod picker_tests {
         assert!(PickerPurpose::Processed.accepts(Path::new("a.xlsx")));
         assert!(!PickerPurpose::Processed.accepts(Path::new("a.xls")));
         assert!(!PickerPurpose::Folder.accepts(Path::new("a.xlsx")));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn picker_only_accepts_windows_mount_paths() {
+        assert_eq!(
+            windows_path_from_mount(Path::new("/mnt/c/Users/Derrick/Downloads")).as_deref(),
+            Some("C:\\Users\\Derrick\\Downloads")
+        );
+        assert_eq!(
+            windows_path_from_mount(Path::new("/mnt/d/")).as_deref(),
+            Some("D:\\")
+        );
+        assert!(windows_path_from_mount(Path::new("/home/derrick")).is_none());
+        assert!(windows_path_from_mount(Path::new("/")).is_none());
+        assert!(windows_path_from_mount(Path::new("/mnt/wsl/share")).is_none());
+        assert!(windows_path_from_mount(Path::new("/mnt/cd/Users")).is_none());
+        assert_eq!(
+            windows_display_path(Path::new("/mnt/c/Users/Derrick/Documents/mgiaudit")),
+            "C:\\Users\\Derrick\\Documents\\mgiaudit"
+        );
     }
 }

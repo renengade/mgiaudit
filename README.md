@@ -54,7 +54,7 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
 
 原生版功能：
 - **新建 / LLM 对话**：侧栏精简为 **新建 / 脱敏 / 还原** 三个模块（设置固定入口在侧栏底部）。
-  `@` 列出当前目录文件（Windows 下载 / 桌面 / 文档优先，其次工作区）并引用，
+  `@` 列出当前目录文件（仅 Windows 下载 / 桌面 / 文档等 Windows 目录，其次当前工作区）并引用，
   `/` 调出命令面板（`/mask`、`/restore`、`/analyze`、`/files`、`/policy`、`/audit`、`/model`、
   `/workspace`、`/prefs`、`/clear`、`/help`）；通过 `/` 命令跳转到脱敏、还原、下载或设置页后，点击主区域标题栏左侧的“返回”按钮或按 `Esc` 会回到原来的对话/输入页并保留当前会话与草稿。支持点击 `+` 添加附件。**会话按 OpenCode / Pi 方式管理**：
   每次发送自动创建或续写会话（标题取自首条问题），完整保留多轮用户/助手消息与附件并持久化到
@@ -77,7 +77,8 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
   Harness 摘要转为 Markdown 渲染在回复中。
 - **OpenCode Agent 核心（唯一 Agent 后端）**：所有真实模型请求均由 Python 守护进程启动/复用隔离的
   `opencode serve` sidecar（独立 `HOME`/XDG/配置/SQLite/随机端口/密码，位于
-  `~/.config/mgiaudit-desktop/opencode/`；需要已安装 OpenCode v2+ CLI，或设置 `MGIAUDIT_OPENCODE_BIN`），
+  `%APPDATA%\mgiaudit-desktop\opencode\`（WSL 后端为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop/opencode/`）；
+  需要已安装 OpenCode v2+ CLI，或设置 `MGIAUDIT_OPENCODE_BIN`），
   项目不再保留其他 Agent 后端或 `MGIAUDIT_AGENT_BACKEND` 切换开关。启动时通过 `/api/info` 校验
   OpenCode 版本（v2+；v1 会给出明确升级错误），后续升级随 `opencode` 发布跟进；MCP 工具清单或提示词
   变化会改变配置指纹，自动重启 sidecar 以加载新工具。使用专用 primary agent `mgiaudit`：
@@ -88,7 +89,7 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
       `mgiaudit_inspect_dataset` / `mgiaudit_run_code`）；原始上传文件始终留在 Python 守护进程内。
     - **沙盒工具（唯一的读写与 bash 入口）**：`sandbox_list` / `sandbox_read` / `sandbox_write` /
       `sandbox_bash`（OpenCode 侧为 `mgiaudit_sandbox_*`）。每个 OpenCode 会话拥有独立的沙盒工作区
-      `~/.config/mgiaudit-desktop/sandbox/<会话哈希>/workspace/`（沙盒内挂载为 `/workspace`）：
+      `%APPDATA%\mgiaudit-desktop\sandbox\<会话哈希>\workspace\`（WSL 下为 `/mnt/c/Users/<用户>/AppData/Roaming/...`；沙盒内挂载为 `/workspace`）：
       读写工具只接受 `/workspace` 内相对路径，拒绝绝对路径、`..` 穿越与符号链接逃逸；
       `sandbox_bash` 通过 bubblewrap 运行 `/bin/bash -c`：`--unshare-net/pid/ipc/uts`、只读宿主根、
       用 tmpfs 遮蔽 home/桌面配置/项目目录/凭据目录（仅 `/workspace` 与私有 `/tmp` 可写）、
@@ -115,7 +116,10 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
 - **设置**：采用左侧“设置项目”导航 + 右侧详情页布局，左侧列出
   **本地工作区 / LLM API 连接 / 偏好设置 / 脱敏与还原日志**，右侧只展示当前选中项
   （也可用 `/prefs` 直达偏好设置）。
-  本地工作区支持文件夹选择器修改（Windows 目录优先，支持 `C:\Users\...` 路径）；LLM API 连接支持自定义
+  本地工作区支持文件夹选择器修改（选择器仅浏览 Windows 目录、路径栏显示 `C:\Users\...` 并支持直接输入
+  Windows 路径）；默认配置目录为 Windows `%APPDATA%\mgiaudit-desktop`（WSL 后端同样写到
+  `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop`），默认工作区为
+  `%USERPROFILE%\Documents\mgiaudit`（详见 [`WINDOWS.md`](WINDOWS.md)）；LLM API 连接支持自定义
   Base URL / 模型 / API Key / **思考强度**（默认 / 最低 / 低 / 中 / 高，对应 `reasoning_effort` 参数，
   默认不发送，仅支持该参数的模型/网关生效），默认 **OpenCode Go**
   （`https://opencode.ai/inference/go/openai/v1`），内置 OpenCode Go / DeepSeek / GLM / Kimi / Qwen 预设，
@@ -173,8 +177,10 @@ MGIAUDIT_RUNE_FOREGROUND=1 ./mgiaudit-rune-desktop
   上传/下载/会话/日志与脱敏还原文件目录）；设置页仍保留“浏览…然后保存并切换”的方式。
 - **窗口控制**：Windows 11 风格自定义标题栏按钮（最小化、最大化/还原、关闭），`F11` 切换全屏。
 - **后台启动**：启动脚本默认以独立会话（`setsid` + `nohup`）拉起桌面进程并立即返回，关闭终端后窗口继续运行。
-- **应用内文件选择器**：不依赖 XDG desktop portal，可在应用内浏览 Windows 下载/桌面/文档、工作区、
-  主目录、根目录或输入 Windows 路径选择 `.xlsx/.xls/.csv/.docx/.pdf`，适配 WSL2 无 portal 环境。
+- **应用内文件选择器**：不依赖 XDG desktop portal，**仅浏览 Windows 目录**：快捷入口为 Windows 下载 /
+  桌面 / 文档 / OneDrive / Windows 主目录（以及工作区与上传缓存），在 WSL 构建中同样限制在 Windows 盘符
+  （`/mnt/c`、`/mnt/d` 等）并显示为 `C:\Users\...` 路径，输入 Windows 路径可直接跳转；不提供 Linux 主目录 /
+  `/` 根目录入口。
 
 后台守护进程辅助命令（通常由桌面版自动管理）：
 ```bash

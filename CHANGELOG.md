@@ -52,6 +52,19 @@
 
 ### Changed
 
+- **Windows 优先的默认目录与文件选择器**：
+  - 配置/状态目录改为 Windows 规范位置 `%APPDATA%\mgiaudit-desktop\`（`settings.json`、`daemon.json`、
+    `daemon.log`、`opencode/`、`sandbox/`）；WSL 后端自动定位 `/mnt/c/Users/<用户>/AppData/Roaming/...`，
+    不再使用 WSL 的 `~/.config/mgiaudit-desktop`；首次加载时会把旧 WSL 路径下已有的 `settings.json`
+    自动复制迁移（新路径已有配置时不覆盖），`MGIAUDIT_DESKTOP_HOME` 仍可显式覆盖。
+  - 默认工作区改为 `%USERPROFILE%\Documents\mgiaudit`（WSL 下为
+    `/mnt/c/Users/<用户>/Documents/mgiaudit`），上传/下载/会话/vault/日志统一落在 Windows 文档目录；
+    工作区输入框/路径栏显示 `C:\Users\...` 形式，WSL 后端自动转换 Windows 路径与 `/mnt/<drive>` 路径。
+  - 应用内文件选择器只浏览 Windows 目录：移除“Linux 主目录”“根目录 /”快捷入口，WSL 构建中同样限制在
+    `/mnt/<drive>` 并禁止向上越过 Windows 盘符根；快捷入口保留 Windows 下载/桌面/文档/OneDrive/主目录、
+    工作区与上传缓存；`@` 文件联想也不再展示非 Windows 目录。
+  - Rust 客户端 `ensure_backend` 查找 `daemon.json` 的默认位置同步改为 Windows AppData，使原生 Windows
+    客户端与 WSL 后端共享同一份配置。
 - **Agent 核心统一为 OpenCode**：移除 `MGIAUDIT_AGENT_BACKEND=legacy` 开关，桌面端所有真实模型请求一律走
   OpenCode agent 核心（MCP 工具循环、会话、上下文压缩、权限均由 OpenCode 驱动）；原 Python 单轮流水线仅
   保留为显式 `mock` 离线测试夹具，不调用模型、不再作为可选后端。会话失效重建与删除时同步清理本地数据集与

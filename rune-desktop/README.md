@@ -49,7 +49,8 @@ GPU UI framework (Rust).
 - **OpenCode Agent core (route A)**: this is the only real agent backend; all non-mock model
   requests use an isolated `opencode serve` sidecar managed by the Python daemon
   (`src/mgiaudit/desktop/opencode_bridge.py`; separate HOME/XDG dirs, config, SQLite and random
-  port/password under `~/.config/mgiaudit-desktop/opencode/`, requires `opencode` v2+ CLI or
+  port/password under `%APPDATA%\mgiaudit-desktop\opencode\` (WSL: `/mnt/c/Users/<user>/AppData/Roaming/...`),
+  requires `opencode` v2+ CLI or
   `MGIAUDIT_OPENCODE_BIN`). Startup validates the OpenCode major version (v1 is rejected with an
   upgrade message), and upgrades follow OpenCode releases; MCP catalog changes are part of the
   config fingerprint so the sidecar restarts to pick up new tools. It defines a dedicated primary

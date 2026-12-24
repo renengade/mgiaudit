@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,7 +14,7 @@ from typing import Any
 from mgiaudit.harness import DEFAULT_HARNESS, normalise_harness
 from mgiaudit.wincompat import secure_fd
 
-DEFAULT_WORKSPACE = Path.home() / "mgiaudit-workspace"
+APP_DIR_NAME = "mgiaudit-desktop"
 DEFAULT_UI = {"font_size": 13.5, "font_family": "sans"}
 DEFAULT_PREFERENCES = {
     "language": "zh",
@@ -37,13 +39,165 @@ DEFAULT_LLM = {
 }
 
 
+def _is_windows_native() -> bool:
+    return os.name == "nt"
+
+
+@functools.lru_cache(maxsize=1)
+def _proc_version_is_wsl() -> bool:
+    try:
+        text = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "microsoft" in text.lower()
+
+
+def _is_wsl() -> bool:
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    return _proc_version_is_wsl()
+
+
+def _windows_drive_to_wsl_path(text: str) -> Path | None:
+    """Convert ``C:\\Users\\...`` / ``C:/Users/...`` to ``/mnt/c/Users/...``."""
+    raw = str(text or "").strip().strip('"')
+    if len(raw) >= 3 and raw[0].isalpha() and raw[1] == ":" and raw[2] in "\\/":
+        drive = raw[0].lower()
+        rest = raw[3:].replace("\\", "/").lstrip("/")
+        return Path("/mnt") / drive / rest if rest else Path("/mnt") / drive
+    return None
+
+
+def _windows_users_dirs() -> list[Path]:
+    roots: list[Path] = []
+    for drive in "cdefghijklmnopqrstuvwxyz":
+        users = Path("/mnt") / drive / "Users"
+        if users.is_dir():
+            roots.append(users)
+    return roots
+
+
+@functools.lru_cache(maxsize=1)
+def _detect_windows_user_profile() -> Path | None:
+    excluded = {"public", "default", "default user", "all users"}
+    linux_user = (
+        (os.environ.get("USER") or os.environ.get("USERNAME") or "").strip().casefold()
+    )
+    candidates: list[Path] = []
+    for users in _windows_users_dirs():
+        try:
+            entries = sorted(users.iterdir(), key=lambda p: p.name.casefold())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if not entry.is_dir():
+                    continue
+            except OSError:
+                continue
+            if entry.name.casefold() in excluded:
+                continue
+            candidates.append(entry)
+    if linux_user:
+        for candidate in candidates:
+            if candidate.name.casefold() == linux_user:
+                return candidate
+    preferred = [
+        candidate
+        for candidate in candidates
+        if any(
+            (candidate / name).is_dir()
+            for name in ("AppData", "Downloads", "Desktop", "Documents")
+        )
+    ]
+    if preferred:
+        return preferred[0]
+    if candidates:
+        return candidates[0]
+    # Fallback for unusual layouts: ask cmd.exe (cwd on the Windows drive avoids
+    # the UNC working-directory warning emitted when launched from a WSL path).
+    cmd = None
+    for probe in ("cmd.exe", "/mnt/c/Windows/System32/cmd.exe"):
+        if probe == "cmd.exe" or Path(probe).is_file():
+            cmd = probe
+            break
+    if cmd:
+        try:
+            result = subprocess.run(
+                [cmd, "/d", "/c", "echo %USERPROFILE%"],
+                cwd="/mnt/c" if Path("/mnt/c").is_dir() else "/",
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=3,
+                check=False,
+            )
+            for line in result.stdout.splitlines():
+                converted = _windows_drive_to_wsl_path(line.strip())
+                if converted is not None and converted.is_dir():
+                    return converted
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return None
+
+
+def _windows_user_profile() -> Path | None:
+    if _is_windows_native():
+        raw = os.environ.get("USERPROFILE") or str(Path.home())
+        return Path(raw) if raw else None
+    if _is_wsl():
+        return _detect_windows_user_profile()
+    return None
+
+
+def _windows_appdata_dir() -> Path | None:
+    if _is_windows_native():
+        raw = (os.environ.get("APPDATA") or "").strip()
+        if raw:
+            return Path(raw)
+        profile = _windows_user_profile()
+        return profile / "AppData" / "Roaming" if profile else None
+    if _is_wsl():
+        profile = _windows_user_profile()
+        return profile / "AppData" / "Roaming" if profile else None
+    return None
+
+
+def _windows_documents_dir() -> Path | None:
+    profile = _windows_user_profile()
+    if profile is None:
+        return None
+    documents = profile / "Documents"
+    onedrive_docs = profile / "OneDrive" / "Documents"
+    if not documents.is_dir() and onedrive_docs.is_dir():
+        return onedrive_docs
+    return documents
+
+
+def default_workspace() -> Path:
+    """Default workspace: Windows Documents\\mgiaudit (also when backend runs in WSL)."""
+    documents = _windows_documents_dir()
+    if documents is not None:
+        return documents / "mgiaudit"
+    return Path.home() / "mgiaudit-workspace"
+
+
+def _legacy_desktop_home() -> Path:
+    xdg = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / APP_DIR_NAME
+
+
 def desktop_home() -> Path:
     override = os.environ.get("MGIAUDIT_DESKTOP_HOME", "").strip()
-    root = (
-        Path(override).expanduser()
-        if override
-        else Path.home() / ".config" / "mgiaudit-desktop"
-    )
+    if override:
+        root = Path(override).expanduser()
+    else:
+        # On Windows, and on WSL (where the desktop is still primarily a
+        # Windows application), keep configuration under %APPDATA% so it is
+        # stored on the Windows side rather than in the WSL home directory.
+        appdata = _windows_appdata_dir()
+        root = appdata / APP_DIR_NAME if appdata is not None else _legacy_desktop_home()
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -63,7 +217,7 @@ def daemon_log_path() -> Path:
 def default_settings() -> dict[str, Any]:
     return {
         "version": 1,
-        "workspace_dir": str(DEFAULT_WORKSPACE),
+        "workspace_dir": str(default_workspace()),
         "close_behavior": "background",  # background | quit
         "ui": dict(DEFAULT_UI),
         "preferences": dict(DEFAULT_PREFERENCES),
@@ -72,7 +226,41 @@ def default_settings() -> dict[str, Any]:
     }
 
 
+def _migrate_legacy_settings() -> None:
+    """Copy settings.json from the old WSL/Linux config path when missing."""
+    target = settings_path()
+    if target.exists():
+        return
+    legacy_home = _legacy_desktop_home()
+    try:
+        if legacy_home.resolve() == target.parent.resolve():
+            return
+    except OSError:
+        pass
+    legacy = legacy_home / "settings.json"
+    try:
+        if not legacy.is_file():
+            return
+        data = legacy.read_bytes()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".settings-", dir=str(target.parent))
+        try:
+            secure_fd(fd, tmp_name, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(tmp_name, target)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 def load_settings() -> dict[str, Any]:
+    _migrate_legacy_settings()
     defaults = default_settings()
     path = settings_path()
     try:
@@ -86,7 +274,9 @@ def load_settings() -> dict[str, Any]:
         settings["workspace_dir"] = raw["workspace_dir"].strip()
     if raw.get("close_behavior") in {"background", "quit"}:
         settings["close_behavior"] = raw["close_behavior"]
-    settings["ui"] = _normalise_ui(raw.get("ui") if isinstance(raw.get("ui"), dict) else {})
+    settings["ui"] = _normalise_ui(
+        raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
+    )
     settings["preferences"] = _normalise_preferences(
         raw.get("preferences") if isinstance(raw.get("preferences"), dict) else {}
     )
@@ -185,7 +375,7 @@ def _normalise_llm(raw: dict[str, Any]) -> dict[str, Any]:
 def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
     cleaned = {
         "version": 1,
-        "workspace_dir": str(settings.get("workspace_dir") or DEFAULT_WORKSPACE),
+        "workspace_dir": str(settings.get("workspace_dir") or default_workspace()),
         "close_behavior": settings.get("close_behavior")
         if settings.get("close_behavior") in {"background", "quit"}
         else "background",
@@ -217,9 +407,11 @@ def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     api_key = str(llm.pop("api_key", "") or "")
     llm["has_api_key"] = bool(api_key)
     return {
-        "workspace_dir": str(settings.get("workspace_dir") or DEFAULT_WORKSPACE),
+        "workspace_dir": str(settings.get("workspace_dir") or default_workspace()),
         "close_behavior": settings.get("close_behavior", "background"),
-        "ui": _normalise_ui(settings.get("ui") if isinstance(settings.get("ui"), dict) else {}),
+        "ui": _normalise_ui(
+            settings.get("ui") if isinstance(settings.get("ui"), dict) else {}
+        ),
         "preferences": _normalise_preferences(
             settings.get("preferences")
             if isinstance(settings.get("preferences"), dict)
@@ -234,7 +426,8 @@ def validate_workspace(raw: Any) -> Path:
     text = str(raw or "").strip()
     if not text:
         raise ValueError("工作区目录不能为空。")
-    path = Path(text).expanduser()
+    converted = _windows_drive_to_wsl_path(text) if _is_wsl() else None
+    path = converted if converted is not None else Path(text).expanduser()
     if not path.is_absolute():
         path = (Path.home() / path).resolve()
     if path.exists() and not path.is_dir():
