@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- **移除操作提示横幅**：桌面端不再在页面顶部显示 `s.notice` 成功/信息提示条（如切换“直接分析/先脱敏 · 再回答”、保存设置、保存工作区、脱敏/还原完成等操作提示），仅保留错误提示；操作结果通过页面状态与列表直接体现。
 - **WSL/无 root 环境客户端启动缺少 `libxkbcommon`**：`mgiaudit-rune-desktop` 支持用户级运行时目录
   `~/.local/share/mgiaudit-desktop/runtime/{lib,xkb}`，系统缺少 `libxkbcommon` 时自动注入
   `LD_LIBRARY_PATH`/`XKB_CONFIG_ROOT`（并提示系统安装命令）；README 补充缺库、xkeyboard-config 与

@@ -178,6 +178,7 @@ struct State {
     busy: bool,
     busy_msg: String,
     error: Option<String>,
+    #[allow(dead_code)]
     notice: Option<String>,
     runs: Vec<Value>,
     files: Vec<Value>,
@@ -10113,22 +10114,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(text(err.clone()).font(f_body()).color(o.text).wrap()),
         );
     }
-    if let Some(notice) = &s.notice {
-        has_banner = true;
-        banners = banners.child(
-            row()
-                .w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(o.input)
-                .border(1.0, o.border_weak)
-                .gap(8.0)
-                .center_y()
-                .child(icon(&ic::CHECK, 15.0).color(o.accent))
-                .child(text(notice.clone()).font(f_body()).color(o.muted).wrap()),
-        );
-    }
-
     let page = match s.page {
         Page::Task => page_task(s, o),
         Page::Mask => page_mask(s, o),
