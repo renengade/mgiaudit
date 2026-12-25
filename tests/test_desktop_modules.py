@@ -620,7 +620,7 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     assert settings["ui"] == {"font_size": 13.5, "font_family": "sans"}
     assert settings["preferences"] == {
         "language": "zh",
-        "theme": "everforest",
+        "theme": "opencode",
         "zoom": 1.0,
         "send_shortcut": "enter",
         "composer_max_lines": 8,
@@ -747,7 +747,7 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     assert len(normalized["harness"]["custom_instructions"]) == 2000
     assert normalized["preferences"] == {
         "language": "zh",
-        "theme": "everforest",
+        "theme": "opencode",
         "zoom": 1.0,
         "send_shortcut": "enter",
         "composer_max_lines": 16,

@@ -48,18 +48,18 @@ impl Page {
     fn labels(self) -> (&'static str, &'static str) {
         if ui_language_en() {
             match self {
-                Page::Task => ("新建", "New"),
-                Page::Mask => ("Mask", "Mask"),
-                Page::Restore => ("Restore", "Restore"),
-                Page::Files => ("Downloads", "Files"),
+                Page::Task => ("New chat", "New"),
+                Page::Mask => ("Mask data", "Mask"),
+                Page::Restore => ("Restore data", "Restore"),
+                Page::Files => ("Files & downloads", "Files"),
                 Page::Settings => ("Settings", "Settings"),
             }
         } else {
             match self {
-                Page::Task => ("新建", "New"),
-                Page::Mask => ("脱敏", "Mask"),
-                Page::Restore => ("还原", "Restore"),
-                Page::Files => ("下载", "Files"),
+                Page::Task => ("新建对话", "New"),
+                Page::Mask => ("数据脱敏", "Mask"),
+                Page::Restore => ("数据还原", "Restore"),
+                Page::Files => ("文件与下载", "Files"),
                 Page::Settings => ("设置", "Settings"),
             }
         }
@@ -68,10 +68,25 @@ impl Page {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsSection {
-    Workspace,
+    Appearance,
+    Composer,
+    Harness,
     Api,
-    Preferences,
+    Workspace,
     Audit,
+    About,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteAction {
+    NewSession,
+    Goto(Page),
+    GotoSettings(SettingsSection),
+    ToggleSidebar,
+    CycleTheme,
+    Refresh,
+    Help,
+    OpenPalette,
 }
 
 struct DocField {
@@ -180,6 +195,13 @@ struct State {
     error: Option<String>,
     #[allow(dead_code)]
     notice: Option<String>,
+    app_version: String,
+    app_menu_open: bool,
+    palette_open: bool,
+    palette_query: TextEdit,
+    palette_popup_text: String,
+    palette_index: usize,
+    settings_search: TextEdit,
     runs: Vec<Value>,
     files: Vec<Value>,
     audits: Vec<Value>,
@@ -292,6 +314,13 @@ impl State {
             busy_msg: String::new(),
             error: None,
             notice: None,
+            app_version: "0.4.0".to_owned(),
+            app_menu_open: false,
+            palette_open: false,
+            palette_query: TextEdit::default(),
+            palette_popup_text: String::new(),
+            palette_index: 0,
+            settings_search: TextEdit::default(),
             runs: Vec::new(),
             files: Vec::new(),
             audits: Vec::new(),
@@ -308,7 +337,7 @@ impl State {
             archived_sessions_open: false,
             session_messages: Vec::new(),
             task_mask_first: false,
-            settings_section: SettingsSection::Workspace,
+            settings_section: SettingsSection::Appearance,
             excel: None,
             excel_states: json!({}),
             excel_output: TextEdit::default(),
@@ -352,7 +381,7 @@ impl State {
             ui_font_family: "sans".to_owned(),
             ui_loaded: false,
             pref_language: "zh".to_owned(),
-            pref_theme: "everforest".to_owned(),
+            pref_theme: "opencode".to_owned(),
             pref_zoom: 1.0,
             pref_send_shortcut: "enter".to_owned(),
             pref_max_lines: 8,
@@ -406,6 +435,9 @@ impl State {
             .as_array()
             .cloned()
             .unwrap_or_default();
+        if let Some(version) = value["boot"]["app"]["version"].as_str() {
+            self.app_version = version.to_owned();
+        }
         self.settings = value["boot"]["settings"].clone();
         apply_ui_preferences(&self.settings);
         if let Some(ws) = self.settings["workspace_dir"].as_str() {
@@ -1482,7 +1514,7 @@ impl State {
         self.pref_language = prefs["language"].as_str().unwrap_or("zh").to_owned();
         self.pref_theme = prefs["theme"]
             .as_str()
-            .unwrap_or("everforest")
+            .unwrap_or("opencode")
             .to_owned();
         self.pref_zoom = prefs["zoom"].as_f64().unwrap_or(1.0).clamp(0.8, 1.5);
         self.pref_send_shortcut = prefs["send_shortcut"]
@@ -1626,7 +1658,7 @@ impl State {
         self.ui_font_size.replace_text("13.5");
         self.ui_font_family = "sans".to_owned();
         self.pref_language = "zh".to_owned();
-        self.pref_theme = "everforest".to_owned();
+        self.pref_theme = "opencode".to_owned();
         self.pref_zoom = 1.0;
         self.pref_send_shortcut = "enter".to_owned();
         self.pref_max_lines = 8;
@@ -3013,6 +3045,89 @@ impl State {
         &mut self.task_question
     }
 
+    fn open_top_page(&mut self, page: Page, tx: &mut Tx) {
+        if page == Page::Settings && self.page != Page::Settings {
+            self.settings_section = SettingsSection::Appearance;
+        }
+        self.page = page;
+        self.app_menu_open = false;
+        self.palette_open = false;
+        tx.color_motion(Spring::new(0.18, 0.0));
+        tx.motion(Spring::new(0.24, 0.0));
+    }
+
+    fn open_palette(&mut self, tx: &mut Tx) {
+        self.app_menu_open = false;
+        self.palette_open = true;
+        self.palette_index = 0;
+        self.palette_popup_text.clear();
+        self.palette_query.replace_text("");
+        tx.focus("palette-input", false);
+        tx.instant();
+    }
+
+    fn close_palette(&mut self) {
+        self.palette_open = false;
+        self.palette_index = 0;
+        self.palette_popup_text.clear();
+        self.palette_query.replace_text("");
+    }
+
+    fn palette_edit_changed(&mut self) -> &mut TextEdit {
+        // Like the task suggestions popup, arrow-key selection syncs the
+        // caret and triggers this accessor; only reset when text changed.
+        if self.palette_popup_text != self.palette_query.text {
+            self.palette_popup_text = self.palette_query.text.clone();
+            self.palette_index = 0;
+        }
+        &mut self.palette_query
+    }
+
+    fn close_app_menu(&mut self) {
+        self.app_menu_open = false;
+    }
+
+    fn run_palette_action(&mut self, action: PaletteAction, tx: &mut Tx) {
+        if matches!(action, PaletteAction::OpenPalette) {
+            self.app_menu_open = false;
+            self.palette_open = true;
+            self.palette_query.replace_text("");
+            tx.instant();
+            return;
+        }
+        self.palette_open = false;
+        self.app_menu_open = false;
+        match action {
+            PaletteAction::OpenPalette => {}
+            PaletteAction::NewSession => self.start_new_session(tx),
+            PaletteAction::Goto(page) => self.open_top_page(page, tx),
+            PaletteAction::GotoSettings(section) => {
+                self.page = Page::Settings;
+                self.settings_section = section;
+                tx.color_motion(Spring::new(0.18, 0.0));
+                tx.motion(Spring::new(0.24, 0.0));
+            }
+            PaletteAction::ToggleSidebar => {
+                self.toggle_sidebar();
+                tx.color_motion(Spring::new(0.2, 0.0));
+            }
+            PaletteAction::CycleTheme => {
+                self.pref_theme = match self.pref_theme.as_str() {
+                    "opencode" => "light".to_owned(),
+                    "light" => "everforest".to_owned(),
+                    _ => "opencode".to_owned(),
+                };
+                self.save_preferences();
+            }
+            PaletteAction::Refresh => self.refresh_all(),
+            PaletteAction::Help => {
+                self.page = Page::Task;
+                self.help_modal = true;
+                tx.instant();
+            }
+        }
+    }
+
     fn run_command(&mut self, cmd: &'static str, tx: &mut Tx) {
         match cmd {
             "/mask" | "/policy" => {
@@ -3040,7 +3155,7 @@ impl State {
             }
             "/prefs" => {
                 self.page = Page::Settings;
-                self.settings_section = SettingsSection::Preferences;
+                self.settings_section = SettingsSection::Appearance;
                 self.notice = None;
             }
             "/analyze" => {
@@ -3467,9 +3582,9 @@ fn fetch_refresh(base: &str) -> Result<Value, String> {
 // Everforest visual language (original mgiaudit desktop / OpenCode Rune v1)
 // ---------------------------------------------------------------------------
 
-const SIDEBAR_W: f32 = 302.0;
-const SIDEBAR_COLLAPSED_W: f32 = 62.0;
-const TITLEBAR_H: f32 = 36.0;
+const SIDEBAR_W: f32 = 278.0;
+const SIDEBAR_COLLAPSED_W: f32 = 58.0;
+const TITLEBAR_H: f32 = 44.0;
 
 fn wordmark_pin_el(s: &State, _o: Pal) -> El {
     let colors = wordmark::WmColors::everforest();
@@ -3600,53 +3715,8 @@ struct Pal {
 
 fn pal() -> Pal {
     match ui_theme() {
-        1 => {
-            let ink = Color::srgb(0xf0f2f6);
-            Pal {
-                root: Color::srgb(0x111318),
-                panel: Color::srgb(0x181b22),
-                surface: Color::srgb(0x20242d),
-                layer2: Color::srgb(0x2a2f3a),
-                input: Color::srgb(0x171a21),
-                border: ink.alpha(0.14),
-                border_weak: ink.alpha(0.08),
-                text: ink,
-                fg_soft: Color::srgb(0xd3d8e2),
-                muted: Color::srgb(0x9aa3b2),
-                faint: Color::srgb(0x77808f),
-                accent: Color::srgb(0x6ea8fe),
-                accent_hover: Color::srgb(0x8bb8ff),
-                accent_ink: Color::srgb(0x0b1220),
-                hover: Color::srgb(0x232833),
-                pick_hover: Color::srgb(0x2b3342),
-                success: Color::srgb(0x7ee787),
-                danger: Color::srgb(0xff7b72),
-            }
-        }
-        2 => {
-            let ink = Color::srgb(0x2e3238);
-            Pal {
-                root: Color::srgb(0xe9e3d5),
-                panel: Color::srgb(0xf7f4ec),
-                surface: Color::srgb(0xfffdf8),
-                layer2: Color::srgb(0xe8e1d3),
-                input: Color::srgb(0xf2ede2),
-                border: ink.alpha(0.14),
-                border_weak: ink.alpha(0.08),
-                text: ink,
-                fg_soft: Color::srgb(0x414750),
-                muted: Color::srgb(0x5f6772),
-                faint: Color::srgb(0x848b95),
-                accent: Color::srgb(0x3f7d5a),
-                accent_hover: Color::srgb(0x4d946c),
-                accent_ink: Color::srgb(0xffffff),
-                hover: Color::srgb(0xe7e0d2),
-                pick_hover: Color::srgb(0xded7c8),
-                success: Color::srgb(0x3f7d5a),
-                danger: Color::srgb(0xc14b45),
-            }
-        }
-        _ => {
+        // Everforest Dark (mgiaudit origin theme, kept as an option).
+        0 => {
             let cream = Color::srgb(0xd3c6aa);
             let green = Color::srgb(0xa7c080);
             Pal {
@@ -3670,12 +3740,60 @@ fn pal() -> Pal {
                 danger: Color::srgb(0xe67e80),
             }
         }
+        // Neutral light theme (OpenCode Rune light-like).
+        2 => {
+            let ink = Color::srgb(0x1f1f1f);
+            Pal {
+                root: Color::srgb(0xf1f1f1),
+                panel: Color::srgb(0xffffff),
+                surface: Color::srgb(0xf8f8f8),
+                layer2: Color::srgb(0xeeeeee),
+                input: Color::srgb(0xf6f6f6),
+                border: ink.alpha(0.13),
+                border_weak: ink.alpha(0.075),
+                text: ink,
+                fg_soft: Color::srgb(0x3d3d3d),
+                muted: Color::srgb(0x676767),
+                faint: Color::srgb(0x8f8f8f),
+                accent: Color::srgb(0x3f7d5a),
+                accent_hover: Color::srgb(0x4b9069),
+                accent_ink: Color::srgb(0xffffff),
+                hover: Color::srgb(0xf0f0f0),
+                pick_hover: Color::srgb(0xe6e6e6),
+                success: Color::srgb(0x3f7d5a),
+                danger: Color::srgb(0xc14b45),
+            }
+        }
+        // Default: neutral OpenCode Rune-style dark shell with mgiaudit green accent.
+        _ => {
+            let ink = Color::srgb(0xededed);
+            Pal {
+                root: Color::srgb(0x151515),
+                panel: Color::srgb(0x1c1c1c),
+                surface: Color::srgb(0x242424),
+                layer2: Color::srgb(0x2f2f2f),
+                input: Color::srgb(0x202020),
+                border: ink.alpha(0.12),
+                border_weak: ink.alpha(0.07),
+                text: ink,
+                fg_soft: Color::srgb(0xd2d2d2),
+                muted: Color::srgb(0x9c9c9c),
+                faint: Color::srgb(0x707070),
+                accent: Color::srgb(0xa7c080),
+                accent_hover: Color::srgb(0xb9cf98),
+                accent_ink: Color::srgb(0x141814),
+                hover: Color::srgb(0x292929),
+                pick_hover: Color::srgb(0x333333),
+                success: Color::srgb(0xa7c080),
+                danger: Color::srgb(0xe06c75),
+            }
+        }
     }
 }
 
 static UI_FONT_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f800000);
 static UI_FONT_MONO: AtomicBool = AtomicBool::new(false);
-static UI_THEME: AtomicU8 = AtomicU8::new(0);
+static UI_THEME: AtomicU8 = AtomicU8::new(1);
 static UI_LANGUAGE_EN: AtomicBool = AtomicBool::new(false);
 static UI_ZOOM_BITS: AtomicU32 = AtomicU32::new(0x3f800000);
 static UI_SEND_ENTER_NEWLINE: AtomicBool = AtomicBool::new(false);
@@ -3943,12 +4061,12 @@ fn apply_ui_preferences(settings: &Value) {
     let prefs = &settings["preferences"];
     let language = prefs["language"].as_str().unwrap_or("zh");
     UI_LANGUAGE_EN.store(language == "en", Ordering::Relaxed);
-    let theme = prefs["theme"].as_str().unwrap_or("everforest");
+    let theme = prefs["theme"].as_str().unwrap_or("opencode");
     UI_THEME.store(
         match theme {
-            "opencode" => 1,
+            "everforest" => 0,
             "light" => 2,
-            _ => 0,
+            _ => 1,
         },
         Ordering::Relaxed,
     );
@@ -4002,10 +4120,6 @@ fn f_heading() -> TextStyle {
 
 fn f_mono() -> TextStyle {
     ui_style(12.0, 400.0, 19.0, true)
-}
-
-fn f_nav() -> TextStyle {
-    ui_style(14.0, 400.0, 20.0, false)
 }
 
 fn f_input() -> TextStyle {
@@ -4253,8 +4367,168 @@ fn caption_button(
         }))
 }
 
-fn titlebar(o: Pal, maximized: bool) -> El {
+fn top_action(
+    key: &'static str,
+    glyph: &'static Icon,
+    label: &'static str,
+    active: bool,
+    o: Pal,
+) -> El {
+    ui_icon_button(key, glyph, label, false, if active { o.text } else { o.muted }, o)
+        .size(30.0, 30.0)
+        .fill(if active { o.hover } else { Color::TRANSPARENT })
+        .no_window_drag()
+}
+
+fn tab_badge_label(page: Page) -> &'static str {
+    match page {
+        Page::Task => "M",
+        Page::Mask => tr("脱", "D"),
+        Page::Restore => tr("还", "R"),
+        Page::Files => tr("文", "F"),
+        Page::Settings => tr("设", "S"),
+    }
+}
+
+fn top_tab(
+    key: impl Into<String>,
+    page: Page,
+    title: String,
+    active: bool,
+    running: bool,
+    o: Pal,
+) -> El {
+    let badge = tab_badge_label(page);
+    let mut tab = row()
+        .key(key.into())
+        .role("tab")
+        .label(title.clone())
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .no_window_drag()
+        .h(30.0)
+        .max_w(210.0)
+        .min_w(58.0)
+        .px(7.0)
+        .gap(7.0)
+        .center_y()
+        .radius(8.0)
+        .fill(if active { o.surface } else { Color::TRANSPARENT })
+        .border(1.0, if active { o.border_weak } else { Color::TRANSPARENT })
+        .hover_fill(if active { o.surface } else { o.hover })
+        .press_fill(o.layer2)
+        .hover_group()
+        .on_press(move |s: &mut State, tx: &mut Tx| s.open_top_page(page, tx))
+        .child(
+            row()
+                .size(18.0, 18.0)
+                .center()
+                .radius(5.0)
+                .fill(if active { o.accent } else { o.layer2 })
+                .child(
+                    text(badge)
+                        .font(ui_style(10.0, 650.0, 12.0, false))
+                        .color(if active { o.accent_ink } else { o.muted }),
+                ),
+        )
+        .child(
+            text(title)
+                .font(f_label())
+                .color(if active { o.text } else { o.muted })
+                .group_color(o.text)
+                .truncate(),
+        );
+    if running {
+        tab = tab.child(
+            row()
+                .size(7.0, 7.0)
+                .radius(3.5)
+                .fill(o.success)
+                .a11y_hidden(),
+        );
+    }
+    tab
+}
+
+fn topbar(s: &State, o: Pal, maximized: bool) -> El {
     let max_icon = if maximized { &WIN_RESTORE } else { &WIN_MAX };
+    let task_title = s
+        .current_session_id
+        .as_deref()
+        .and_then(|id| {
+            s.sessions
+                .iter()
+                .find(|item| as_str(item, "id") == id)
+                .map(|item| as_str(item, "title"))
+        })
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| tr("新建对话", "New chat").to_owned());
+    let mut tabs = row()
+        .h_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .gap(3.0)
+        .center_y()
+        .px(4.0)
+        .no_window_drag()
+        .child(top_tab(
+            "tab-task",
+            Page::Task,
+            task_title,
+            s.page == Page::Task,
+            s.task_phase.active(),
+            o,
+        ))
+        .child(top_tab(
+            "tab-mask",
+            Page::Mask,
+            tr("数据脱敏", "Mask data").to_owned(),
+            s.page == Page::Mask,
+            false,
+            o,
+        ))
+        .child(top_tab(
+            "tab-restore",
+            Page::Restore,
+            tr("数据还原", "Restore data").to_owned(),
+            s.page == Page::Restore,
+            false,
+            o,
+        ))
+        .child(top_tab(
+            "tab-files",
+            Page::Files,
+            tr("文件与下载", "Files").to_owned(),
+            s.page == Page::Files,
+            false,
+            o,
+        ));
+    if s.page == Page::Settings {
+        tabs = tabs.child(top_tab(
+            "tab-settings",
+            Page::Settings,
+            tr("设置", "Settings").to_owned(),
+            true,
+            false,
+            o,
+        ));
+    }
+    tabs = tabs.child(
+        ui_icon_button(
+            "top-new",
+            &ic::PLUS,
+            tr("新建对话", "New chat"),
+            false,
+            o.muted,
+            o,
+        )
+        .size(28.0, 28.0)
+        .no_window_drag()
+        .help(tr("新建对话", "New chat"))
+        .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
+    );
+
     row()
         .key("titlebar")
         .w_full()
@@ -4264,14 +4538,66 @@ fn titlebar(o: Pal, maximized: bool) -> El {
         .child(
             row()
                 .h_full()
-                .px(14.0)
+                .px(8.0)
+                .gap(2.0)
                 .center_y()
                 .child(
-                    wordmark_static_el(o)
-                        .key("brand-wordmark")
-                        .size(98.0, 17.0),
+                    top_action(
+                        "top-sidebar",
+                        &ic::SIDEBAR,
+                        tr("切换侧栏", "Toggle sidebar"),
+                        s.sidebar_open,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.toggle_sidebar();
+                        tx.color_motion(Spring::new(0.2, 0.0));
+                    }),
+                )
+                .child(
+                    top_action(
+                        "top-menu",
+                        &ic::GRID_PLUS,
+                        tr("应用菜单", "App menu"),
+                        s.app_menu_open,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.app_menu_open = !s.app_menu_open;
+                        s.palette_open = false;
+                        tx.instant();
+                    }),
+                )
+                .child(
+                    top_action(
+                        "top-palette",
+                        &ic::MAGNIFYING_GLASS,
+                        tr("命令面板 (Ctrl+K)", "Command palette (Ctrl+K)"),
+                        s.palette_open,
+                        o,
+                    )
+                    .on_press(|s: &mut State, tx: &mut Tx| s.open_palette(tx)),
+                )
+                .child(
+                    row()
+                        .key("top-brand")
+                        .role("button")
+                        .label("MGIAdit")
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .no_window_drag()
+                        .h(28.0)
+                        .px(7.0)
+                        .center()
+                        .radius(7.0)
+                        .hover_fill(o.hover)
+                        .press_fill(o.layer2)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.open_top_page(Page::Task, tx))
+                        .child(wordmark_static_el(o).size(82.0, 14.2)),
                 ),
         )
+        .child(tabs)
         .child(spacer())
         .child(
             caption_button("win-min", &WIN_MIN, tr("最小化", "Minimize"), false)
@@ -4308,8 +4634,8 @@ fn nav_button(
     active: bool,
     expanded: bool,
 ) -> El {
-    let ink = if active { o.text } else { o.faint };
-    let hover_ink = if active { o.text } else { o.muted };
+    let ink = if active { o.text } else { o.muted };
+    let hover_ink = o.text;
     let mut item = row()
         .key(format!("nav-{page:?}"))
         .role("button")
@@ -4317,7 +4643,7 @@ fn nav_button(
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
-        .h(40.0)
+        .h(36.0)
         .center_y()
         .radius(8.0)
         .fill(if active { o.hover } else { Color::TRANSPARENT })
@@ -4329,7 +4655,7 @@ fn nav_button(
                 s.start_new_session(tx);
             } else if s.page != page {
                 if page == Page::Settings {
-                    s.settings_section = SettingsSection::Workspace;
+                    s.settings_section = SettingsSection::Appearance;
                 }
                 s.page = page;
                 tx.color_motion(Spring::new(0.18, 0.0));
@@ -4339,12 +4665,12 @@ fn nav_button(
     if expanded {
         item = item
             .w_full()
-            .px(13.0)
-            .gap(13.0)
-            .child(icon(glyph, 19.0).color(ink).group_color(hover_ink))
+            .px(10.0)
+            .gap(10.0)
+            .child(icon(glyph, 17.0).color(ink).group_color(hover_ink))
             .child(
                 text(label.to_owned())
-                    .font(f_nav())
+                    .font(f_label())
                     .color(ink)
                     .group_color(hover_ink)
                     .grow(1.0)
@@ -4352,9 +4678,9 @@ fn nav_button(
             );
     } else {
         item = item
-            .w(46.0)
+            .w(44.0)
             .center()
-            .child(icon(glyph, 19.0).color(ink).group_color(hover_ink));
+            .child(icon(glyph, 17.0).color(ink).group_color(hover_ink));
     }
     item
 }
@@ -4374,7 +4700,7 @@ fn session_list_row(
     let id = as_str(session, "id");
     let title = as_str(session, "title");
     let updated_raw = parsed_date(&as_str(session, "updated_at"));
-    let updated: String = updated_raw.chars().take(16).collect();
+    let updated: String = updated_raw.chars().skip(5).take(11).collect();
     let count = as_u64(session, "message_count");
     let active = s.current_session_id.as_deref() == Some(id.as_str());
     let id_click = id.clone();
@@ -4390,8 +4716,8 @@ fn session_list_row(
             }
         ))
         .w_full()
-        .h(48.0)
-        .gap(4.0)
+        .h(34.0)
+        .gap(2.0)
         .center_y()
         .radius(8.0)
         .fill(if active { o.hover } else { Color::TRANSPARENT })
@@ -4406,9 +4732,9 @@ fn session_list_row(
                 .cursor(Cursor::Pointer)
                 .grow(1.0)
                 .min_w(0.0)
-                .h(42.0)
+                .h(31.0)
                 .px(8.0)
-                .gap(10.0)
+                .gap(8.0)
                 .center_y()
                 .radius(7.0)
                 .hover_fill(o.hover)
@@ -4422,29 +4748,28 @@ fn session_list_row(
                         } else {
                             &ic::COMMENT
                         },
-                        16.0,
+                        14.0,
                     )
                     .color(if active { o.accent } else { o.faint })
                     .group_color(o.muted),
                 )
                 .child(
-                    col()
+                    text(title)
+                        .font(f_label())
+                        .color(if active { o.text } else { o.muted })
+                        .group_color(o.text)
                         .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(title)
-                                .font(f_label())
-                                .color(if active { o.text } else { o.muted })
-                                .group_color(o.text)
-                                .truncate(),
-                        )
-                        .child(
-                            text(format!("{updated} · {count} {}", tr("条", "msgs")))
-                                .font(f_small())
-                                .color(o.faint)
-                                .truncate(),
-                        ),
+                        .truncate(),
+                )
+                .child(
+                    text(if updated.is_empty() {
+                        format!("{count}")
+                    } else {
+                        updated
+                    })
+                    .font(f_small())
+                    .color(o.faint)
+                    .truncate(),
                 ),
         );
     if archived {
@@ -4499,59 +4824,105 @@ fn session_list_row(
     out
 }
 
+fn sidebar_section_label(label: &'static str, o: Pal) -> El {
+    row()
+        .w_full()
+        .h(26.0)
+        .px(12.0)
+        .pt(6.0)
+        .pb(2.0)
+        .center_y()
+        .child(
+            text(label)
+                .font(ui_style(10.5, 600.0, 14.0, false))
+                .color(o.faint),
+        )
+}
+
 fn sidebar(s: &State, o: Pal) -> El {
     let expanded = s.sidebar_open;
-    let mut inner = col()
+    let inner = col()
         .key("sidebar-inner")
         .w(SIDEBAR_W)
         .h_full()
         .min_h(0.0)
-        .fill(o.root);
+        .fill(o.panel);
 
-    inner = inner.child(
-        row()
-            .w_full()
-            .h(46.0)
-            .px(if expanded { 14.0 } else { 15.0 })
-            .gap(8.0)
-            .center_y()
-            .child(
-                ui_icon_button(
-                    "sidebar-toggle",
-                    if expanded {
-                        &ic::SIDEBAR_ACTIVE
-                    } else {
-                        &ic::SIDEBAR
-                    },
-                    if expanded {
-                        tr("收起侧栏", "Collapse sidebar")
-                    } else {
-                        tr("展开侧栏", "Expand sidebar")
-                    },
-                    false,
-                    o.faint,
-                    o,
+    let mut inner = inner;
+    if expanded {
+        inner = inner.child(
+            row()
+                .w_full()
+                .h(52.0)
+                .px(14.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("MGIADIT AGENT")
+                        .font(ui_style(11.5, 650.0, 15.0, false))
+                        .color(o.muted)
+                        .grow(1.0)
+                        .truncate(),
                 )
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.toggle_sidebar();
-                    tx.color_motion(Spring::new(0.2, 0.0));
-                }),
-            ),
-    );
+                .child(
+                    row()
+                        .h(20.0)
+                        .px(6.0)
+                        .center()
+                        .radius(5.0)
+                        .fill(o.accent.alpha(0.14))
+                        .child(
+                            text("LOCAL")
+                                .font(ui_style(9.5, 650.0, 11.0, false))
+                                .color(o.accent),
+                        ),
+                ),
+        );
+    } else {
+        inner = inner.child(
+            row()
+                .w(SIDEBAR_COLLAPSED_W)
+                .h(52.0)
+                .center()
+                .child(
+                    row()
+                        .size(32.0, 32.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(o.accent.alpha(0.14))
+                        .child(
+                            text("M")
+                                .font(ui_style(13.0, 650.0, 17.0, false))
+                                .color(o.accent),
+                        ),
+                ),
+        );
+    }
 
+    inner = inner.child(sidebar_section_label(tr("核心功能", "CORE FEATURES"), o));
     let mut nav = col()
         .w_full()
         .gap(2.0)
-        .px(if expanded { 10.0 } else { 8.0 })
-        .pt(8.0);
+        .px(if expanded { 10.0 } else { 7.0 })
+        .pb(6.0);
     for (page, label, glyph) in [
-        (Page::Task, tr("新建", "New"), &ic::NEW_SESSION),
-        (Page::Mask, tr("脱敏", "Mask"), &ic::SHIELD),
-        (Page::Restore, tr("还原", "Restore"), &ic::ARROW_UNDO_DOWN),
+        (
+            Page::Task,
+            tr("新建对话", "New chat"),
+            &ic::NEW_SESSION,
+        ),
+        (Page::Mask, tr("数据脱敏", "Mask data"), &ic::SHIELD),
+        (
+            Page::Restore,
+            tr("数据还原", "Restore data"),
+            &ic::ARROW_UNDO_DOWN,
+        ),
+        (Page::Files, tr("文件与下载", "Files & downloads"), &ic::DOWNLOAD),
     ] {
         nav = nav.child(nav_button(page, label, glyph, o, s.page == page, expanded));
     }
     inner = inner.child(nav);
+    inner = inner.child(hairline("sidebar-nav-rule", o.border_weak).mx(10.0));
 
     if expanded {
         let active_count = s
@@ -4567,14 +4938,14 @@ fn sidebar(s: &State, o: Pal) -> El {
         inner = inner.child(
             row()
                 .w_full()
-                .h(32.0)
-                .mt(22.0)
-                .px(20.0)
-                .gap(8.0)
+                .h(30.0)
+                .px(12.0)
+                .pt(10.0)
+                .gap(6.0)
                 .center_y()
                 .child(
-                    text(tr("会话", "Sessions"))
-                        .font(f_nav())
+                    text(tr("会话", "SESSIONS"))
+                        .font(ui_style(10.5, 600.0, 14.0, false))
                         .color(o.faint)
                         .grow(1.0),
                 )
@@ -4592,12 +4963,12 @@ fn sidebar(s: &State, o: Pal) -> El {
                         o.faint,
                         o,
                     )
-                    .size(26.0, 26.0)
+                    .size(24.0, 24.0)
                     .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
                 ),
         );
 
-        let mut sessions_col = col().w_full().gap(2.0).px(10.0).pt(2.0);
+        let mut sessions_col = col().w_full().gap(1.0).px(8.0).pt(2.0);
         if active_count == 0 && archived_count == 0 {
             sessions_col = sessions_col.child(
                 col()
@@ -4606,13 +4977,13 @@ fn sidebar(s: &State, o: Pal) -> El {
                     .gap(3.0)
                     .child(
                         text(tr("还没有会话", "No sessions yet"))
-                            .font(f_label())
+                            .font(f_small())
                             .color(o.muted),
                     )
                     .child(
                         text(tr(
-                            "在首页输入问题或引用文件，发送后会自动创建会话。",
-                            "Type a question or attach a file on the home screen to start a session.",
+                            "在对话页提问或引用文件后会自动创建会话。",
+                            "Ask a question or attach files on the chat page to start a session.",
                         ))
                             .font(f_small())
                             .color(o.faint)
@@ -4650,8 +5021,8 @@ fn sidebar(s: &State, o: Pal) -> El {
                         .press_on_return()
                         .cursor(Cursor::Pointer)
                         .w_full()
-                        .h(34.0)
-                        .mt(6.0)
+                        .h(30.0)
+                        .mt(4.0)
                         .px(8.0)
                         .gap(6.0)
                         .center_y()
@@ -4669,7 +5040,7 @@ fn sidebar(s: &State, o: Pal) -> El {
                                 } else {
                                     &ic::CHEVRON_RIGHT
                                 },
-                                13.0,
+                                12.0,
                             )
                             .color(o.faint),
                         )
@@ -4718,9 +5089,10 @@ fn sidebar(s: &State, o: Pal) -> El {
     inner = inner.child(
         col()
             .w_full()
-            .px(if expanded { 10.0 } else { 8.0 })
+            .px(if expanded { 10.0 } else { 7.0 })
             .pb(10.0)
-            .pt(6.0)
+            .pt(4.0)
+            .child(hairline("sidebar-settings-rule", o.border_weak).mb(6.0))
             .child(nav_button(
                 Page::Settings,
                 tr("设置", "Settings"),
@@ -4738,8 +5110,10 @@ fn sidebar(s: &State, o: Pal) -> El {
         .min_w(0.0)
         .shrink_by(0.0)
         .live_width(s.sidebar_w.smooth(Spring::new(0.28, 0.0)).rest_within(0.25))
-        .fill(o.root)
-        .clip_rounded(0.0)
+        .fill(o.panel)
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .border(1.0, o.border_weak)
         .child(inner)
 }
 
@@ -4799,12 +5173,12 @@ fn page_task(s: &State, o: Pal) -> El {
         .key("task-composer")
         .w_full()
         .gap(0.0)
-        .padding(16.0)
+        .padding(14.0)
         .pb(10.0)
-        .radius(18.0)
+        .radius(14.0)
         .fill(o.surface)
-        .border(1.0, o.border_weak)
-        .shadow(18.0, 40.0, Color::BLACK.alpha(0.22));
+        .border(1.0, o.border)
+        .shadow(16.0, 36.0, Color::BLACK.alpha(0.28));
 
     // Queued prompts (OpenCode Rune's queue face): visible above the draft while
     // a response is running; each can be removed or the whole queue cleared.
@@ -4916,21 +5290,10 @@ fn page_task(s: &State, o: Pal) -> El {
 
     // Auto-growing prompt editor ported from OpenCode Rune's composer: grows
     // from one line up to the preference max lines, then scrolls internally.
-    let shortcut_hint = if ui_return_inserts_newline() {
-        tr(
-            "Ctrl/⌘+Enter 发送，Enter 换行",
-            "Ctrl/⌘+Enter sends, Enter inserts newline",
-        )
-    } else {
-        tr(
-            "Enter 发送，Shift+Enter 换行",
-            "Enter sends, Shift+Enter inserts newline",
-        )
-    };
     let placeholder_text = if ui_language_en() {
-        format!("Ask a question, @ files, / commands ({shortcut_hint})…")
+        "Ask anything — / commands, @ files…".to_owned()
     } else {
-        format!("输入问题，@ 引用文件，/ 调用命令（{shortcut_hint}）…")
+        "输入问题，/ 调用命令，@ 引用文件…".to_owned()
     };
     let input = auto_grow(
         text_input(&s.task_question, f_input())
@@ -5275,6 +5638,83 @@ fn page_task(s: &State, o: Pal) -> El {
             .child(composer)
             .child(ws_row);
         root = root.child(composer_area);
+        let mut quick = row()
+            .key("landing-quick-actions")
+            .w_full()
+            .max_w(760.0)
+            .gap(10.0)
+            .pt(18.0);
+        for (glyph, title, detail, page) in [
+            (
+                &ic::SHIELD,
+                tr("数据脱敏", "Mask data"),
+                tr(
+                    "Excel 逐列策略 · Word / PDF 字段级脱敏",
+                    "Excel column policies · Word / PDF field masking",
+                ),
+                Page::Mask,
+            ),
+            (
+                &ic::ARROW_UNDO_DOWN,
+                tr("数据还原", "Restore data"),
+                tr(
+                    "本机 vault 一键还原 · 处理后表格还原",
+                    "Local vault restore · processed workbook restore",
+                ),
+                Page::Restore,
+            ),
+            (
+                &ic::DOWNLOAD,
+                tr("文件与下载", "Files & downloads"),
+                tr(
+                    "浏览工作区文件、打开位置与文件管理",
+                    "Browse workspace files, reveal and manage files",
+                ),
+                Page::Files,
+            ),
+        ] {
+            quick = quick.child(
+                col()
+                    .key(format!("landing-action-{:?}", page))
+                    .role("button")
+                    .label(title.to_owned())
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .padding(12.0)
+                    .gap(5.0)
+                    .radius(11.0)
+                    .fill(o.surface)
+                    .border(1.0, o.border_weak)
+                    .hover_fill(o.hover)
+                    .hover_border(o.accent.alpha(0.35))
+                    .press_fill(o.layer2)
+                    .hover_group()
+                    .on_press(move |s: &mut State, tx: &mut Tx| s.open_top_page(page, tx))
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(icon(glyph, 16.0).color(o.accent).group_color(o.accent_hover))
+                            .child(
+                                text(title)
+                                    .font(f_label())
+                                    .color(o.text)
+                                    .grow(1.0)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        text(detail)
+                            .font(f_small())
+                            .color(o.muted)
+                            .truncate(),
+                    ),
+            );
+        }
+        root = root.child(quick);
         return root;
     }
 
@@ -7029,10 +7469,9 @@ fn audit_card(s: &State, o: Pal) -> El {
     panel
 }
 
-fn settings_nav_button(
+fn settings_rail_item(
     key: &'static str,
-    title: &'static str,
-    subtitle: String,
+    label: &'static str,
     glyph: &'static Icon,
     active: bool,
     section: SettingsSection,
@@ -7041,27 +7480,17 @@ fn settings_nav_button(
     row()
         .key(key)
         .role("button")
-        .label(title.to_owned())
+        .label(label.to_owned())
         .focusable(true)
         .press_on_return()
         .cursor(Cursor::Pointer)
         .w_full()
-        .min_h(54.0)
+        .h(34.0)
         .px(10.0)
-        .pt(8.0)
-        .pb(8.0)
-        .gap(10.0)
+        .gap(9.0)
         .center_y()
-        .radius(10.0)
+        .radius(8.0)
         .fill(if active { o.hover } else { Color::TRANSPARENT })
-        .border(
-            1.0,
-            if active {
-                o.accent.alpha(0.35)
-            } else {
-                Color::TRANSPARENT
-            },
-        )
         .hover_fill(o.hover)
         .press_fill(o.layer2)
         .hover_group()
@@ -7072,109 +7501,361 @@ fn settings_nav_button(
             }
         })
         .child(
-            icon(glyph, 17.0)
-                .color(if active { o.accent } else { o.muted })
+            icon(glyph, 16.0)
+                .color(if active { o.text } else { o.muted })
                 .group_color(o.text),
         )
         .child(
-            col()
+            text(label)
+                .font(f_label())
+                .color(if active { o.text } else { o.muted })
+                .group_color(o.text)
                 .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(title)
-                        .font(f_label())
-                        .color(if active { o.text } else { o.muted })
-                        .group_color(o.text),
-                )
-                .child(text(subtitle).font(f_small()).color(o.faint).truncate()),
+                .truncate(),
         )
 }
 
-fn settings_nav(s: &State, o: Pal) -> El {
-    let llm = &s.settings["llm"];
-    let api_model = llm["model"]
-        .as_str()
-        .unwrap_or_else(|| tr("未配置", "Not configured"));
-    let has_key = llm["has_api_key"].as_bool().unwrap_or(false);
-    let api_sub = format!(
-        "{} · {}",
-        api_model,
-        if has_key {
-            tr("Key 已配置", "Key set")
-        } else {
-            tr("未配置 Key", "No key")
+fn settings_group_label(label: &'static str, o: Pal) -> El {
+    row()
+        .w_full()
+        .h(26.0)
+        .px(10.0)
+        .pt(10.0)
+        .pb(2.0)
+        .center_y()
+        .child(
+            text(label)
+                .font(ui_style(10.5, 600.0, 14.0, false))
+                .color(o.faint),
+        )
+}
+
+fn settings_rail(s: &State, o: Pal) -> El {
+    let query = s.settings_search.text.trim().to_lowercase();
+    let active = s.settings_section;
+    let prefs: Vec<(&'static str, &'static str, &'static Icon, SettingsSection)> = vec![
+        (
+            "settings-nav-appearance",
+            tr("外观", "Appearance"),
+            &ic::APPEARANCE,
+            SettingsSection::Appearance,
+        ),
+        (
+            "settings-nav-composer",
+            tr("输入与会话", "Composer & sessions"),
+            &ic::SLIDERS,
+            SettingsSection::Composer,
+        ),
+        (
+            "settings-nav-harness",
+            "Agent Harness",
+            &ic::CODE,
+            SettingsSection::Harness,
+        ),
+    ];
+    let runtime: Vec<(&'static str, &'static str, &'static Icon, SettingsSection)> = vec![
+        (
+            "settings-nav-api",
+            tr("LLM API 连接", "LLM API"),
+            &ic::LOCK,
+            SettingsSection::Api,
+        ),
+        (
+            "settings-nav-workspace",
+            tr("本地工作区", "Workspace"),
+            &ic::FOLDER,
+            SettingsSection::Workspace,
+        ),
+        (
+            "settings-nav-audit",
+            tr("脱敏与还原日志", "Mask & restore log"),
+            &ic::CHECKLIST,
+            SettingsSection::Audit,
+        ),
+    ];
+    let about: Vec<(&'static str, &'static str, &'static Icon, SettingsSection)> = vec![(
+        "settings-nav-about",
+        tr("关于 MGIAdit", "About MGIAdit"),
+        &ic::INFO,
+        SettingsSection::About,
+    )];
+
+    let filter = |items: Vec<(&'static str, &'static str, &'static Icon, SettingsSection)>| {
+        items
+            .into_iter()
+            .filter(|(_, label, _, _)| {
+                query.is_empty() || label.to_lowercase().contains(&query)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut rail = col()
+        .key("settings-sidebar")
+        .w(248.0)
+        .min_w(248.0)
+        .gap(1.0)
+        .pt(2.0)
+        .pb(24.0);
+    rail = rail
+        .child(
+            row()
+                .key("settings-back")
+                .role("button")
+                .label(tr("返回应用", "Back to app"))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .gap(9.0)
+                .center_y()
+                .radius(8.0)
+                .hover_fill(o.hover)
+                .press_fill(o.layer2)
+                .hover_group()
+                .on_press(|s: &mut State, tx: &mut Tx| s.open_top_page(Page::Task, tx))
+                .child(icon(&ic::ARROW_LEFT, 15.0).color(o.muted).group_color(o.text))
+                .child(
+                    text(tr("返回应用", "Back to app"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .group_color(o.text),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .h(34.0)
+                .mt(12.0)
+                .mb(4.0)
+                .px(8.0)
+                .gap(7.0)
+                .center_y()
+                .radius(8.0)
+                .fill(o.input)
+                .border(1.0, o.border_weak)
+                .child(icon(&ic::MAGNIFYING_GLASS, 15.0).color(o.faint))
+                .child(
+                    text_input(&s.settings_search, f_body())
+                        .key("settings-search")
+                        .label(tr("搜索设置", "Search settings"))
+                        .placeholder(tr("搜索设置…", "Search settings…"), o.faint)
+                        .color(o.text)
+                        .grow(1.0)
+                        .h(30.0)
+                        .px(2.0)
+                        .fill(Color::TRANSPARENT)
+                        .border(0.0, Color::TRANSPARENT)
+                        .focus_border(Color::TRANSPARENT)
+                        .on_edit(|s: &mut State| &mut s.settings_search),
+                ),
+        );
+
+    for (title, items) in [
+        (tr("偏好", "PREFERENCES"), filter(prefs)),
+        (tr("Agent 与服务", "AGENT & RUNTIME"), filter(runtime)),
+        (tr("关于", "ABOUT"), filter(about)),
+    ] {
+        if items.is_empty() {
+            continue;
         }
-    );
+        rail = rail.child(settings_group_label(title, o));
+        for (key, label, glyph, section) in items {
+            rail = rail.child(settings_rail_item(
+                key,
+                label,
+                glyph,
+                active == section,
+                section,
+                o,
+            ));
+        }
+    }
+    rail
+}
+
+fn pref_actions(s: &State, o: Pal) -> El {
+    row()
+        .key("pref-save-card")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(spacer())
+        .child(
+            ui_button(
+                "pref-reset",
+                tr("恢复默认", "Reset defaults"),
+                None,
+                false,
+                s.busy,
+                o,
+            )
+            .on_press(|s: &mut State| s.reset_preference_defaults()),
+        )
+        .child(
+            ui_button(
+                "pref-save",
+                tr("保存偏好设置", "Save preferences"),
+                Some(&ic::CHECK),
+                true,
+                s.busy,
+                o,
+            )
+            .on_press(|s: &mut State| s.save_preferences()),
+        )
+}
+
+fn about_row(label: &'static str, value: String, o: Pal) -> El {
+    row()
+        .w_full()
+        .gap(12.0)
+        .pt(9.0)
+        .pb(9.0)
+        .child(
+            text(label)
+                .font(f_small())
+                .color(o.muted)
+                .w(112.0),
+        )
+        .child(
+            text(value)
+                .font(f_body())
+                .color(o.fg_soft)
+                .grow(1.0)
+                .wrap(),
+        )
+}
+
+fn about_card(s: &State, o: Pal) -> El {
     let ws = s.settings["workspace_dir"]
         .as_str()
         .map(|ws| windows_display_path(Path::new(ws)))
         .unwrap_or_else(|| tr("未配置", "Not configured").to_owned());
-    let prefs = &s.settings["preferences"];
-    let language = match prefs["language"].as_str().unwrap_or("zh") {
-        "en" => "EN",
-        _ => "中文",
-    };
-    let theme = match prefs["theme"].as_str().unwrap_or("everforest") {
-        "opencode" => "OpenCode",
-        "light" => tr("浅色", "Light"),
-        _ => "Everforest",
-    };
-    let zoom = prefs["zoom"].as_f64().unwrap_or(1.0).clamp(0.8, 1.5) * 100.0;
-    let mut nav = col()
-        .key("settings-nav")
-        .w(232.0)
-        .gap(4.0)
-        .padding(10.0)
-        .radius(12.0)
-        .fill(o.surface)
-        .border(1.0, o.border_weak)
+    ui_card(o)
+        .key("settings-about-card")
+        .padding(18.0)
         .child(
-            text(tr("设置项目", "Settings sections"))
-                .font(f_small())
-                .color(o.faint)
-                .px(8.0)
-                .pt(2.0)
-                .pb(4.0),
-        );
-    nav = nav
-        .child(settings_nav_button(
-            "settings-nav-workspace",
-            tr("本地工作区", "Workspace"),
-            format!("{}: {ws}", tr("当前", "Current")),
-            &ic::FOLDER,
-            s.settings_section == SettingsSection::Workspace,
-            SettingsSection::Workspace,
+            row()
+                .w_full()
+                .gap(16.0)
+                .center_y()
+                .child(wordmark_static_el(o).size(164.0, 28.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!("MGIAdit v{}", s.app_version))
+                                .font(f_title())
+                                .color(o.text),
+                        )
+                        .child(
+                            text(tr(
+                                "隐私优先的数据分析 Agent：本地脱敏 · 云端推理 · 本地计算与还原",
+                                "Privacy-first data agent: local masking · cloud reasoning · local compute & restore",
+                            ))
+                            .font(f_small())
+                            .color(o.muted)
+                            .wrap(),
+                        ),
+                ),
+        )
+        .child(hairline("about-rule", o.border_weak))
+        .child(about_row(
+            tr("Agent 核心", "Agent core"),
+            tr(
+                "OpenCode v2 sidecar + 专用 mgiaudit agent + 本地 MCP 工具（数据集 / run_code / 沙盒读写与 bash）",
+                "OpenCode v2 sidecar + dedicated mgiaudit agent + local MCP tools (datasets / run_code / sandbox read-write & bash)",
+            )
+            .to_owned(),
             o,
         ))
-        .child(settings_nav_button(
-            "settings-nav-api",
-            tr("LLM API 连接", "LLM API"),
-            api_sub,
-            &ic::LOCK,
-            s.settings_section == SettingsSection::Api,
-            SettingsSection::Api,
+        .child(about_row(
+            tr("隐私边界", "Privacy boundary"),
+            tr(
+                "原始 Excel / Word / PDF 始终留在本机；云端仅见脱敏结构、样例、Token 与缩放值；结果按 vault 本地还原",
+                "Original Excel / Word / PDF stays local; the cloud only sees masked schemas, samples, tokens and scaled values; results are restored locally through the vault",
+            )
+            .to_owned(),
             o,
         ))
-        .child(settings_nav_button(
-            "settings-nav-preferences",
-            tr("偏好设置", "Preferences"),
-            format!("{language} · {theme} · {zoom:.0}%"),
-            &ic::SLIDERS,
-            s.settings_section == SettingsSection::Preferences,
-            SettingsSection::Preferences,
+        .child(about_row(
+            tr("核心能力", "Capabilities"),
+            tr(
+                "Excel 逐列脱敏、Word / PDF 字段级脱敏、扫描 PDF 自动 OCR、本机 vault 一键还原与处理后表格还原",
+                "Per-column Excel masking, Word / PDF field masking, scanned-PDF OCR, one-click vault restore and processed-workbook restore",
+            )
+            .to_owned(),
             o,
         ))
-        .child(settings_nav_button(
-            "settings-nav-audit",
-            tr("脱敏与还原日志", "Mask & restore log"),
-            format!("{} {}", s.audits.len(), tr("条记录", "entries")),
-            &ic::CHECKLIST,
-            s.settings_section == SettingsSection::Audit,
-            SettingsSection::Audit,
+        .child(about_row(
+            tr("沙盒隔离", "Sandbox"),
+            tr(
+                "OpenCode 原生文件 / Shell 工具禁用；读写与 bash 仅限会话 /workspace，bwrap 缺失时 fail-closed",
+                "OpenCode native file / shell tools are denied; read-write and bash stay inside the session /workspace and fail closed without bwrap",
+            )
+            .to_owned(),
             o,
-        ));
-    nav
+        ))
+        .child(about_row(
+            tr("当前工作区", "Workspace"),
+            ws,
+            o,
+        ))
+        .child(about_row(
+            tr("项目仓库", "Repository"),
+            "github.com/renengade/mgiaudit".to_owned(),
+            o,
+        ))
+}
+
+fn error_banner(msg: &str, o: Pal) -> El {
+    row()
+        .w_full()
+        .padding(10.0)
+        .radius(8.0)
+        .fill(o.danger.alpha(0.10))
+        .border(1.0, o.danger.alpha(0.35))
+        .gap(8.0)
+        .center_y()
+        .child(icon(&ic::WARNING, 15.0).color(o.danger))
+        .child(text(msg.to_owned()).font(f_body()).color(o.text).wrap())
+}
+
+fn settings_screen(s: &State, o: Pal) -> El {
+    let mut right = col()
+        .key("settings-scroll")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .pt(2.0)
+        .pb(48.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if let Some(err) = &s.error {
+        right = right.child(error_banner(err, o));
+    }
+    right = right.child(page_settings(s, o));
+    row()
+        .key("settings-screen")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .justify_center()
+        .child(
+            row()
+                .w_full()
+                .max_w(1056.0)
+                .h_full()
+                .min_h(0.0)
+                .gap(12.0)
+                .px(24.0)
+                .pt(28.0)
+                .child(settings_rail(s, o))
+                .child(right),
+        )
 }
 
 fn page_settings(s: &State, o: Pal) -> El {
@@ -7548,10 +8229,10 @@ fn page_settings(s: &State, o: Pal) -> El {
         "en" => "English",
         _ => "中文",
     };
-    let saved_theme = match s.settings["preferences"]["theme"].as_str().unwrap_or("everforest") {
-        "opencode" => "OpenCode Dark",
+    let saved_theme = match s.settings["preferences"]["theme"].as_str().unwrap_or("opencode") {
+        "everforest" => "Everforest Dark",
         "light" => tr("浅色", "Light"),
-        _ => "Everforest Dark",
+        _ => "OpenCode Dark",
     };
     let saved_zoom = s.settings["preferences"]["zoom"]
         .as_f64()
@@ -8864,95 +9545,522 @@ fn page_settings(s: &State, o: Pal) -> El {
                     ),
             )
     };
-    let preference_panel = col()
-        .w_full()
-        .gap(14.0)
-        .child(appearance_card)
-        .child(behavior_card)
-        .child(harness_card)
-        .child(
-            row()
-                .key("pref-save-card")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(spacer())
-                .child(
-                    ui_button("pref-reset", tr("恢复默认", "Reset defaults"), None, false, s.busy, o)
-                        .on_press(|s: &mut State| s.reset_preference_defaults()),
-                )
-                .child(
-                    ui_button(
-                        "pref-save",
-                        tr("保存偏好设置", "Save preferences"),
-                        Some(&ic::CHECK),
-                        true,
-                        s.busy,
-                        o,
-                    )
-                    .on_press(|s: &mut State| s.save_preferences()),
-                ),
-        );
-    let (subtitle, panel) = match s.settings_section {
-        SettingsSection::Workspace => (
+    let (title, subtitle, panel, panel_key) = match s.settings_section {
+        SettingsSection::Appearance => (
+            tr("外观", "Appearance"),
             tr(
-                "设置工作目录；上传、下载、会话、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。",
-                "Set the workspace folder for uploads, downloads, sessions, masked/restored files, vault and logs.",
+                "自定义界面主题、语言、缩放、字号与字族。",
+                "Customize the interface theme, language, zoom, type size and family.",
             ),
-            workspace_card,
+            col()
+                .w_full()
+                .gap(14.0)
+                .child(appearance_card)
+                .child(pref_actions(s, o)),
+            "settings-panel-appearance",
+        ),
+        SettingsSection::Composer => (
+            tr("输入与会话", "Composer & sessions"),
+            tr(
+                "配置发送按键、自动增高、历史召回、排队、失败恢复与结果预览行数。",
+                "Configure the send key, composer growth, history recall, queueing, draft restore and preview rows.",
+            ),
+            col()
+                .w_full()
+                .gap(14.0)
+                .child(behavior_card)
+                .child(pref_actions(s, o)),
+            "settings-panel-composer",
+        ),
+        SettingsSection::Harness => (
+            tr("Agent Harness", "Agent Harness"),
+            tr(
+                "由后端权威解析预设、引用依据、通用知识、历史预算、自定义指令与工具策略。",
+                "Backend-authoritative presets, citations, general knowledge, history budget, custom instructions and tool policy.",
+            ),
+            col()
+                .w_full()
+                .gap(14.0)
+                .child(harness_card)
+                .child(pref_actions(s, o)),
+            "settings-panel-harness",
         ),
         SettingsSection::Api => (
+            tr("LLM API 连接", "LLM API"),
             tr(
                 "配置 OpenAI 兼容接口、模型、API Key 与思考强度；修改后请先测试连接再保存。",
                 "Configure the OpenAI-compatible base URL, model, API key and thinking effort; test before saving.",
             ),
             api_card,
+            "settings-panel-api",
         ),
-        SettingsSection::Preferences => (
+        SettingsSection::Workspace => (
+            tr("本地工作区", "Workspace"),
             tr(
-                "配置语言、主题、缩放、字体，以及会话输入、历史召回、排队与停止行为；保存后立即生效。",
-                "Configure language, theme, zoom, typography and composer/history/queue/stop behaviour; applied immediately after saving.",
+                "设置工作目录；上传、下载、会话、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。",
+                "Set the workspace folder for uploads, downloads, sessions, masked/restored files, vault and logs.",
             ),
-            preference_panel,
+            workspace_card,
+            "settings-panel-workspace",
         ),
         SettingsSection::Audit => (
+            tr("脱敏与还原日志", "Mask & restore log"),
             tr(
                 "查看本机脱敏与还原操作日志，仅包含元数据，不包含原始单元格值。",
                 "Review local mask/restore metadata only; original cell values are never logged.",
             ),
             audit_card(s, o),
+            "settings-panel-audit",
+        ),
+        SettingsSection::About => (
+            tr("关于 MGIAdit", "About MGIAdit"),
+            tr(
+                "版本、架构、隐私边界与核心能力。",
+                "Version, architecture, privacy boundary and core capabilities.",
+            ),
+            about_card(s, o),
+            "settings-panel-about",
         ),
     };
-    let panel_key = match s.settings_section {
-        SettingsSection::Workspace => "settings-panel-workspace",
-        SettingsSection::Api => "settings-panel-api",
-        SettingsSection::Preferences => "settings-panel-preferences",
-        SettingsSection::Audit => "settings-panel-audit",
-    };
-    let panel = panel.key(panel_key);
-    let content = col()
+    col()
         .key("settings-content")
-        .grow(1.0)
-        .min_w(0.0)
-        .max_w(800.0)
-        .gap(14.0)
-        .pt(2.0)
-        .child(
-            text(tr("设置", "Settings"))
-                .font(f_heading())
-                .color(o.text),
-        )
-        .child(text(subtitle).font(f_body()).color(o.muted).wrap())
-        .child(panel);
-    row()
-        .key("settings-layout")
         .w_full()
-        .max_w(1120.0)
-        .gap(18.0)
-        .items_start()
-        .pt(2.0)
-        .child(settings_nav(s, o))
-        .child(content)
+        .max_w(760.0)
+        .gap(12.0)
+        .pt(4.0)
+        .child(text(title).font(f_heading()).color(o.text))
+        .child(text(subtitle).font(f_body()).color(o.muted).wrap())
+        .child(panel.key(panel_key))
+}
+
+// ---------------------------------------------------------------------------
+// App menu popover + command palette (OpenCode Rune-style shell menus)
+// ---------------------------------------------------------------------------
+
+fn palette_items(
+    query: &str,
+) -> Vec<(&'static Icon, &'static str, &'static str, PaletteAction)> {
+    let items: Vec<(&'static Icon, &'static str, &'static str, PaletteAction)> = vec![
+        (
+            &ic::NEW_SESSION,
+            tr("新建对话", "New chat"),
+            tr("开始一个空白会话", "Start a blank session"),
+            PaletteAction::NewSession,
+        ),
+        (
+            &ic::SHIELD,
+            tr("数据脱敏", "Mask data"),
+            tr("Excel / Word / PDF 字段级脱敏", "Excel / Word / PDF field masking"),
+            PaletteAction::Goto(Page::Mask),
+        ),
+        (
+            &ic::ARROW_UNDO_DOWN,
+            tr("数据还原", "Restore data"),
+            tr("从本机 vault 一键还原", "Restore from the local vault"),
+            PaletteAction::Goto(Page::Restore),
+        ),
+        (
+            &ic::DOWNLOAD,
+            tr("文件与下载", "Files & downloads"),
+            tr("浏览工作区文件与生成结果", "Browse workspace files and outputs"),
+            PaletteAction::Goto(Page::Files),
+        ),
+        (
+            &ic::APPEARANCE,
+            tr("外观", "Appearance"),
+            tr("主题、语言、缩放与字体", "Theme, language, zoom & fonts"),
+            PaletteAction::GotoSettings(SettingsSection::Appearance),
+        ),
+        (
+            &ic::SLIDERS,
+            tr("输入与会话", "Composer & sessions"),
+            tr("发送键、队列、历史与预览", "Send key, queue, history & preview"),
+            PaletteAction::GotoSettings(SettingsSection::Composer),
+        ),
+        (
+            &ic::CODE,
+            tr("Agent Harness", "Agent Harness"),
+            tr("预设、引用、规则与技能", "Presets, citations, rules & skills"),
+            PaletteAction::GotoSettings(SettingsSection::Harness),
+        ),
+        (
+            &ic::LOCK,
+            tr("LLM API 连接", "LLM API"),
+            tr("Base URL、模型、Key 与思考强度", "Base URL, model, key & effort"),
+            PaletteAction::GotoSettings(SettingsSection::Api),
+        ),
+        (
+            &ic::FOLDER,
+            tr("本地工作区", "Workspace"),
+            tr("工作目录与存储位置", "Workspace folder and storage"),
+            PaletteAction::GotoSettings(SettingsSection::Workspace),
+        ),
+        (
+            &ic::CHECKLIST,
+            tr("脱敏与还原日志", "Mask & restore log"),
+            tr("仅元数据的本机操作日志", "Local metadata-only operation log"),
+            PaletteAction::GotoSettings(SettingsSection::Audit),
+        ),
+        (
+            &ic::INFO,
+            tr("关于 MGIAdit", "About MGIAdit"),
+            tr("版本、架构与核心能力", "Version, architecture and capabilities"),
+            PaletteAction::GotoSettings(SettingsSection::About),
+        ),
+        (
+            &ic::APPEARANCE,
+            tr("切换主题", "Cycle theme"),
+            tr("OpenCode Dark / Light / Everforest", "OpenCode Dark / Light / Everforest"),
+            PaletteAction::CycleTheme,
+        ),
+        (
+            &ic::SIDEBAR,
+            tr("切换侧栏", "Toggle sidebar"),
+            tr("展开或收起左侧栏", "Expand or collapse the sidebar"),
+            PaletteAction::ToggleSidebar,
+        ),
+        (
+            &ic::REFRESH,
+            tr("刷新", "Refresh"),
+            tr("重新加载工作区与会话", "Reload workspace and sessions"),
+            PaletteAction::Refresh,
+        ),
+        (
+            &ic::HELP,
+            tr("帮助", "Help"),
+            tr("@ 文件引用与 / 命令用法", "@ file references and / commands"),
+            PaletteAction::Help,
+        ),
+    ];
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return items;
+    }
+    items
+        .into_iter()
+        .filter(|(_, title, detail, _)| {
+            title.to_lowercase().contains(&q) || detail.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+fn app_menu_item(
+    key: String,
+    glyph: &'static Icon,
+    label: &'static str,
+    detail: &'static str,
+    action: PaletteAction,
+    o: Pal,
+) -> El {
+    row()
+        .key(key)
+        .role("menuitem")
+        .label(format!("{label} · {detail}"))
+        .focusable(true)
+        .press_on_return()
+        .cursor(Cursor::Pointer)
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(9.0)
+        .center_y()
+        .radius(7.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(o.hover)
+        .press_fill(o.layer2)
+        .hover_group()
+        .on_press(move |s: &mut State, tx: &mut Tx| s.run_palette_action(action, tx))
+        .child(icon(glyph, 16.0).color(o.muted).group_color(o.text))
+        .child(
+            text(label)
+                .font(f_label())
+                .color(o.fg_soft)
+                .group_color(o.text)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(text(detail).font(f_small()).color(o.faint).truncate())
+}
+
+fn app_menu_popover(s: &State, o: Pal) -> El {
+    let mut menu = col()
+        .key("app-menu")
+        .role("menu")
+        .label(tr("应用菜单", "Application menu"))
+        .w(286.0)
+        .padding(6.0)
+        .gap(1.0)
+        .radius(11.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(18.0, 36.0, Color::BLACK.alpha(0.42))
+        .transition(Transition::none())
+        .anchored_fit("top-menu", Side::Bottom, Align::Start, 6.0)
+        .modal(true, |s: &mut State| s.close_app_menu())
+        .child(
+            row()
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(7.0)
+                .center_y()
+                .child(
+                    text("MGIADIT")
+                        .font(ui_style(10.5, 650.0, 13.0, false))
+                        .color(o.faint),
+                )
+                .child(
+                    text(format!("v{} · Local Privacy Agent", s.app_version))
+                        .font(f_small())
+                        .color(o.faint)
+                        .grow(1.0)
+                        .truncate(),
+                ),
+        );
+    for (idx, (glyph, label, detail, action)) in [
+        (
+            &ic::NEW_SESSION,
+            tr("新建对话", "New chat"),
+            tr("开始新会话", "New session"),
+            PaletteAction::NewSession,
+        ),
+        (
+            &ic::SHIELD,
+            tr("数据脱敏", "Mask data"),
+            tr("Excel / Word / PDF", "Excel / Word / PDF"),
+            PaletteAction::Goto(Page::Mask),
+        ),
+        (
+            &ic::ARROW_UNDO_DOWN,
+            tr("数据还原", "Restore data"),
+            tr("本机 vault 还原", "Vault restore"),
+            PaletteAction::Goto(Page::Restore),
+        ),
+        (
+            &ic::DOWNLOAD,
+            tr("文件与下载", "Files & downloads"),
+            tr("工作区文件", "Workspace files"),
+            PaletteAction::Goto(Page::Files),
+        ),
+        (
+            &ic::SETTINGS_GEAR,
+            tr("设置", "Settings"),
+            tr("外观、API、Harness", "Appearance, API, Harness"),
+            PaletteAction::GotoSettings(SettingsSection::Appearance),
+        ),
+        (
+            &ic::APPEARANCE,
+            tr("切换主题", "Cycle theme"),
+            tr("OpenCode / Light / Everforest", "OpenCode / Light / Everforest"),
+            PaletteAction::CycleTheme,
+        ),
+        (
+            &ic::INFO,
+            tr("关于 MGIAdit", "About MGIAdit"),
+            tr("版本与能力", "Version & features"),
+            PaletteAction::GotoSettings(SettingsSection::About),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        menu = menu.child(app_menu_item(
+            format!("app-menu-{idx}"),
+            glyph,
+            label,
+            detail,
+            action,
+            o,
+        ));
+    }
+    menu = menu
+        .child(hairline("app-menu-rule", o.border_weak))
+        .child(app_menu_item(
+            "app-menu-palette".to_owned(),
+            &ic::MAGNIFYING_GLASS,
+            tr("命令面板", "Command palette"),
+            tr("搜索功能与设置", "Search features & settings"),
+            PaletteAction::OpenPalette,
+            o,
+        ));
+    menu
+}
+
+fn palette_modal(s: &State, o: Pal) -> El {
+    let query = s.palette_query.text.clone();
+    let items = palette_items(&query);
+    let item_count = items.len();
+    let active_row = if item_count == 0 {
+        0
+    } else {
+        s.palette_index.min(item_count - 1)
+    };
+    let mut rows = col().w_full().gap(2.0);
+    if items.is_empty() {
+        rows = rows.child(
+            col()
+                .w_full()
+                .padding(22.0)
+                .center()
+                .child(
+                    text(tr("没有匹配的命令或设置", "No matching commands or settings"))
+                        .font(f_label())
+                        .color(o.muted),
+                ),
+        );
+    } else {
+        for (idx, (glyph, label, detail, action)) in items.into_iter().enumerate() {
+            rows = rows.child(
+                row()
+                    .key(format!("palette-item-{idx}"))
+                    .role("option")
+                    .label(format!("{label} · {detail}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .cursor(Cursor::Pointer)
+                    .w_full()
+                    .h(38.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(if idx == active_row {
+                        o.hover
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(o.hover)
+                    .press_fill(o.layer2)
+                    .hover_group()
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.run_palette_action(action, tx)
+                    })
+                    .child(icon(glyph, 17.0).color(o.muted).group_color(o.text))
+                    .child(
+                        text(label)
+                            .font(f_label())
+                            .color(o.text)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(text(detail).font(f_small()).color(o.faint).truncate()),
+            );
+        }
+    }
+    let scroll = col()
+        .key("palette-scroll")
+        .w_full()
+        .max_h(392.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(rows)
+        .scroll_bar_styled(
+            rune_kit::ScrollBarStyle::native(o.border, o.muted)
+                .inside()
+                .always_visible(),
+        );
+    let dialog = col()
+        .key("palette-dialog")
+        .role("dialog")
+        .label(tr("命令面板", "Command palette"))
+        .w(600.0)
+        .gap(6.0)
+        .padding(8.0)
+        .radius(14.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(24.0, 48.0, Color::BLACK.alpha(0.45))
+        .modal_tx(true, |s: &mut State, _tx: &mut Tx| s.close_palette())
+        .on_escape(|s: &mut State, _tx: &mut Tx| s.close_palette())
+        .child(
+            row()
+                .w_full()
+                .h(42.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::MAGNIFYING_GLASS, 17.0).color(o.muted))
+                .child(
+                    text_input(&s.palette_query, f_body())
+                        .key("palette-input")
+                        .label(tr("搜索命令或设置", "Search commands or settings"))
+                        .placeholder(
+                            tr("搜索功能、页面与设置…", "Search features, pages and settings…"),
+                            o.faint,
+                        )
+                        .color(o.text)
+                        .grow(1.0)
+                        .h(34.0)
+                        .px(6.0)
+                        .radius(8.0)
+                        .fill(Color::TRANSPARENT)
+                        .border(0.0, Color::TRANSPARENT)
+                        .focus_border(Color::TRANSPARENT)
+                        .on_edit(|s: &mut State| s.palette_edit_changed())
+                        .on_key_preview(|s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                            let count = palette_items(&s.palette_query.text).len();
+                            if count == 0 {
+                                return false;
+                            }
+                            match &ev.key {
+                                Key::Down => {
+                                    s.palette_index = (s.palette_index + 1) % count;
+                                    tx.scroll_into_view_in(
+                                        "palette-scroll",
+                                        format!("palette-item-{}", s.palette_index),
+                                    );
+                                    tx.instant();
+                                    true
+                                }
+                                Key::Up => {
+                                    s.palette_index = if s.palette_index == 0 {
+                                        count - 1
+                                    } else {
+                                        s.palette_index - 1
+                                    };
+                                    tx.scroll_into_view_in(
+                                        "palette-scroll",
+                                        format!("palette-item-{}", s.palette_index),
+                                    );
+                                    tx.instant();
+                                    true
+                                }
+                                Key::Enter => {
+                                    let idx = s.palette_index.min(count - 1);
+                                    let action = palette_items(&s.palette_query.text)
+                                        .get(idx)
+                                        .map(|item| item.3);
+                                    if let Some(action) = action {
+                                        s.run_palette_action(action, tx);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            }
+                        }),
+                ),
+        )
+        .child(hairline("palette-rule", o.border_weak))
+        .child(scroll)
+        .child(
+            row()
+                .w_full()
+                .h(24.0)
+                .px(8.0)
+                .center_y()
+                .child(
+                    text(tr(
+                        "↑↓ 选择 · Enter 执行 · Esc 关闭",
+                        "↑↓ select · Enter runs · Esc closes",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .grow(1.0),
+                ),
+        );
+    modal_backdrop(dialog)
 }
 
 // ---------------------------------------------------------------------------
@@ -10179,189 +11287,195 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if rects_changed {
         s.wm_rev.bump();
     }
-    let (page_title, _page_tag) = s.page.labels();
 
-    let mut header = row()
-        .key("main-header")
-        .w_full()
-        .h(48.0)
-        .px(18.0)
-        .gap(9.0)
-        .center_y();
-    if s.page != Page::Task {
-        header = header.child(
-            ui_button(
-                "page-back",
-                tr("返回", "Back"),
-                Some(&ic::ARROW_LEFT),
-                false,
-                false,
-                o,
-            )
-            .h(30.0)
-            .px(10.0)
-            .help(tr("返回上一页 (Esc)", "Back (Esc)"))
-            .on_press(|s: &mut State, tx: &mut Tx| s.return_to_task(tx)),
-        );
-    }
-    header = header
-        .child(icon(&TARGET_ICON, 17.0).color(o.faint))
-        .child(
-            text(tr("本地工作区", "Workspace"))
-                .font(f_nav())
-                .color(o.muted),
-        )
-        .child(text("/").font(f_body()).color(o.faint.alpha(0.75)))
-        .child(icon(page_icon(s.page), 15.0).color(o.muted))
-        .child(
-            text(page_title.to_owned())
-                .font(ui_style(14.0, 500.0, 20.0, false))
-                .color(o.muted)
-                .grow(1.0)
-                .truncate(),
-        )
-        .child(
-            text(if s.busy { s.busy_msg.clone() } else { String::new() })
-                .font(f_small())
-                .color(o.accent),
-        )
-        .child(
-            ui_icon_button(
-                "header-refresh",
-                &ic::REFRESH,
-                tr("刷新", "Refresh"),
-                s.busy,
-                o.faint,
-                o,
-            )
-            .on_press(|s: &mut State| s.refresh_all()),
-        );
-
-    let mut banners = col().w_full().max_w(760.0).gap(8.0);
-    let mut has_banner = false;
-    if let Some(err) = &s.error {
-        has_banner = true;
-        banners = banners.child(
-            row()
-                .w_full()
-                .padding(10.0)
-                .radius(8.0)
-                .fill(o.danger.alpha(0.10))
-                .border(1.0, o.danger.alpha(0.35))
-                .gap(8.0)
-                .center_y()
-                .child(icon(&ic::WARNING, 15.0).color(o.danger))
-                .child(text(err.clone()).font(f_body()).color(o.text).wrap()),
-        );
-    }
-    let page = match s.page {
-        Page::Task => page_task(s, o),
-        Page::Mask => page_mask(s, o),
-        Page::Restore => page_restore(s, o),
-        Page::Files => page_files(s, o),
-        Page::Settings => page_settings(s, o),
-    };
-
-    let task_conversation =
-        s.page == Page::Task && (!s.session_messages.is_empty() || s.task_phase.active());
-    let mut page_wrapped = col()
-        .key(format!("page-{:?}", s.page))
-        .w_full()
-        .items_center()
-        .transition(Transition::asymmetric(
-            Transition::offset(0.0, 8.0).combined(Transition::opacity()),
-            Transition::opacity(),
-        ))
-        .transition_motion(
-            Curve::tween(0.20, Easing::EASE_OUT),
-            Curve::tween(0.08, Easing::EASE_IN),
-        );
-    if task_conversation {
-        page_wrapped = page_wrapped.grow(1.0).min_h(0.0).h_full();
-    }
-    let page_wrapped = page_wrapped.child(page);
-
-    let landing = s.page == Page::Task
-        && s.session_messages.is_empty()
-        && !s.task_phase.active();
-    let content = if task_conversation {
+    let body = if s.page == Page::Settings {
         col()
-            .key("content-task")
+            .key("settings-body")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .items_center()
-            .px(14.0)
+            .px(8.0)
+            .pb(8.0)
             .pt(4.0)
-            .pb(4.0)
-            .child(page_wrapped)
-    } else if landing {
-        col()
-            .key("content-landing")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .items_center()
-            .justify_center()
-            .pb(28.0)
-            .child(page_wrapped)
+            .child(
+                col()
+                    .key("settings-panel")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .radius(12.0)
+                    .clip_rounded(12.0)
+                    .fill(o.panel)
+                    .border(1.0, o.border_weak)
+                    .child(settings_screen(s, o)),
+            )
     } else {
-        col()
-            .key("content-scroll")
+        let (page_title, _page_tag) = s.page.labels();
+        let page = match s.page {
+            Page::Task => page_task(s, o),
+            Page::Mask => page_mask(s, o),
+            Page::Restore => page_restore(s, o),
+            Page::Files => page_files(s, o),
+            Page::Settings => page_settings(s, o),
+        };
+
+        let task_conversation =
+            s.page == Page::Task && (!s.session_messages.is_empty() || s.task_phase.active());
+        let mut page_wrapped = col()
+            .key(format!("page-{:?}", s.page))
+            .w_full()
+            .items_center()
+            .transition(Transition::asymmetric(
+                Transition::offset(0.0, 8.0).combined(Transition::opacity()),
+                Transition::opacity(),
+            ))
+            .transition_motion(
+                Curve::tween(0.20, Easing::EASE_OUT),
+                Curve::tween(0.08, Easing::EASE_IN),
+            );
+        if task_conversation {
+            page_wrapped = page_wrapped.grow(1.0).min_h(0.0).h_full();
+        }
+        let page_wrapped = page_wrapped.child(page);
+
+        let landing = s.page == Page::Task
+            && s.session_messages.is_empty()
+            && !s.task_phase.active();
+        let content = if task_conversation {
+            col()
+                .key("content-task")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .px(10.0)
+                .pt(2.0)
+                .pb(2.0)
+                .child(page_wrapped)
+        } else if landing {
+            col()
+                .key("content-landing")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .justify_center()
+                .pb(26.0)
+                .child(page_wrapped)
+        } else {
+            col()
+                .key("content-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .items_center()
+                .padding(18.0)
+                .gap(12.0)
+                .child(page_wrapped)
+        };
+
+        let mut main_panel = col()
+            .key("main-panel")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .min_h(0.0)
+            .radius(12.0)
+            .clip_rounded(12.0)
+            .fill(o.panel)
+            .border(1.0, o.border_weak);
+        if s.page != Page::Task {
+            main_panel = main_panel.child(
+                row()
+                    .key("main-header")
+                    .w_full()
+                    .h(48.0)
+                    .px(14.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        ui_icon_button(
+                            "page-back",
+                            &ic::ARROW_LEFT,
+                            tr("返回对话 (Esc)", "Back to chat (Esc)"),
+                            false,
+                            o.muted,
+                            o,
+                        )
+                        .size(30.0, 30.0)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.return_to_task(tx)),
+                    )
+                    .child(icon(page_icon(s.page), 17.0).color(o.accent))
+                    .child(
+                        text(page_title.to_owned())
+                            .font(ui_style(15.5, 600.0, 21.0, false))
+                            .color(o.text)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(if s.busy { s.busy_msg.clone() } else { String::new() })
+                            .font(f_small())
+                            .color(o.muted),
+                    )
+                    .child(
+                        ui_icon_button(
+                            "header-refresh",
+                            &ic::REFRESH,
+                            tr("刷新", "Refresh"),
+                            s.busy,
+                            o.muted,
+                            o,
+                        )
+                        .size(30.0, 30.0)
+                        .on_press(|s: &mut State| s.refresh_all()),
+                    ),
+            );
+        }
+        if let Some(err) = &s.error {
+            main_panel = main_panel.child(
+                col()
+                    .key("banners-slot")
+                    .w_full()
+                    .px(18.0)
+                    .pb(6.0)
+                    .items_center()
+                    .child(
+                        col()
+                            .w_full()
+                            .max_w(760.0)
+                            .child(error_banner(err, o)),
+                    ),
+            );
+        }
+        if !(s.page == Page::Task && s.task_phase.active())
+            && let Some(card) = job_progress_card(s, o)
+        {
+            main_panel = main_panel.child(
+                col()
+                    .key("job-progress-slot")
+                    .w_full()
+                    .px(18.0)
+                    .pt(if s.error.is_some() { 4.0 } else { 10.0 })
+                    .items_center()
+                    .child(col().w_full().max_w(760.0).child(card)),
+            );
+        }
+        main_panel = main_panel.child(content);
+
+        row()
+            .key("body")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .items_center()
-            .padding(22.0)
-            .gap(12.0)
-            .child(page_wrapped)
+            .px(8.0)
+            .pb(8.0)
+            .pt(4.0)
+            .gap(8.0)
+            .child(sidebar(s, o))
+            .child(main_panel)
     };
-
-    let mut main_panel = col()
-        .key("main-panel")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .mt(12.0)
-        .corners([14.0, 0.0, 0.0, 0.0])
-        .clip_corners([14.0, 0.0, 0.0, 0.0])
-        .fill(o.panel)
-        .child(header);
-    if has_banner {
-        main_panel = main_panel.child(
-            col()
-                .key("banners-slot")
-                .w_full()
-                .px(22.0)
-                .pb(6.0)
-                .items_center()
-                .child(banners),
-        );
-    }
-    if !(s.page == Page::Task && s.task_phase.active())
-        && let Some(card) = job_progress_card(s, o)
-    {
-        main_panel = main_panel.child(
-            col()
-                .key("job-progress-slot")
-                .w_full()
-                .px(22.0)
-                .pt(if has_banner { 6.0 } else { 10.0 })
-                .items_center()
-                .child(col().w_full().max_w(760.0).child(card)),
-        );
-    }
-    main_panel = main_panel.child(content);
-
-    let body = row()
-        .key("body")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(sidebar(s, o))
-        .child(main_panel);
 
     let mut root = col()
         .key("root")
@@ -10372,7 +11486,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pb(bottom)
         .pl(left)
         .fill(o.root)
-        .child(titlebar(o, maximized))
+        .child(topbar(s, o, maximized))
         .child(body);
     if s.pipeline_modal {
         root = root.child(pipeline_modal(s, o));
@@ -10402,6 +11516,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let sv_pal = session_view::palette::pal(ui_dark());
     for overlay in session_view::overlays(s, &sv_pal, cx) {
         root = root.child(overlay);
+    }
+    if s.app_menu_open {
+        root = root.child(app_menu_popover(s, o));
+    }
+    if s.palette_open {
+        root = root.child(palette_modal(s, o));
     }
     root
 }
@@ -10453,9 +11573,38 @@ fn setup_session_view(s: &mut State, waker: Waker) {
     s.sv_view.setup(waker, false);
 }
 
+fn is_palette_shortcut(ev: &KeyEvent) -> bool {
+    match &ev.key {
+        Key::Command('k') => !ev.mods.shift && !ev.mods.alt,
+        Key::Text(text) if text.eq_ignore_ascii_case("k") => {
+            ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt
+        }
+        _ => false,
+    }
+}
+
 fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     if let Key::Function(11) = event.key {
         tx.toggle_full_screen();
+        return true;
+    }
+    if is_palette_shortcut(event) {
+        if s.palette_open {
+            s.close_palette();
+        } else {
+            s.open_palette(tx);
+        }
+        return true;
+    }
+    if s.palette_open {
+        if matches!(event.key, Key::Escape) {
+            s.close_palette();
+            return true;
+        }
+        return false;
+    }
+    if s.app_menu_open && matches!(event.key, Key::Escape) {
+        s.app_menu_open = false;
         return true;
     }
     let modal_open = s.pipeline_modal
@@ -10465,7 +11614,9 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.file_menu.is_some()
         || s.rename_target.is_some()
         || s.delete_target.is_some()
-        || s.delete_session_target.is_some();
+        || s.delete_session_target.is_some()
+        || s.app_menu_open
+        || s.palette_open;
     if !modal_open
         && s.page == Page::Task
         && s.task_phase.active()
@@ -10505,7 +11656,7 @@ fn main() {
         )
     };
     let app = App::new(spec).titlebar(
-        rune::Titlebar::new(36.0)
+        rune::Titlebar::new(44.0)
             .controls(false)
             .own_frame(true),
     );
@@ -10606,6 +11757,21 @@ mod picker_tests {
             ]
         );
         assert!(parse_windows_drive_mounts("").is_empty());
+    }
+
+    #[test]
+    fn command_palette_filters_features_and_settings() {
+        let all = palette_items("");
+        assert!(all.len() >= 12);
+        let api = palette_items("API");
+        assert!(api
+            .iter()
+            .any(|item| item.3 == PaletteAction::GotoSettings(SettingsSection::Api)));
+        let harness = palette_items("harness");
+        assert!(harness
+            .iter()
+            .any(|item| item.3 == PaletteAction::GotoSettings(SettingsSection::Harness)));
+        assert!(palette_items("no-such-command-xyz").is_empty());
     }
 
     #[test]

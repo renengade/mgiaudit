@@ -35,6 +35,7 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 
 首次运行自动构建 Rune 原生客户端（需 Rust 工具链；Linux / WSL 需 `libxkbcommon0`、`libwayland-client0`）。
 
+- 桌面壳参考 OpenCode Rune 桌面版布局：顶部应用菜单 / 命令面板 / 标签栏，左侧核心功能菜单与会话列表，全屏分组设置页（外观、输入与会话、Agent Harness、LLM API、工作区、日志、关于），保留 mgiaudit 字标与全部脱敏 / 还原功能；默认 OpenCode Dark 主题。
 - 真实 Agent 对话需要 OpenCode v2+ CLI（`opencode`，可用 `MGIAUDIT_OPENCODE_BIN` 指定路径）。
 - Agent 的文件读写与 bash 走会话级沙盒，`sandbox_bash` 依赖 bubblewrap（`sudo apt install bubblewrap`），缺失时拒绝执行。
 - Windows 原生客户端见 [WINDOWS.md](WINDOWS.md)；桌面功能与设置见 [docs/desktop.md](docs/desktop.md)。

@@ -18,7 +18,7 @@ APP_DIR_NAME = "mgiaudit-desktop"
 DEFAULT_UI = {"font_size": 13.5, "font_family": "sans"}
 DEFAULT_PREFERENCES = {
     "language": "zh",
-    "theme": "everforest",
+    "theme": "opencode",
     "zoom": 1.0,
     "send_shortcut": "enter",
     "composer_max_lines": 8,
@@ -321,7 +321,7 @@ def _normalise_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         language = "zh"
     theme = str(raw.get("theme") or DEFAULT_PREFERENCES["theme"]).lower()
     if theme not in {"everforest", "opencode", "light"}:
-        theme = "everforest"
+        theme = DEFAULT_PREFERENCES["theme"]
     try:
         zoom = float(raw.get("zoom", DEFAULT_PREFERENCES["zoom"]))
     except (TypeError, ValueError):

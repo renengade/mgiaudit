@@ -18,6 +18,12 @@
 
 ### Added
 
+- **OpenCode Rune 风格桌面壳**：参考 `opencode-rune/apps/desktop`（`shell/`、`features/settings`）重做桌面端布局与菜单，保留 mgiaudit 字标、配色与全部核心功能：
+  - 顶部栏：侧栏开关、应用菜单、命令面板搜索、MGIAUDIT 字标、标签栏（新建对话 / 数据脱敏 / 数据还原 / 文件与下载，设置页追加标签）与 `+` 新建对话、Windows 11 风格窗口按钮。
+  - 左侧栏：`MGIADIT AGENT · LOCAL` 头部、核心功能菜单（新建对话 / 数据脱敏 / 数据还原 / 文件与下载）、会话列表与归档管理、底部设置入口。
+  - 应用菜单弹出层与命令面板（`Ctrl/⌘+K`）：搜索过滤全部核心功能与设置页，支持 `↑↓` 选择、`Enter` 执行、`Esc` 关闭；首页增加 3 个快捷功能卡片。
+  - 全屏双栏设置页（`← 返回应用` + 设置搜索 + 分组导航 + 右侧页面卡片）：偏好（外观 / 输入与会话 / Agent Harness）、Agent 与服务（LLM API 连接 / 本地工作区 / 脱敏与还原日志）、关于（关于 MGIAdit：字标、版本、Agent 核心、隐私边界、核心能力、沙盒隔离与项目仓库）。
+  - 默认主题改为 OpenCode Dark（中性暗色 OpenCode Rune 风格 + mgiaudit 绿强调），保留 Light / Everforest 主题；`settings.py` 默认偏好同步改为 `opencode`。
 - **OpenCode 沙盒读写与 bash 工具**：新增 `src/mgiaudit/agent_sandbox.py`，通过本地 MCP 暴露
   `mgiaudit_sandbox_list` / `mgiaudit_sandbox_read` / `mgiaudit_sandbox_write` / `mgiaudit_sandbox_bash`
   （`mcp_server.py`、`/api/mcp/tool` 分发）。每个 OpenCode 会话拥有独立工作区

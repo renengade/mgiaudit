@@ -3,7 +3,7 @@
 mgiaudit 的原生桌面端，基于 [Rune](https://github.com/anomalyco/rune) GPU UI 框架（Rust），内嵌 OpenCode Rune `session-view` 时间线组件。
 
 - Rune 依赖固定在 `d1bc8097`（与 OpenCode Rune 对齐）；OpenCode Rune crates 固定 rev `015fd913`。
-- 界面：Everforest / OpenCode Dark / Light 主题、Windows 风格标题栏、会话时间线、`@` / `/` 联想、进度卡片、3D 点阵字标。
+- 界面：OpenCode Rune 风格桌面壳（顶部应用菜单 / 命令面板 `Ctrl+K` / 标签栏 + 左侧核心功能菜单与会话列表 + 全屏分组设置页 + 关于页）、OpenCode Dark（默认）/ Light / Everforest 主题、Windows 风格标题栏、会话时间线、`@` / `/` 联想、进度卡片、3D 点阵字标。
 - 功能与设置见 [docs/desktop.md](../docs/desktop.md)；Agent 架构见 [docs/agent.md](../docs/agent.md)。
 
 ## 运行

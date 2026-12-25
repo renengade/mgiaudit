@@ -4,7 +4,12 @@ Rune 原生 GPU 客户端 + 本地 Python 守护进程 + OpenCode Agent sidecar�
 
 ## 界面
 
-- **侧栏**：新建 / 脱敏 / 还原；设置固定在底部。
+桌面壳参考 OpenCode Rune 桌面版（`apps/desktop/src/shell`、`features/settings`）实现，保留 mgiaudit 品牌与核心工作流：
+
+- **顶部栏（OpenCode Rune 布局）**：左侧侧栏开关、应用菜单（九宫格）、命令面板搜索；`MGIAUDIT` 字标；中间标签栏（`新建对话` / `数据脱敏` / `数据还原` / `文件与下载`，打开设置时追加 `设置` 标签）与 `+` 新建对话；右侧 Windows 11 风格最小化 / 最大化还原 / 关闭按钮（F11 全屏）。
+- **左侧栏**：`MGIADIT AGENT · LOCAL` 头部；**核心功能**菜单（新建对话 / 数据脱敏 / 数据还原 / 文件与下载）；**会话**列表（新建、切换、归档/已归档、恢复与确认删除）；底部固定 `设置` 入口。侧栏可收起为图标窄栏。
+- **命令面板 / 应用菜单**：点击顶部搜索图标或按 `Ctrl/⌘+K` 打开命令面板，可搜索并跳转全部核心功能与设置页，`↑↓` 选择、`Enter` 执行、`Esc` 关闭；应用菜单提供核心功能、设置、主题切换与关于的快捷入口。
+- **首页**：3D 点阵 `MGIAUDIT` 字标、输入框、本地工作区行与三个快捷功能卡片（数据脱敏 / 数据还原 / 文件与下载）。
 - **对话**：`@` 引用当前目录文件（仅 Windows 下载 / 桌面 / 文档等 Windows 目录，其次当前工作区），`/` 命令面板（`/mask`、`/restore`、`/analyze`、`/files`、`/policy`、`/audit`、`/model`、`/workspace`、`/prefs`、`/skill`、`/compact`、`/context`、`/clear`、`/help`）。
 - **会话**：按工作区 `sessions/` 持久化；支持切换与归档（底部“已归档”可恢复或永久删除）；每会话独立草稿。
 - **输入**：自动增高（2–16 行）、↑/↓ 历史召回、生成中排队、停止 / 失败恢复草稿、附件去重、`+` 添加附件。
@@ -16,16 +21,18 @@ Rune 原生 GPU 客户端 + 本地 Python 守护进程 + OpenCode Agent sidecar�
 
 ## 设置
 
+设置页采用 OpenCode Rune 风格的全屏双栏布局（替换主面板）：左栏为 `← 返回应用`、搜索框与分组导航（**偏好**：外观 / 输入与会话 / Agent Harness；**Agent 与服务**：LLM API 连接 / 本地工作区 / 脱敏与还原日志；**关于**：关于 MGIAdit），右栏为当前页面标题、说明与卡片，支持设置项搜索过滤。
+
 - **本地工作区**：文件夹选择器修改（仅浏览 Windows 目录，支持直接输入 `C:\Users\...`）；默认工作区 `%USERPROFILE%\Documents\mgiaudit`（WSL 映射为 `/mnt/c/Users/<用户>/Documents/mgiaudit`）。
 - **配置目录**：`%APPDATA%\mgiaudit-desktop\`（WSL 下写到 Windows 侧 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop/`），旧版 `~/.config/mgiaudit-desktop/settings.json` 在新路径无配置时自动迁移。
 - **LLM API 连接**：Base URL / 模型 / API Key / 思考强度（默认 / 最低 / 低 / 中 / 高 → `reasoning_effort`）；默认 OpenCode Go 预设，内置 DeepSeek / GLM / Kimi / Qwen；先“测试连接”再保存。
-- **偏好设置**：
-  - 外观：中文 / English、Everforest Dark / OpenCode Dark / Light、界面缩放 80%–150%、字号 11–20 pt、Inter / IBM Plex Mono。
-  - 输入与会话：发送键（Enter / Ctrl+Enter）、自动增高上限、历史召回、排队、失败恢复草稿、结果预览行数。
-  - Agent Harness：预设与字段见 [agent.md](agent.md)。
+- **外观**：中文 / English、OpenCode Dark（默认，中性暗色 OpenCode Rune 风格 + mgiaudit 绿强调）/ Light（浅色）/ Everforest Dark、界面缩放 80%–150%、字号 11–20 pt、Inter / IBM Plex Mono。
+- **输入与会话**：发送键（Enter / Ctrl+Enter）、自动增高上限、历史召回、排队、失败恢复草稿、结果预览行数。
+- **Agent Harness**：预设与字段见 [agent.md](agent.md)。
 - **脱敏与还原日志**：仅展示事件元数据（文件名、时间、统计），不含原始值。
+- **关于 MGIAdit**：MGIADIT 字标、版本、Agent 核心、隐私边界、核心能力、沙盒隔离、当前工作区与项目仓库。
 
-所有设置保存到 `settings.json`（0600）并立即生效。
+所有设置保存到 `settings.json`（0600）并立即生效；旧版本已保存的主题/字号/缩放保持不变，可在“外观 → 恢复默认”切回 OpenCode Dark 默认外观。
 
 ## 构建与运行
 
