@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>MGI Audit 数据脱敏</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            margin: 0;
+            padding: 10px;
+            font: 13px/1.5 "Microsoft YaHei", "Segoe UI", sans-serif;
+            color: #1f2328;
+            background: #ffffff;
+        }
+        .top {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+            padding-bottom: 8px;
+            border-bottom: 1px solid #e5e7eb;
+            margin-bottom: 10px;
+        }
+        .brand { font-weight: 700; }
+        .mode { color: #57606a; }
+        .badge {
+            padding: 1px 6px;
+            border-radius: 9px;
+            font-size: 12px;
+            background: #f3f4f6;
+            color: #57606a;
+        }
+        .badge.ok { background: #dcfce7; color: #166534; }
+        .badge.bad { background: #fee2e2; color: #991b1b; }
+        .link {
+            margin-left: auto;
+            border: 0;
+            background: transparent;
+            color: #2563eb;
+            cursor: pointer;
+            padding: 2px 4px;
+            font: inherit;
+        }
+        .link:hover { text-decoration: underline; }
+        .muted { color: #57606a; font-size: 12px; }
+        .box {
+            border: 1px solid #e5e7eb;
+            border-radius: 6px;
+            padding: 8px;
+            margin-bottom: 10px;
+            background: #f9fafb;
+        }
+        details.box summary { cursor: pointer; color: #374151; }
+        .field { display: block; margin-top: 6px; font-size: 12px; color: #374151; }
+        .field input {
+            width: 100%;
+            margin-top: 2px;
+            padding: 4px 6px;
+            border: 1px solid #d1d5db;
+            border-radius: 4px;
+            font: inherit;
+            color: #1f2328;
+            background: #fff;
+        }
+        button {
+            border: 1px solid #d1d5db;
+            border-radius: 5px;
+            padding: 5px 10px;
+            background: #fff;
+            color: #1f2328;
+            cursor: pointer;
+            font: inherit;
+        }
+        button:hover:not(:disabled) { background: #f3f4f6; }
+        button.primary {
+            background: #2563eb;
+            border-color: #2563eb;
+            color: #fff;
+        }
+        button.primary:hover:not(:disabled) { background: #1d4ed8; }
+        button:disabled { opacity: 0.55; cursor: default; }
+        .msg {
+            padding: 7px 8px;
+            border-radius: 6px;
+            margin-bottom: 10px;
+            word-break: break-all;
+            background: #f3f4f6;
+        }
+        .msg.error { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+        .msg.ok { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }
+        #policyBox { margin: 8px 0; }
+        details.sheet {
+            border: 1px solid #e5e7eb;
+            border-radius: 6px;
+            margin-bottom: 8px;
+            overflow: hidden;
+        }
+        details.sheet summary {
+            padding: 6px 8px;
+            background: #f9fafb;
+            cursor: pointer;
+            font-weight: 600;
+        }
+        details.sheet summary label { font-weight: normal; margin-left: 6px; }
+        table.policy {
+            width: 100%;
+            border-collapse: collapse;
+            table-layout: fixed;
+            font-size: 12px;
+        }
+        table.policy th, table.policy td {
+            border-top: 1px solid #f0f0f0;
+            padding: 4px 5px;
+            text-align: left;
+            vertical-align: top;
+            word-break: break-all;
+        }
+        table.policy th { color: #57606a; font-weight: 500; }
+        table.policy .col-name { width: 30%; }
+        table.policy .col-sample { width: 25%; }
+        table.policy .col-kind { width: 45%; }
+        table.policy select {
+            width: 100%;
+            padding: 2px;
+            border: 1px solid #d1d5db;
+            border-radius: 4px;
+            font: inherit;
+            background: #fff;
+        }
+        .actions {
+            display: flex;
+            gap: 8px;
+            align-items: center;
+            flex-wrap: wrap;
+            margin-top: 8px;
+        }
+        .result {
+            border: 1px solid #bbf7d0;
+            background: #f0fdf4;
+            border-radius: 6px;
+            padding: 8px;
+            margin-top: 10px;
+            word-break: break-all;
+        }
+        .run-card {
+            border: 1px solid #e5e7eb;
+            border-radius: 6px;
+            padding: 8px;
+            margin-bottom: 8px;
+        }
+        .run-title { font-weight: 600; word-break: break-all; }
+        .run-card button { margin-top: 6px; }
+        #maskResult .actions, #restoreResult .actions { margin-top: 6px; }
+    </style>
+</head>
+<body>
+    <div class="top">
+        <span class="brand">MGI Audit</span>
+        <span id="modeTitle" class="mode"></span>
+        <span id="connBadge" class="badge">连接中…</span>
+        <button id="refreshConn" class="link" type="button">刷新连接</button>
+    </div>
+
+    <details id="connDetails" class="box">
+        <summary>本地服务连接设置</summary>
+        <div class="muted">默认自动读取 %APPDATA%\mgiaudit-desktop\daemon.json；读取失败时可手动填写。</div>
+        <label class="field">服务地址
+            <input id="connUrl" type="text" placeholder="http://127.0.0.1:端口">
+        </label>
+        <label class="field">访问令牌（wps_token）
+            <input id="connToken" type="text" placeholder="daemon.json 中的 wps_token">
+        </label>
+        <div class="actions">
+            <button id="connSave" type="button">保存并连接</button>
+        </div>
+    </details>
+
+    <div id="message" class="msg" hidden></div>
+
+    <section id="maskPanel" hidden>
+        <div class="actions">
+            <button id="inspectBtn" class="primary" type="button">读取当前工作簿</button>
+        </div>
+        <div id="fileInfo" class="muted" style="margin-top:6px;"></div>
+        <div id="policyBox"></div>
+        <div class="actions">
+            <button id="maskBtn" class="primary" type="button" disabled>生成脱敏副本</button>
+        </div>
+        <div id="maskResult" class="result" hidden></div>
+    </section>
+
+    <section id="restorePanel" hidden>
+        <p class="muted" style="margin-top:0;">选择最近一次脱敏记录，生成还原后的新文件；原脱敏文件不会被修改。</p>
+        <div class="actions">
+            <button id="refreshRuns" type="button">刷新脱敏记录</button>
+        </div>
+        <div id="runsBox" style="margin-top:10px;"></div>
+        <div id="restoreResult" class="result" hidden></div>
+    </section>
+
+    <script type="text/javascript" src="taskpane.js"></script>
+</body>
+</html>

@@ -179,7 +179,6 @@ pub fn is_stop_shortcut(ev: &KeyEvent) -> bool {
 pub struct QueuedPrompt {
     pub question: String,
     pub files: Vec<(String, String)>,
-    pub mask_first: bool,
     pub session_id: Option<String>,
 }
 

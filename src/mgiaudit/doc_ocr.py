@@ -87,11 +87,11 @@ def _ocr_dpi() -> int:
 
 
 def _ocr_timeout() -> float:
-    raw = os.environ.get("MGIAUDIT_OCR_TIMEOUT", "600")
+    raw = os.environ.get("MGIAUDIT_OCR_TIMEOUT", "1800")
     try:
         return max(30.0, float(raw))
     except ValueError:
-        return 600.0
+        return 1800.0
 
 
 def _cache_key(data: bytes) -> str:
@@ -130,9 +130,7 @@ def pdf_pages_without_text(data: bytes) -> list[int]:
         return []
     try:
         return [
-            idx
-            for idx, page in enumerate(doc, 1)
-            if not page.get_text("text").strip()
+            idx for idx, page in enumerate(doc, 1) if not page.get_text("text").strip()
         ]
     finally:
         doc.close()
@@ -141,6 +139,199 @@ def pdf_pages_without_text(data: bytes) -> list[int]:
 def pdf_needs_ocr(data: bytes) -> bool:
     """True when at least one PDF page has no embedded text layer."""
     return bool(pdf_pages_without_text(data))
+
+
+# Characters that almost never appear in healthy Chinese/English document text
+# but dominate PDFs whose embedded fonts have broken ToUnicode / custom
+# encodings (the extracted text turns into punctuation soup such as
+# ``!"#$%&`` or random ASCII runs).
+_GARBLED_PUNCT = frozenset("!\"#$&'*+<=>?@^_`{|}~\\")
+
+
+def page_text_is_garbled(text: str) -> bool:
+    """Heuristic: True when an embedded text layer is unusable garbage.
+
+    Some PDFs (notably GB standard drafts produced by DocGen / Founder font
+    subsets) expose a non-empty text layer whose characters are mapped to
+    random glyph ids, and the fonts have no usable Unicode mapping.  Real text
+    essentially never consists of dense runs of ASCII punctuation, so a high
+    ratio of such characters is a reliable signal.
+    """
+    compact = "".join(str(text or "").split())
+    n = len(compact)
+    if n < 24:
+        return False
+    suspicious = sum(1 for ch in compact if ch in _GARBLED_PUNCT) / n
+    if suspicious >= 0.08:
+        return True
+    cjk = sum(1 for ch in compact if 0x4E00 <= ord(ch) <= 0x9FFF) / n
+    ascii_punct = (
+        sum(1 for ch in compact if 33 <= ord(ch) < 127 and not ch.isalnum()) / n
+    )
+    return ascii_punct >= 0.25 and cjk < 0.05
+
+
+def _page_is_blank(page: Any) -> bool:
+    """A page with no text, images or vector drawings (pure white)."""
+    try:
+        if page.get_images(full=True):
+            return False
+        if page.get_drawings():
+            return False
+    except Exception:  # noqa: BLE001 - treat unknown as non-blank
+        return False
+    return True
+
+
+def pdf_garbled_pages(data: bytes) -> list[int]:
+    """1-based pages whose embedded text layer is garbled/unusable."""
+    try:
+        import pymupdf
+    except ImportError:  # pragma: no cover
+        return []
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        return [
+            idx
+            for idx, page in enumerate(doc, 1)
+            if page_text_is_garbled(page.get_text("text"))
+        ]
+    finally:
+        doc.close()
+
+
+def pdf_pages_requiring_ocr(data: bytes) -> list[int]:
+    """Pages whose text layer is missing or garbled (blank pages included).
+
+    Callers deciding whether a PDF needs OCR at all use this; the OCR run
+    itself additionally skips truly blank pages via ``pdf_pages_needing_ocr``.
+    """
+    try:
+        import pymupdf
+    except ImportError:  # pragma: no cover
+        return []
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        pages: list[int] = []
+        for idx, page in enumerate(doc, 1):
+            text = page.get_text("text")
+            if not text.strip() or page_text_is_garbled(text):
+                pages.append(idx)
+        return pages
+    finally:
+        doc.close()
+
+
+def pdf_pages_needing_ocr(data: bytes) -> list[int]:
+    """Pages that actually need OCR: missing/garbled text layer, not blank."""
+    try:
+        import pymupdf
+    except ImportError:  # pragma: no cover
+        return []
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001
+        return []
+    try:
+        pages: list[int] = []
+        for idx, page in enumerate(doc, 1):
+            text = page.get_text("text")
+            if text.strip():
+                if page_text_is_garbled(text):
+                    pages.append(idx)
+            elif not _page_is_blank(page):
+                pages.append(idx)
+        return pages
+    finally:
+        doc.close()
+
+
+def _merge_line_boxes(
+    raw: list[tuple[float, float, float, float]],
+) -> list[list[float]]:
+    """Merge text-layer line fragments that sit on the same visual line.
+
+    Garbled PDFs often split one printed line into several overlapping text
+    runs; grouping by vertical centre (and keeping a column gap limit) yields
+    one crop box per visual line.
+    """
+    items = sorted(raw, key=lambda b: ((b[1] + b[3]) / 2.0, b[0]))
+    groups: list[dict[str, float]] = []
+    for x0, y0, x1, y1 in items:
+        yc = (y0 + y1) / 2.0
+        height = max(1e-3, y1 - y0)
+        matched: dict[str, float] | None = None
+        for group in reversed(groups[-6:]):
+            gy = (group["y0"] + group["y1"]) / 2.0
+            gh = max(1e-3, group["y1"] - group["y0"])
+            if abs(yc - gy) > max(height, gh) * 0.4:
+                continue
+            gap = x0 - group["x1"] if x0 >= group["x1"] else group["x0"] - x1
+            if gap <= 30.0:
+                matched = group
+                break
+        if matched is None:
+            groups.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1})
+        else:
+            matched["x0"] = min(matched["x0"], x0)
+            matched["y0"] = min(matched["y0"], y0)
+            matched["x1"] = max(matched["x1"], x1)
+            matched["y1"] = max(matched["y1"], y1)
+    groups.sort(key=lambda g: ((g["y0"] + g["y1"]) / 2.0, g["x0"]))
+    return [[g["x0"], g["y0"], g["x1"], g["y1"]] for g in groups]
+
+
+def _garbled_line_boxes(data: bytes, pages: list[int]) -> dict[int, list[list[float]]]:
+    """Text-layer line boxes (PDF points) for garbled pages.
+
+    The glyph positions in a broken text layer are still accurate even though
+    the extracted characters are garbage, so they can guide OCR: only the line
+    crops need recognition (no full-page detection).
+    """
+    if not pages:
+        return {}
+    import pymupdf
+
+    try:
+        doc = pymupdf.open(stream=data, filetype="pdf")
+    except Exception:  # noqa: BLE001
+        return {}
+    out: dict[int, list[list[float]]] = {}
+    try:
+        for page_no in pages:
+            if page_no < 1 or page_no > doc.page_count:
+                continue
+            page = doc[page_no - 1]
+            raw: list[tuple[float, float, float, float]] = []
+            try:
+                payload = page.get_text("dict")
+            except Exception:  # noqa: BLE001
+                continue
+            for block in payload.get("blocks") or []:
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines") or []:
+                    spans = line.get("spans") or []
+                    text = "".join(str(sp.get("text") or "") for sp in spans).strip()
+                    bbox = line.get("bbox")
+                    if not text or not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+                        continue
+                    x0, y0, x1, y1 = (float(v) for v in bbox[:4])
+                    if x1 <= x0 or y1 <= y0:
+                        continue
+                    raw.append((x0, y0, x1, y1))
+            boxes = _merge_line_boxes(raw)
+            if boxes:
+                out[page_no] = boxes
+    finally:
+        doc.close()
+    return out
 
 
 def _render_pdf_pages(
@@ -200,11 +391,15 @@ def _run_worker(images: list[dict[str, Any]]) -> dict[str, Any]:
         work = Path(tmp)
         manifest = work / "manifest.json"
         result = work / "result.json"
+        progress = work / "progress.json"
         manifest.write_text(
-            json.dumps({"images": images}, ensure_ascii=False), encoding="utf-8"
+            json.dumps(
+                {"images": images, "progress": str(progress)}, ensure_ascii=False
+            ),
+            encoding="utf-8",
         )
         if active is not None:
-            active.set_stage("正在识别扫描版 PDF 页面（PP-OCRv6）…")
+            active.set_stage("正在识别 PDF 页面文字（PP-OCRv6）…")
         try:
             proc = subprocess.Popen(
                 [str(python), str(WORKER_SCRIPT), str(manifest), str(result)],
@@ -220,6 +415,7 @@ def _run_worker(images: list[dict[str, Any]]) -> dict[str, Any]:
         except OSError as exc:
             raise RuntimeError(f"无法启动 OCR worker：{exc}") from exc
         attached = False
+        progress_key = ""
         try:
             if active is not None:
                 active.attach_process(proc)
@@ -229,6 +425,26 @@ def _run_worker(images: list[dict[str, Any]]) -> dict[str, Any]:
             while proc.poll() is None:
                 if active is not None:
                     active.checkpoint()
+                    try:
+                        raw_progress = progress.read_text(encoding="utf-8")
+                    except OSError:
+                        raw_progress = ""
+                    if raw_progress and raw_progress != progress_key:
+                        progress_key = raw_progress
+                        try:
+                            info = json.loads(raw_progress)
+                            done = int(info.get("done") or 0)
+                            total = int(info.get("total") or 0)
+                            page_no = int(info.get("page") or 0)
+                        except (TypeError, ValueError):
+                            pass
+                        else:
+                            if total > 0:
+                                page_text = f"（第 {page_no} 页）" if page_no else ""
+                                active.set_stage(
+                                    f"正在识别 PDF 文字 {done}/{total} 页"
+                                    f"{page_text}（PP-OCRv6）…"
+                                )
                 if time.monotonic() - started > limit:
                     proc.kill()
                     try:
@@ -261,8 +477,15 @@ def _run_worker(images: list[dict[str, Any]]) -> dict[str, Any]:
         except Exception as exc:
             raise RuntimeError(f"OCR 结果解析失败：{exc}") from exc
 
+
 def ocr_pdf(data: bytes) -> dict[str, Any]:
-    """Run PP-OCRv6 only on PDF pages without an embedded text layer.
+    """Run PP-OCRv6 on PDF pages without a usable embedded text layer.
+
+    Pages whose text layer is missing (image-only scans) run the full
+    detection + recognition pipeline; pages whose text layer is present but
+    garbled (broken font encoding) are recognised line-by-line using the
+    accurate text-layer line boxes, which skips text detection and is much
+    faster.  Truly blank pages are skipped.
 
     Returns ``{"engine", "pages": [{"page", "width", "height", "lines":
     [{"text", "score", "bbox":[x0,y0,x1,y1], "quad":[[x,y]...]}]}]}``.
@@ -271,11 +494,31 @@ def ocr_pdf(data: bytes) -> dict[str, Any]:
     """
     if not data:
         raise RuntimeError("PDF 内容为空。")
-    pages = pdf_pages_without_text(data)
+    return _run_ocr_pages(data, pdf_pages_needing_ocr(data))
+
+
+def ocr_pdf_preview(data: bytes, limit: int = 4) -> dict[str, Any]:
+    """OCR only a small sample of the pages that need OCR (fast preview).
+
+    Used for the upload preview of long documents: gives sample text /
+    candidate fields quickly; the full OCR runs when masking.
+    """
+    if not data:
+        raise RuntimeError("PDF 内容为空。")
+    pages = pdf_pages_needing_ocr(data)
+    limit = max(1, int(limit))
+    if len(pages) <= limit:
+        return _run_ocr_pages(data, pages)
+    return _run_ocr_pages(data, pages[:limit])
+
+
+def _run_ocr_pages(data: bytes, pages: list[int]) -> dict[str, Any]:
     if not pages:
         return {"engine": OCR_ENGINE_LABEL, "pages": []}
     if not ocr_available():
         raise RuntimeError(f"未找到 OCR worker 环境。\n{SETUP_HINT}")
+    garbled = set(pdf_garbled_pages(data)) & set(pages)
+    line_boxes = _garbled_line_boxes(data, sorted(garbled)) if garbled else {}
     tmpdir: Path | None = None
     try:
         images, geometry = _render_pdf_pages(data, pages)
@@ -284,6 +527,24 @@ def ocr_pdf(data: bytes) -> dict[str, Any]:
         # Images live in a temp dir created by _render_pdf_pages; keep a handle
         # to clean it up after the worker finishes.
         tmpdir = Path(images[0]["path"]).parent
+        if line_boxes:
+            geo_by_page = {int(item["page"]): item for item in geometry}
+            for entry in images:
+                page_no = int(entry.get("page") or 0)
+                boxes = line_boxes.get(page_no)
+                geo = geo_by_page.get(page_no)
+                if not boxes or geo is None:
+                    continue
+                scale_x = float(geo["pixel_width"]) / max(
+                    1e-6, float(geo["point_width"])
+                )
+                scale_y = float(geo["pixel_height"]) / max(
+                    1e-6, float(geo["point_height"])
+                )
+                entry["line_boxes"] = [
+                    [b[0] * scale_x, b[1] * scale_y, b[2] * scale_x, b[3] * scale_y]
+                    for b in boxes
+                ]
         raw = _run_worker(images)
     finally:
         if tmpdir is not None:
@@ -297,23 +558,51 @@ def ocr_pdf(data: bytes) -> dict[str, Any]:
         scale_y = geo["point_height"] / max(1, geo["pixel_height"])
         entry = raw_pages.get(str(page_no)) or raw_pages.get(page_no) or {}
         lines: list[dict[str, Any]] = []
-        for line in entry.get("lines") or []:
-            box = line.get("box") or []
-            if len(box) < 4:
-                continue
-            xs = [float(pt[0]) * scale_x for pt in box]
-            ys = [float(pt[1]) * scale_y for pt in box]
-            bbox = [min(xs), min(ys), max(xs), max(ys)]
-            lines.append(
-                {
-                    "text": str(line.get("text") or ""),
-                    "score": float(line.get("score") or 0.0),
-                    "bbox": bbox,
-                    "quad": [
-                        [float(pt[0]) * scale_x, float(pt[1]) * scale_y] for pt in box
-                    ],
-                }
-            )
+        if page_no in line_boxes:
+            source_boxes = line_boxes[page_no]
+            for line in entry.get("lines") or []:
+                try:
+                    index = int(line.get("box_idx"))
+                except (TypeError, ValueError):
+                    continue
+                if index < 0 or index >= len(source_boxes):
+                    continue
+                text = str(line.get("text") or "").strip()
+                if not text:
+                    continue
+                b = source_boxes[index]
+                lines.append(
+                    {
+                        "text": text,
+                        "score": float(line.get("score") or 0.0),
+                        "bbox": [float(b[0]), float(b[1]), float(b[2]), float(b[3])],
+                        "quad": [
+                            [float(b[0]), float(b[1])],
+                            [float(b[2]), float(b[1])],
+                            [float(b[2]), float(b[3])],
+                            [float(b[0]), float(b[3])],
+                        ],
+                    }
+                )
+        else:
+            for line in entry.get("lines") or []:
+                box = line.get("box") or []
+                if len(box) < 4:
+                    continue
+                xs = [float(pt[0]) * scale_x for pt in box]
+                ys = [float(pt[1]) * scale_y for pt in box]
+                bbox = [min(xs), min(ys), max(xs), max(ys)]
+                lines.append(
+                    {
+                        "text": str(line.get("text") or ""),
+                        "score": float(line.get("score") or 0.0),
+                        "bbox": bbox,
+                        "quad": [
+                            [float(pt[0]) * scale_x, float(pt[1]) * scale_y]
+                            for pt in box
+                        ],
+                    }
+                )
         result_pages.append(
             {
                 "page": page_no,
@@ -324,6 +613,7 @@ def ocr_pdf(data: bytes) -> dict[str, Any]:
             }
         )
     return {"engine": OCR_ENGINE_LABEL, "pages": result_pages}
+
 
 def ocr_pdf_cached(data: bytes) -> dict[str, Any]:
     key = _cache_key(data)
@@ -433,9 +723,7 @@ def merge_pdf_info(
             texts.append(page_text)
             cleaned = page_text.strip()
             if cleaned:
-                segments.append(
-                    {"kind": "page", "label": label, "text": cleaned[:600]}
-                )
+                segments.append({"kind": "page", "label": label, "text": cleaned[:600]})
     for page_no in sorted(k for k in ocr_by_page if k not in seen):
         page_text = ocr_by_page[page_no]
         texts.append(page_text)

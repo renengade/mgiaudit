@@ -35,6 +35,8 @@ from mgiaudit.wincompat import kill_process_tree, popen_session_kwargs
 
 MAX_READ_BYTES = 2 * 1024 * 1024
 MAX_WRITE_BYTES = 1024 * 1024
+MAX_EXPORT_BYTES = 64 * 1024 * 1024
+MAX_EXPORT_NAME_CHARS = 160
 MAX_BASH_OUTPUT = 64 * 1024
 MAX_LIST_ENTRIES = 200
 MAX_BASH_TIMEOUT = 300.0
@@ -351,6 +353,148 @@ def write_file(
     }
 
 
+_RESERVED_WINDOWS_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
+
+
+def _validate_export_name(raw: Any) -> str:
+    name = str(raw if raw is not None else "").strip()
+    if not name:
+        raise SandboxError("导出文件名不能为空。")
+    if name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
+        raise SandboxError("导出文件名只能是不含路径分隔符的普通文件名。")
+    if name.startswith("."):
+        raise SandboxError("导出文件名不能以 `.` 开头（隐藏文件）。")
+    if any(ord(ch) < 32 for ch in name):
+        raise SandboxError("导出文件名包含控制字符。")
+    if any(ch in '<>:"|?*' for ch in name) or name != name.rstrip(" ."):
+        raise SandboxError("导出文件名包含 Windows 不允许的字符或以空格/点结尾。")
+    if len(name) > MAX_EXPORT_NAME_CHARS:
+        raise SandboxError(f"导出文件名过长（上限 {MAX_EXPORT_NAME_CHARS} 字符）。")
+    if name.split(".")[0].strip().upper() in _RESERVED_WINDOWS_NAMES:
+        raise SandboxError("导出文件名是 Windows 保留设备名。")
+    return name
+
+
+@_serialized
+def export_to_workspace(
+    session_id: str,
+    workspace_root: str | Path,
+    path: str,
+    *,
+    name: str | None = None,
+    overwrite: bool = False,
+    transform: Any = None,
+) -> dict[str, Any]:
+    """Copy one sandbox file into the user's workspace root (controlled export).
+
+    The sandbox remains isolated: only an explicitly named regular file inside
+    this session's ``/workspace`` can be exported, always as a single plain
+    filename directly under the workspace root.  Hidden files, path traversal,
+    symlinks and directories are rejected; existing files are never overwritten
+    unless ``overwrite=True``.
+    """
+    workspace, source = _resolve_path(session_id, path)
+    rel = _relative_to_workspace(workspace, source)
+    if not source.exists():
+        raise SandboxError(f"沙盒文件不存在：{rel}")
+    if source.is_dir():
+        raise SandboxError(f"只能导出文件，不能导出目录：{rel}")
+    if not source.is_file():
+        raise SandboxError(f"不是普通文件，无法导出：{rel}")
+    try:
+        source_size = int(source.stat().st_size)
+    except OSError as exc:
+        raise SandboxError(f"无法读取沙盒文件信息：{exc}") from exc
+    if source_size > MAX_EXPORT_BYTES:
+        raise SandboxError(
+            f"文件过大（{source_size} 字节，导出上限 {MAX_EXPORT_BYTES} 字节）。"
+        )
+    try:
+        payload_bytes = source.read_bytes()
+    except OSError as exc:
+        raise SandboxError(f"读取沙盒文件失败：{exc}") from exc
+    if callable(transform):
+        try:
+            payload_bytes = transform(payload_bytes)
+        except Exception as exc:  # noqa: BLE001 - transform errors abort export
+            raise SandboxError(f"导出预处理失败：{exc}") from exc
+    if not isinstance(payload_bytes, (bytes, bytearray)):
+        raise SandboxError("导出预处理返回了无效内容。")
+    payload_bytes = bytes(payload_bytes)
+    if len(payload_bytes) > MAX_EXPORT_BYTES:
+        raise SandboxError(
+            f"文件过大（{len(payload_bytes)} 字节，导出上限 {MAX_EXPORT_BYTES} 字节）。"
+        )
+    root = Path(workspace_root).expanduser().resolve()
+    if not root.is_dir():
+        raise SandboxError("本地工作区目录不存在，无法导出。")
+    filename = _validate_export_name(name if name is not None else source.name)
+    target = root / filename
+    if target.is_symlink() or target.is_dir():
+        raise SandboxError(
+            f"工作区根目录已存在同名非普通文件：{filename}，已拒绝覆盖。"
+        )
+    existed = target.exists()
+    if existed and not bool(overwrite):
+        raise SandboxError(
+            f"工作区根目录已存在同名文件：{filename}。未覆盖；"
+            "请用 name 指定其他文件名，或显式设置 overwrite=true。"
+        )
+    tmp = root / f".{filename}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+    except OSError as exc:
+        raise SandboxError(f"导出失败：{exc}") from exc
+    try:
+        with os.fdopen(fd, "wb") as out_handle:
+            out_handle.write(payload_bytes)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        # Re-check right before publishing the file.
+        if target.is_symlink() or target.is_dir():
+            raise SandboxError(
+                f"工作区根目录存在同名非普通文件：{filename}，已拒绝覆盖。"
+            )
+        if target.exists() and not bool(overwrite):
+            raise SandboxError(
+                f"工作区根目录已存在同名文件：{filename}。未覆盖；"
+                "请用 name 指定其他文件名，或显式设置 overwrite=true。"
+            )
+        os.replace(tmp, target)
+    except SandboxError:
+        raise
+    except OSError as exc:
+        raise SandboxError(f"导出失败：{exc}") from exc
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    try:
+        final_size = int(target.stat().st_size)
+    except OSError:
+        final_size = len(payload_bytes)
+    return {
+        "path": filename,
+        "name": filename,
+        "source_path": rel,
+        "size": final_size,
+        "overwritten": bool(existed),
+        "workspace": _SANDBOX_TOP,
+    }
+
+
 def bwrap_binary() -> str | None:
     override = os.environ.get("MGIAUDIT_BWRAP_BIN", "").strip()
     if override:
@@ -426,6 +570,80 @@ def _masked_paths(workspace: Path) -> list[Path]:
     return result
 
 
+def _sandbox_root_mount_args() -> list[str]:
+    """Build a minimal writable root with read-only system directories.
+
+    ``--ro-bind / /`` makes the whole root read-only, so bubblewrap cannot
+    create a new ``/workspace`` mount point (it would fail with ``Can't mkdir
+    /workspace: Read-only file system``).  Instead mount a fresh tmpfs as ``/``
+    (writable, so ``/workspace`` can be created) and expose only the needed
+    system directories read-only.
+    """
+    args: list[str] = ["--tmpfs", "/"]
+    usr = Path("/usr")
+    if usr.is_dir():
+        args += ["--ro-bind", "/usr", "/usr"]
+    for name in ("etc", "var", "opt"):
+        path = Path("/") / name
+        if path.is_dir() and not path.is_symlink():
+            args += ["--ro-bind", str(path), str(path)]
+    for name in ("bin", "sbin", "lib", "lib32", "lib64", "libx32"):
+        path = Path("/") / name
+        if path.is_symlink():
+            try:
+                target = os.readlink(path)
+            except OSError:
+                continue
+            args += ["--symlink", target, str(path)]
+        elif path.is_dir():
+            args += ["--ro-bind", str(path), str(path)]
+    return args
+
+
+@functools.lru_cache(maxsize=1)
+def _user_site_mount_args() -> tuple[str, ...]:
+    """Expose the user-level Python packages read-only inside the sandbox.
+
+    The host's system ``python3`` keeps ``openpyxl`` / ``xlsxwriter`` etc. in
+    the user site-packages directory (under ``$HOME``, which is masked inside
+    the sandbox).  Bind that package directory read-only onto the system
+    ``purelib`` path so sandboxed scripts can generate real ``.xlsx`` files.
+    """
+    python = shutil.which("python3", path="/usr/local/bin:/usr/bin:/bin")
+    if not python:
+        return ()
+    try:
+        proc = subprocess.run(
+            [
+                python,
+                "-c",
+                "import site, sysconfig; print(site.getusersitepackages()); "
+                "print(sysconfig.get_paths()['purelib'])",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if proc.returncode != 0:
+        return ()
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return ()
+    user_site = Path(lines[0])
+    purelib = Path(lines[1])
+    try:
+        if not user_site.is_dir() or not purelib.is_dir():
+            return ()
+        if user_site.resolve() == purelib.resolve():
+            return ()
+    except OSError:
+        return ()
+    return ("--ro-bind", str(user_site), str(purelib))
+
+
 def build_bwrap_command(
     workspace: Path,
     command: str,
@@ -444,9 +662,8 @@ def build_bwrap_command(
         "--new-session",
         "--cap-drop",
         "ALL",
-        "--ro-bind",
-        "/",
-        "/",
+        *_sandbox_root_mount_args(),
+        *_user_site_mount_args(),
         "--tmpfs",
         "/tmp",
         "--proc",

@@ -96,6 +96,82 @@ def _inspect(base, filename="sample.xlsx", data=None):
     return status, json.loads(raw.decode("utf-8"))
 
 
+def test_wps_cors_token_and_end_to_end_upload(desktop_server):
+    base, state, _tmp = desktop_server
+    token = state.wps_token
+    assert token
+
+    # Preflight from a file:// origin (WPS add-in page) succeeds.
+    status, headers, _raw = _request(
+        base,
+        "/api/health",
+        method="OPTIONS",
+        headers={
+            "Origin": "null",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "x-mgi-wps-token",
+        },
+    )
+    assert status == 204
+    assert headers.get("Access-Control-Allow-Origin") == "null"
+    assert "X-MGI-WPS-Token" in headers.get("Access-Control-Allow-Headers", "")
+
+    # Cross-origin call without the token is rejected and not readable.
+    status, headers, _raw = _request(base, "/api/health", headers={"Origin": "null"})
+    assert status == 403
+    assert "Access-Control-Allow-Origin" not in headers
+
+    wps_headers = {"Origin": "null", "X-MGI-WPS-Token": token}
+    status, headers, raw = _request(base, "/api/health", headers=wps_headers)
+    assert status == 200
+    assert headers.get("Access-Control-Allow-Origin") == "null"
+    assert json.loads(raw)["ok"] is True
+
+    status, headers, raw = _request(
+        base,
+        "/api/inspect",
+        method="POST",
+        data=_xlsx_bytes(),
+        headers={
+            **wps_headers,
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("WPS样本.xlsx"),
+        },
+    )
+    assert status == 200
+    inspected = json.loads(raw)
+    assert inspected["filename"] == "WPS样本.xlsx"
+
+    status, _headers, raw = _request(
+        base,
+        "/api/mask",
+        method="POST",
+        data=json.dumps(
+            {"file_id": inspected["file_id"], "states": inspected["states"]}
+        ).encode("utf-8"),
+        headers={**wps_headers, "Content-Type": "application/json"},
+    )
+    assert status == 200
+    masked = json.loads(raw)
+    assert masked["run_id"]
+    status, _headers, raw = _request(base, masked["download_url"], headers=wps_headers)
+    assert status == 200 and raw[:2] == b"PK"
+
+    status, _headers, raw = _request(
+        base,
+        "/api/restore/run",
+        method="POST",
+        data=json.dumps({"run_id": masked["run_id"]}).encode("utf-8"),
+        headers={**wps_headers, "Content-Type": "application/json"},
+    )
+    assert status == 200
+    restored = json.loads(raw)
+    status, _headers, raw = _request(
+        base, restored["download_url"], headers=wps_headers
+    )
+    assert status == 200 and raw[:2] == b"PK"
+
+
 def test_bootstrap_api_and_removed_web_assets(desktop_server):
     base, _state, workspace = desktop_server
     for path in ("/", "/assets/app.css", "/assets/app.js", "/favicon.ico"):
@@ -108,7 +184,12 @@ def test_bootstrap_api_and_removed_web_assets(desktop_server):
     assert boot["app"]["name"] == "mgiaudit"
     assert boot["app"]["supported"] == [".xlsx", ".xls", ".docx", ".pdf"]
     assert boot["settings"]["workspace_dir"] == str(workspace)
-    assert boot["settings"]["workspace"]["downloads"] == str(workspace / "downloads")
+    assert boot["settings"]["workspace"]["root"] == str(workspace.resolve())
+    assert "downloads" not in boot["settings"]["workspace"]
+    assert "uploads" not in boot["settings"]["workspace"]
+    assert Path(boot["settings"]["workspace"]["data"]).is_dir()
+    assert not (workspace / "downloads").exists()
+    assert not (workspace / "uploads").exists()
     assert boot["settings"]["llm"]["mock"] is True
     assert len(boot["commands"]) >= 8
     assert [item["value"] for item in boot["kind_options"]] == [
@@ -120,6 +201,7 @@ def test_bootstrap_api_and_removed_web_assets(desktop_server):
         "keep",
     ]
     assert boot["runs"] == []
+
 
 def test_inspect_rejects_non_xlsx_and_invalid_files(desktop_server):
     base, _state, _tmp = desktop_server
@@ -214,12 +296,15 @@ def test_mask_generates_masked_workbook_download_and_history(desktop_server):
     assert 100.0 not in [cell for cell in values[1]], (
         "scale-masked amount should differ"
     )
-    # Saved run lives in the isolated workspace runs dir with vault + metadata.
-    run_dir = tmp_path / "runs" / payload["run_id"]
-    assert (run_dir / "masked.xlsx").is_file()
+    # Saved run keeps only vault + metadata in app-data runs dir; the single
+    # masked output lives directly in the workspace root.
+    run_dir = _state.layout["runs"] / payload["run_id"]
+    assert not (run_dir / "masked.xlsx").exists()
     assert (run_dir / "vault.enc").is_file()
     assert (run_dir / "meta.json").is_file()
-    assert (tmp_path / "downloads" / "员工数据_脱敏.xlsx").is_file()
+    assert (tmp_path / "员工数据_脱敏.xlsx").is_file()
+    assert payload["saved_path"] == "员工数据_脱敏.xlsx"
+    assert not (tmp_path / "downloads").exists()
 
     # History listing + detail + download.
     status, _headers, raw = _request(base, "/api/runs")
@@ -372,7 +457,9 @@ def test_desktop_parser_has_no_web_launcher_options():
         ["--no-window", "--port", "9123", "--config", "config.yaml"]
     )
     assert args.no_window is True and args.port == 9123 and args.config == "config.yaml"
-    option_strings = {opt for action in parser._actions for opt in action.option_strings}
+    option_strings = {
+        opt for action in parser._actions for opt in action.option_strings
+    }
     assert "--default-browser" not in option_strings
 
 

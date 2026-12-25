@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -214,11 +216,20 @@ def daemon_log_path() -> Path:
     return desktop_home() / "daemon.log"
 
 
+APPROVAL_MODES = ("ask", "auto", "full")
+
+
+def _normalise_approval_mode(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in APPROVAL_MODES else "auto"
+
+
 def default_settings() -> dict[str, Any]:
     return {
         "version": 1,
         "workspace_dir": str(default_workspace()),
         "close_behavior": "background",  # background | quit
+        "approval_mode": "auto",  # ask | auto | full
         "ui": dict(DEFAULT_UI),
         "preferences": dict(DEFAULT_PREFERENCES),
         "harness": normalise_harness(DEFAULT_HARNESS),
@@ -228,6 +239,10 @@ def default_settings() -> dict[str, Any]:
 
 def _migrate_legacy_settings() -> None:
     """Copy settings.json from the old WSL/Linux config path when missing."""
+    if os.environ.get("MGIAUDIT_DESKTOP_HOME", "").strip():
+        # Explicit app-data override (tests / portable setups): never pull in
+        # the machine's legacy user configuration.
+        return
     target = settings_path()
     if target.exists():
         return
@@ -274,6 +289,7 @@ def load_settings() -> dict[str, Any]:
         settings["workspace_dir"] = raw["workspace_dir"].strip()
     if raw.get("close_behavior") in {"background", "quit"}:
         settings["close_behavior"] = raw["close_behavior"]
+    settings["approval_mode"] = _normalise_approval_mode(raw.get("approval_mode"))
     settings["ui"] = _normalise_ui(
         raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
     )
@@ -379,6 +395,7 @@ def save_settings(settings: dict[str, Any]) -> dict[str, Any]:
         "close_behavior": settings.get("close_behavior")
         if settings.get("close_behavior") in {"background", "quit"}
         else "background",
+        "approval_mode": _normalise_approval_mode(settings.get("approval_mode")),
         "ui": _normalise_ui(settings.get("ui") or {}),
         "preferences": _normalise_preferences(settings.get("preferences") or {}),
         "harness": normalise_harness(settings.get("harness")),
@@ -409,6 +426,7 @@ def public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     return {
         "workspace_dir": str(settings.get("workspace_dir") or default_workspace()),
         "close_behavior": settings.get("close_behavior", "background"),
+        "approval_mode": _normalise_approval_mode(settings.get("approval_mode")),
         "ui": _normalise_ui(
             settings.get("ui") if isinstance(settings.get("ui"), dict) else {}
         ),
@@ -442,25 +460,256 @@ def validate_workspace(raw: Any) -> Path:
     return path.resolve()
 
 
-def workspace_layout(workspace_dir: str | Path) -> dict[str, Path]:
-    root = Path(workspace_dir).expanduser().resolve()
-    dirs = {
-        "root": root,
-        "uploads": root / "uploads",
-        "downloads": root / "downloads",
-        "reports": root / "reports",
-        "runs": root / "runs",
-        "keys": root / "keys",
-        "analysis": root / "analysis",
-        "sessions": root / "sessions",
-    }
-    for path in dirs.values():
-        path.mkdir(parents=True, exist_ok=True)
-        if path is dirs["keys"]:
+LEGACY_WORKSPACE_DIRS = (
+    "uploads",
+    "downloads",
+    "reports",
+    "runs",
+    "keys",
+    "analysis",
+    "sessions",
+)
+
+
+def workspace_data_dir(root: Path) -> Path:
+    """Per-workspace app state directory kept OUTSIDE the user's workspace.
+
+    Everything the app needs for persistence (encryption key, run vaults,
+    sessions, audit log, policy overrides) lives under the desktop app data
+    directory rather than cluttering the user's own folder.  The hash keeps
+    each workspace's vault/key isolated so switching workspaces does not mix
+    unrelated masking history.
+    """
+    resolved = root.expanduser().resolve()
+    digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:12]
+    safe = (
+        "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in resolved.name[:24])
+        or "workspace"
+    )
+    return desktop_home() / "workspaces" / f"{safe}-{digest}"
+
+
+def _move_if_missing(src: Path, dst: Path) -> None:
+    if not src.exists() or dst.exists():
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(str(src), str(dst))
+    except OSError:
+        pass
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return ""
+    return digest.hexdigest()
+
+
+def _unique_root_target(root: Path, name: str) -> Path:
+    base = Path(str(name).replace("\\", "/").rsplit("/", 1)[-1] or "file")
+    candidate = root / base.name
+    counter = 2
+    while candidate.exists():
+        candidate = root / f"{base.stem}_{counter}{base.suffix}"
+        counter += 1
+    return candidate
+
+
+def _read_json_mapping(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _root_fingerprints(root: Path) -> dict[tuple[int, str], str]:
+    index: dict[tuple[int, str], str] = {}
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return index
+    for item in entries:
+        if not item.is_file() or item.name.startswith("."):
+            continue
+        try:
+            size = item.stat().st_size
+        except OSError:
+            continue
+        digest = _sha256_file(item)
+        if digest:
+            index.setdefault((size, digest), item.name)
+    return index
+
+
+def _dedupe_into_root(
+    root: Path, source: Path, index: dict[tuple[int, str], str]
+) -> None:
+    """Move ``source`` into the workspace root unless identical bytes exist."""
+    try:
+        size = source.stat().st_size
+    except OSError:
+        return
+    digest = _sha256_file(source)
+    if digest and (size, digest) in index:
+        try:
+            source.unlink()
+        except OSError:
+            pass
+        return
+    target = _unique_root_target(root, source.name)
+    try:
+        shutil.move(str(source), str(target))
+    except OSError:
+        return
+    if digest:
+        index[(size, digest)] = target.name
+
+
+def _prune_empty_dirs(folder: Path) -> None:
+    try:
+        for sub in sorted(
+            (item for item in folder.rglob("*") if item.is_dir()),
+            key=lambda item: len(item.parts),
+            reverse=True,
+        ):
             try:
-                os.chmod(path, 0o700)
+                sub.rmdir()
             except OSError:
                 pass
+        folder.rmdir()
+    except OSError:
+        pass
+
+
+def _migrate_legacy_workspace(root: Path, data_dir: Path) -> None:
+    """Move state from the old in-workspace folders into the app data dir.
+
+    Old layouts kept uploads/, downloads/, keys/, runs/, sessions/ and
+    analysis/reports folders plus audit.jsonl directly inside the workspace.
+    Application state is moved to app data (keeping existing vaults
+    restorable); user-facing output files are moved to the workspace root and
+    duplicate upload copies are removed.  Empty legacy folders are deleted.
+    """
+    legacy_markers = (
+        "uploads",
+        "downloads",
+        "runs",
+        "keys",
+        "sessions",
+        "reports",
+        "analysis",
+        "audit.jsonl",
+        "gui_policy.yaml",
+    )
+    if not any((root / name).exists() for name in legacy_markers):
+        return
+    _move_if_missing(root / "keys" / "master.key", data_dir / "keys" / "master.key")
+    moved_runs: list[Path] = []
+    legacy_runs = root / "runs"
+    if legacy_runs.is_dir():
+        for item in legacy_runs.iterdir():
+            _move_if_missing(item, data_dir / "runs" / item.name)
+            candidate = data_dir / "runs" / item.name
+            if candidate.is_dir():
+                moved_runs.append(candidate)
+    legacy_sessions = root / "sessions"
+    if legacy_sessions.is_dir():
+        for item in legacy_sessions.iterdir():
+            if item.is_file():
+                _move_if_missing(item, data_dir / "sessions" / item.name)
+    legacy_audit = root / "audit.jsonl"
+    if legacy_audit.is_file():
+        try:
+            target = data_dir / "audit.jsonl"
+            existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+            addition = legacy_audit.read_text(encoding="utf-8")
+            if addition and addition not in existing:
+                with target.open("a", encoding="utf-8") as handle:
+                    if existing and not existing.endswith("\n"):
+                        handle.write("\n")
+                    handle.write(addition)
+            legacy_audit.unlink()
+        except OSError:
+            pass
+    _move_if_missing(root / "gui_policy.yaml", data_dir / "gui_policy.yaml")
+
+    # Consolidate old output/upload files into the workspace root.
+    index = _root_fingerprints(root)
+    legacy_downloads = root / "downloads"
+    if legacy_downloads.is_dir():
+        for item in sorted(legacy_downloads.rglob("*")):
+            if item.is_file():
+                _dedupe_into_root(root, item, index)
+        _prune_empty_dirs(legacy_downloads)
+    legacy_uploads = root / "uploads"
+    if legacy_uploads.is_dir():
+        for item in sorted(legacy_uploads.rglob("*")):
+            if item.is_file():
+                _dedupe_into_root(root, item, index)
+        _prune_empty_dirs(legacy_uploads)
+
+    # Point migrated runs at the workspace output when possible and drop
+    # their duplicated masked copy inside the run directory.
+    for run_dir in moved_runs:
+        meta_path = run_dir / "meta.json"
+        meta = _read_json_mapping(meta_path)
+        if not meta:
+            continue
+        masked_name = str(meta.get("masked_file") or "masked.xlsx")
+        legacy_masked = run_dir / masked_name
+        if not legacy_masked.is_file():
+            continue
+        try:
+            size = legacy_masked.stat().st_size
+        except OSError:
+            continue
+        digest = _sha256_file(legacy_masked)
+        match = index.get((size, digest)) if digest else None
+        if not match:
+            continue
+        meta["masked_rel"] = match
+        meta["masked_abs"] = str((root / match).resolve())
+        try:
+            legacy_masked.unlink()
+            meta_path.write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.chmod(meta_path, 0o600)
+        except OSError:
+            pass
+
+    for name in LEGACY_WORKSPACE_DIRS:
+        folder = root / name
+        if folder.is_dir():
+            _prune_empty_dirs(folder)
+
+
+def workspace_layout(workspace_dir: str | Path) -> dict[str, Path]:
+    root = Path(workspace_dir).expanduser().resolve()
+    data_dir = workspace_data_dir(root)
+    dirs = {
+        "root": root,
+        "data": data_dir,
+        "keys": data_dir / "keys",
+        "runs": data_dir / "runs",
+        "sessions": data_dir / "sessions",
+        "audit_log": data_dir / "audit.jsonl",
+        "policy_file": data_dir / "gui_policy.yaml",
+    }
+    for key in ("data", "keys", "runs", "sessions"):
+        dirs[key].mkdir(parents=True, exist_ok=True)
+    for path in (dirs["keys"], dirs["data"]):
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+    _migrate_legacy_workspace(root, data_dir)
     return dirs
 
 
@@ -469,7 +718,9 @@ def apply_workspace(settings: dict[str, Any]) -> dict[str, Any]:
     layout = workspace_layout(settings["workspace_dir"])
     os.environ["MGIAUDIT_GUI_RUNS_DIR"] = str(layout["runs"])
     os.environ["MGIAUDIT_GUI_KEY_PATH"] = str(layout["keys"] / "master.key")
-    os.environ["MGIAUDIT_GUI_POLICY_FILE"] = str(layout["root"] / "gui_policy.yaml")
+    os.environ["MGIAUDIT_GUI_POLICY_FILE"] = str(layout["policy_file"])
+    os.environ["MGIAUDIT_GUI_AUDIT_LOG"] = str(layout["audit_log"])
+    os.environ["MGIAUDIT_GUI_WORKSPACE"] = str(layout["root"])
     return layout
 
 

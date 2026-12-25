@@ -82,10 +82,17 @@ def test_mcp_server_exposes_tools_and_forwards_session(monkeypatch):
         "sandbox_list",
         "sandbox_read",
         "sandbox_write",
+        "sandbox_export",
         "sandbox_bash",
     ]
     assert "mgiaudit_run_code" not in names
-    sandbox_names = {"sandbox_list", "sandbox_read", "sandbox_write", "sandbox_bash"}
+    sandbox_names = {
+        "sandbox_list",
+        "sandbox_read",
+        "sandbox_write",
+        "sandbox_export",
+        "sandbox_bash",
+    }
     for tool in listed["result"]["tools"]:
         if tool["name"] in sandbox_names:
             assert tool["inputSchema"]["additionalProperties"] is False
@@ -231,9 +238,19 @@ def test_extract_turn_handles_tools_text_and_errors():
             "type": "assistant",
             "content": [
                 {
+                    "type": "reasoning",
+                    "text": "先加载数据再计算",
+                    "time": {"created": 10, "completed": 20},
+                },
+                {
                     "type": "tool",
+                    "id": "call_1",
                     "name": "mgiaudit_run_code",
-                    "state": {"status": "completed"},
+                    "state": {
+                        "status": "completed",
+                        "input": {"dataset_id": "ds_1", "code": "result = df"},
+                        "content": [{"type": "text", "text": '{"total": 3}'}],
+                    },
                 },
                 {"type": "text", "text": "结论"},
             ],
@@ -243,6 +260,46 @@ def test_extract_turn_handles_tools_text_and_errors():
     turn = opencode_bridge.extract_turn(messages, prompt_message_id="u1")
     assert turn["answer"] == "结论"
     assert turn["tools"] == [{"name": "mgiaudit_run_code", "status": "completed"}]
+    assert [part["type"] for part in turn["trace"]] == ["reasoning", "tool"]
+    assert turn["trace"][0]["text"] == "先加载数据再计算"
+    tool = turn["trace"][1]
+    assert tool["name"] == "mgiaudit_run_code"
+    assert tool["state"]["input"]["dataset_id"] == "ds_1"
+    assert tool["state"]["content"][0]["text"] == '{"total": 3}'
+
+    thought_only = [
+        messages[0],
+        {
+            "id": "a2",
+            "type": "assistant",
+            "content": [
+                {"type": "reasoning", "text": "先检查一下数据结构"},
+            ],
+        },
+    ]
+    assert (
+        opencode_bridge.describe_activity(thought_only, prompt_message_id="u1")
+        == "思考中：先检查一下数据结构"
+    )
+    running = [
+        messages[0],
+        {
+            "id": "a3",
+            "type": "assistant",
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "call_2",
+                    "name": "mgiaudit_sandbox_bash",
+                    "state": {"status": "running", "input": {"command": "ls -la ."}},
+                },
+            ],
+        },
+    ]
+    assert (
+        opencode_bridge.describe_activity(running, prompt_message_id="u1")
+        == "执行工具：mgiaudit_sandbox_bash · ls -la ."
+    )
     failed = [
         {"id": "u1", "type": "user", "text": "hi"},
         {

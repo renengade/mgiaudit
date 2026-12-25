@@ -23,10 +23,9 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from mgiaudit.masker import TOKEN_RE, load_vault
+from mgiaudit.masker import TOKEN_RE, load_vault, residual_token_count
 
 AUX_SHEETS = {"脱敏策略", "脱敏后结构"}
-REVERSIBLE_KINDS = {"token", "text_redact", "affine", "scale", "date_shift"}
 
 
 class RestoreError(Exception):
@@ -166,14 +165,14 @@ def _restore_sheet(
                     token = match.group(0)
                     if token in mapping:
                         outcome.replaced_tokens += 1
-                        changed[header] += 1
                         return mapping[token]
-                    outcome.unresolved_tokens += 1
                     return token
 
                 new_value = TOKEN_RE.sub(repl, value)
                 if new_value != value:
                     cell.value = new_value
+                    changed[header] += 1
+                outcome.unresolved_tokens += residual_token_count(new_value)
                 continue
 
             if kind in {"affine", "scale"}:

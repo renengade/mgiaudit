@@ -15,6 +15,7 @@ import pandas as pd
 import yaml
 
 import mgiaudit.gui_service as svc
+from mgiaudit.masker import load_vault
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -41,9 +42,7 @@ class GuiServiceTests(unittest.TestCase):
         os.environ["MGIAUDIT_GUI_KEY_PATH"] = str(
             Path(self._tmp.name) / "keys" / "master.key"
         )
-        os.environ["MGIAUDIT_GUI_AUDIT_LOG"] = str(
-            Path(self._tmp.name) / "audit.jsonl"
-        )
+        os.environ["MGIAUDIT_GUI_AUDIT_LOG"] = str(Path(self._tmp.name) / "audit.jsonl")
         os.environ["MGIAUDIT_GUI_POLICY_FILE"] = str(
             Path(self._tmp.name) / "gui_policy.yaml"
         )
@@ -78,11 +77,20 @@ class GuiServiceTests(unittest.TestCase):
 
     def test_inspect_suggestions_and_labels(self) -> None:
         self.assertEqual([i["sheet"] for i in self.infos], ["明细A", "明细B"])
-        # 系统建议只按数据类型：文本→一致性 Token（不再区分 Token 子类型）。
-        for name in ("姓名", "手机号", "证件号", "地址", "类别", "备注"):
+        # 系统建议按数据类型：文本→一致性 Token；类型用于问题/备注脱敏。
+        expected_types = {
+            "姓名": "person",
+            "手机号": "phone",
+            "证件号": "id",
+            "地址": "address",
+            "类别": "category",
+            "备注": "text",
+        }
+        for name, ptype in expected_types.items():
             col = self._find_col("明细A", name)
-            self.assertEqual((col["kind"], col["type"]), ("token", "generic"), name)
+            self.assertEqual((col["kind"], col["type"]), ("token", ptype), name)
             self.assertEqual(self._find_col("明细B", name)["kind"], "token")
+            self.assertEqual(self._find_col("明细B", name)["type"], ptype)
         # 日期→日期平移，数值→保留原值。
         self.assertEqual(self._find_col("明细A", "日期")["kind"], "date_shift")
         for name in ("数值A", "数值B", "数量", "比率"):
@@ -558,6 +566,15 @@ class GuiServiceTests(unittest.TestCase):
             "note": "",
         }
         artifact = self._generate(["明细A"])
+        run_dir = Path(os.environ["MGIAUDIT_GUI_RUNS_DIR"]) / artifact.run_id
+        vault = load_vault(
+            run_dir / "vault.enc",
+            Path(os.environ["MGIAUDIT_GUI_KEY_PATH"]).read_bytes(),
+        )
+        affine_b = float(
+            vault["sheets"]["明细A"]["columns"]["数值B"]["params"].get("b", 0.0)
+        )
+        affine_restorable = affine_b == 0.0
         wb = openpyxl.load_workbook(io.BytesIO(artifact.content), read_only=True)
         rows = list(wb["明细A"].iter_rows(values_only=True))
         wb.close()
@@ -588,14 +605,23 @@ class GuiServiceTests(unittest.TestCase):
         )
         self.assertEqual(result.replaced_tokens, 3)  # 明细A name column tokens
         self.assertEqual(result.unresolved_tokens, 0)
-        self.assertEqual(result.ambiguous_columns, [])
-        # 明细A: 3 dates + 3 数值A + 3 数值B; 汇总: 2 dates + 2 数值A
+        # 明细A: 3 dates + 3 数值A; 汇总: 2 dates + 2 数值A
+        # 数值B 是带截距 affine，加工表无法判断是否已聚合，只有 b=0 时才还原。
+        self.assertEqual(
+            result.ambiguous_columns,
+            []
+            if affine_restorable
+            else ["明细A.数值B（affine 含截距，加工后可能为聚合值，未还原）"],
+        )
         self.assertEqual(result.restored_dates, 5)
-        self.assertEqual(result.restored_numbers, 8)
+        self.assertEqual(result.restored_numbers, 5 + (3 if affine_restorable else 0))
         kinds = {(c["sheet"], c["column"]): c["kind"] for c in result.restored_columns}
         self.assertEqual(kinds[("明细A", "日期")], "date_shift")
         self.assertEqual(kinds[("明细A", "数值A")], "scale")
-        self.assertEqual(kinds[("明细A", "数值B")], "affine")
+        if affine_restorable:
+            self.assertEqual(kinds[("明细A", "数值B")], "affine")
+        else:
+            self.assertNotIn(("明细A", "数值B"), kinds)
         self.assertEqual(kinds[("汇总", "日期")], "date_shift")
         self.assertEqual(kinds[("汇总", "数值A")], "scale")
 
@@ -618,7 +644,11 @@ class GuiServiceTests(unittest.TestCase):
             )
             self.assertAlmostEqual(
                 float(out_ws.cell(row=row_idx, column=4).value),
-                float(original_a["数值B"].iloc[orig_idx]),
+                float(
+                    original_a["数值B"].iloc[orig_idx]
+                    if affine_restorable
+                    else masked_rows[orig_idx][3]
+                ),
                 places=3,
             )
         out_summary = out_wb["汇总"]
@@ -651,7 +681,9 @@ class GuiServiceTests(unittest.TestCase):
         )
         self.assertEqual(no_token_result.replaced_tokens, 0)
         self.assertEqual(no_token_result.restored_dates, 3)
-        self.assertEqual(no_token_result.restored_numbers, 6)
+        self.assertEqual(
+            no_token_result.restored_numbers, 3 + (3 if affine_restorable else 0)
+        )
 
         # 3) Ambiguous shared numeric column on a renamed sheet is skipped.
         both = self._generate()
@@ -903,9 +935,7 @@ class GuiServiceTests(unittest.TestCase):
         with self.assertRaises(svc.GuiError):
             svc.import_gui_policy_yaml("columns: [broken", self.cfg)
         with self.assertRaises(svc.GuiError):
-            svc.save_gui_policy(
-                {"dtype_defaults": {"datetime": "affine"}}, self.cfg
-            )
+            svc.save_gui_policy({"dtype_defaults": {"datetime": "affine"}}, self.cfg)
 
     def test_gui_audit_events_record_metadata_without_raw_values(self) -> None:
         artifact = self._generate(["明细A"])
@@ -918,7 +948,9 @@ class GuiServiceTests(unittest.TestCase):
         mask_event = next(e for e in events if e.get("event") == "gui_mask")
         self.assertEqual(mask_event["run_id"], artifact.run_id)
         self.assertEqual(mask_event["rows"], 180)
-        self.assertEqual(mask_event["output_sha256"], hashlib.sha256(artifact.content).hexdigest())
+        self.assertEqual(
+            mask_event["output_sha256"], hashlib.sha256(artifact.content).hexdigest()
+        )
         restore_event = next(e for e in events if e.get("event") == "gui_restore")
         self.assertEqual(restore_event["replaced_tokens"], restored.replaced_tokens)
 
@@ -964,7 +996,9 @@ class GuiServiceTests(unittest.TestCase):
         self.assertEqual(restored.replaced_tokens, 1)
         self.assertEqual(restored.unresolved_tokens, 0)
         self.assertEqual(restored.suggested_output_name, "合同_restored.docx")
-        text = "\n".join(p.text for p in Document(io.BytesIO(restored.content)).paragraphs)
+        text = "\n".join(
+            p.text for p in Document(io.BytesIO(restored.content)).paragraphs
+        )
         self.assertIn("A公司与张三签订合作协议。", text)
 
         events = svc.load_audit_events(self.cfg)
@@ -1077,7 +1111,12 @@ class GuiServiceTests(unittest.TestCase):
                             "text": "联系人：张三",
                             "score": 0.9,
                             "bbox": [50.0, 80.0, 200.0, 110.0],
-                            "quad": [[50.0, 80.0], [200.0, 80.0], [200.0, 110.0], [50.0, 110.0]],
+                            "quad": [
+                                [50.0, 80.0],
+                                [200.0, 80.0],
+                                [200.0, 110.0],
+                                [50.0, 110.0],
+                            ],
                         }
                     ],
                 }

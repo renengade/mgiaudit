@@ -20,14 +20,25 @@ OpenCode 侧使用 primary agent `mgiaudit`：权限先 `*` deny，再只允许 
 | `list_datasets` / `inspect_dataset` | 列出数据集、返回脱敏 schema / 样例 / 统计 |
 | `run_code` | 在脱敏执行帧上运行 pandas 代码，本地按 vault 还原结果表 |
 | `sandbox_list` / `sandbox_read` / `sandbox_write` | 读写当前会话 `/workspace` 内的文件 |
+| `sandbox_export` | 受控导出：将 `/workspace` 中单个普通文件复制到用户工作区根目录（纯文件名、禁隐藏/路径穿越/符号链接/目录；默认不覆盖已有文件，支持 `name` / `overwrite=true`，上限 64MB，写入审计日志 `sandbox_export`） |
 | `sandbox_bash` | 通过 bubblewrap 在沙盒内执行 bash |
 
 ## 沙盒
 
 - 每个 OpenCode 会话独立工作区：`%APPDATA%\mgiaudit-desktop\sandbox\<会话哈希>\workspace\`（WSL 下为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop/sandbox/...`；沙盒内为 `/workspace`）。
 - 读写仅接受 `/workspace` 内相对路径，拒绝绝对路径、`..` 穿越与符号链接逃逸。
-- `sandbox_bash`：bubblewrap `--unshare-net/pid/ipc/uts`、只读宿主根、tmpfs 遮蔽 home / 配置 / 项目 / 凭据目录、仅 `/workspace` 与私有 `/tmp` 可写、`--clearenv`、超时默认 60s（最大 300s）、输出上限。
+- `sandbox_bash`：bubblewrap `--unshare-net/pid/ipc/uts`、最小可写 tmpfs 根 + 只读绑定系统目录（`/usr /etc /var /opt`）、tmpfs 遮蔽 home / 配置 / 项目 / 凭据目录、仅 `/workspace` 与私有 `/tmp` 可写、`--clearenv`、超时默认 60s（最大 300s）、输出上限；用户级 Python `site-packages`（含 `openpyxl` 等）以只读方式暴露给沙盒系统 Python。
 - 未找到 `bwrap` 时直接拒绝执行（fail closed），不回退宿主 shell。所有沙盒操作串行执行，删除会话时清理工作区。
+
+## 审批模式
+
+输入框工具条“审批”下拉（`settings.json.approval_mode`）：
+
+- `auto`（默认，自动批准）：`sandbox_write` / `sandbox_bash` 等沙盒内操作自动批准；`sandbox_export` 仅在 `overwrite=true`（可能覆盖工作区已有文件）时请求确认；
+- `ask`（始终询问）：每次 `sandbox_write` / `sandbox_bash` / `sandbox_export` 都请求确认；
+- `full`（完全自动）：所有工具调用自动批准，不再询问（仍受沙盒隔离与受控导出边界约束）。
+
+需要确认时：守护进程侧 `desktop/approvals.py` 阻塞等待，桌面端轮询 `GET /api/approvals/pending` 弹出审批卡片，并通过 `POST /api/approvals/resolve`（`approve` / `deny`）答复；150 秒未响应默认拒绝。
 
 ## 数据流与隐私
 

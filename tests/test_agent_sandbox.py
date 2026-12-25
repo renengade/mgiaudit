@@ -202,7 +202,18 @@ def test_sandbox_bash_uses_isolated_bwrap_command(sandbox_home, tmp_path, monkey
     assert "--unshare-net" in args
     assert "--unshare-pid" in args
     assert "--cap-drop" in args and "ALL" in args
-    assert "--ro-bind" in args and args[args.index("--ro-bind") + 1 :][:2] == ["/", "/"]
+    # Minimal writable tmpfs root with read-only system binds so /workspace
+    # can be created inside the sandbox (no read-only-root mkdir failure).
+    assert args[:2] == ["--unshare-net", "--unshare-pid"]
+    assert args[args.index("--tmpfs") : args.index("--tmpfs") + 2] == [
+        "--tmpfs",
+        "/",
+    ]
+    assert "--ro-bind" in args and args[args.index("--ro-bind") + 1 :][:2] == [
+        "/usr",
+        "/usr",
+    ]
+    assert not any(args[i : i + 3] == ["--ro-bind", "/", "/"] for i in range(len(args)))
     assert args[args.index("--bind") + 1 : args.index("--bind") + 3] == [
         str(workspace.resolve()),
         "/workspace",
@@ -295,3 +306,121 @@ def test_mcp_tool_call_dispatches_sandbox_tools(sandbox_home):
     assert bash["isError"] is True
     assert "SandboxUnavailable" in bash["content"][0]["text"]
     assert "bubblewrap" in bash["content"][0]["text"]
+
+
+def test_sandbox_export_to_workspace_is_controlled(sandbox_home, tmp_path, monkeypatch):
+    real_workspace = tmp_path / "real-workspace"
+    real_workspace.mkdir()
+    agent_sandbox.write_file("ses_export", "out/report.md", "hello export\n")
+
+    exported = agent_sandbox.export_to_workspace(
+        "ses_export", real_workspace, "out/report.md"
+    )
+    assert exported["path"] == "report.md"
+    assert exported["name"] == "report.md"
+    assert exported["source_path"] == "out/report.md"
+    assert exported["size"] == len("hello export\n".encode("utf-8"))
+    assert exported["overwritten"] is False
+    assert (real_workspace / "report.md").read_text(encoding="utf-8") == (
+        "hello export\n"
+    )
+
+    # Default is no overwrite; explicit name / overwrite works.
+    agent_export = agent_sandbox.export_to_workspace(
+        "ses_export", real_workspace, "out/report.md", name="导出报告.md"
+    )
+    assert agent_export["overwritten"] is False
+    assert (real_workspace / "导出报告.md").is_file()
+    agent_sandbox.write_file("ses_export", "out/report.md", "changed\n")
+    with pytest.raises(agent_sandbox.SandboxError):
+        agent_sandbox.export_to_workspace(
+            "ses_export", real_workspace, "out/report.md", name="导出报告.md"
+        )
+    assert (real_workspace / "导出报告.md").read_text(encoding="utf-8") == (
+        "hello export\n"
+    )
+    replaced = agent_sandbox.export_to_workspace(
+        "ses_export",
+        real_workspace,
+        "out/report.md",
+        name="导出报告.md",
+        overwrite=True,
+    )
+    assert replaced["overwritten"] is True
+    assert (real_workspace / "导出报告.md").read_text(encoding="utf-8") == "changed\n"
+
+    # Bad target names and source paths are rejected.
+    for bad_name in (
+        "../escape.md",
+        "sub/dir.md",
+        ".hidden.md",
+        "",
+        "CON",
+        "bad:name.md",
+        "trail.",
+    ):
+        with pytest.raises(agent_sandbox.SandboxError):
+            agent_sandbox.export_to_workspace(
+                "ses_export",
+                real_workspace,
+                "out/report.md",
+                name=bad_name,
+            )
+    with pytest.raises(agent_sandbox.SandboxError):
+        agent_sandbox.export_to_workspace("ses_export", real_workspace, "out")
+    with pytest.raises(agent_sandbox.SandboxError):
+        agent_sandbox.export_to_workspace("ses_export", real_workspace, "../outside.md")
+    with pytest.raises(agent_sandbox.SandboxError):
+        agent_sandbox.export_to_workspace("ses_export", real_workspace, "missing.md")
+
+    # Symlink sources (escaping the sandbox) and symlink targets are rejected.
+    sandbox_ws = agent_sandbox.workspace_dir("ses_export")
+    outside = tmp_path / "outside.md"
+    outside.write_text("secret", encoding="utf-8")
+    link = sandbox_ws / "link.md"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(agent_sandbox.SandboxError):
+            agent_sandbox.export_to_workspace("ses_export", real_workspace, "link.md")
+        assert not (real_workspace / "link.md").exists()
+    target_link = real_workspace / "tricky.md"
+    keep = tmp_path / "keep.md"
+    keep.write_text("keep", encoding="utf-8")
+    try:
+        target_link.symlink_to(keep)
+    except OSError:
+        pass
+    else:
+        with pytest.raises(agent_sandbox.SandboxError):
+            agent_sandbox.export_to_workspace(
+                "ses_export",
+                real_workspace,
+                "out/report.md",
+                name="tricky.md",
+                overwrite=True,
+            )
+        assert keep.read_text(encoding="utf-8") == "keep"
+
+    # Export size limit and temp-file cleanup.
+    big = sandbox_ws / "big.bin"
+    big.write_bytes(b"x" * 2048)
+    monkeypatch.setattr(agent_sandbox, "MAX_EXPORT_BYTES", 1024)
+    with pytest.raises(agent_sandbox.SandboxError):
+        agent_sandbox.export_to_workspace("ses_export", real_workspace, "big.bin")
+    assert not (real_workspace / "big.bin").exists()
+    assert not list(real_workspace.glob(".*.tmp"))
+
+    # Optional transform runs before the file is published (used for local
+    # token restoration of exported agent artifacts).
+    agent_sandbox.write_file("ses_export", "raw.txt", "hello")
+    transformed = agent_sandbox.export_to_workspace(
+        "ses_export",
+        real_workspace,
+        "raw.txt",
+        transform=lambda raw: b"X-" + raw,
+    )
+    assert transformed["size"] == len(b"X-hello")
+    assert (real_workspace / "raw.txt").read_bytes() == b"X-hello"

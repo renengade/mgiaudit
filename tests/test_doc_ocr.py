@@ -146,6 +146,66 @@ def test_pdf_pages_without_text_is_per_page() -> None:
     assert doc_ocr.pdf_needs_ocr(_text_pdf()) is False
 
 
+def test_garbled_text_layer_detection_and_masking() -> None:
+    garbage = (
+        "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~" * 2
+    )
+    assert doc_ocr.page_text_is_garbled(garbage) is True
+    assert doc_ocr.page_text_is_garbled("ACorp 13800138000") is False
+    assert (
+        doc_ocr.page_text_is_garbled(
+            "GB/T 22239—2019 信息安全技术 网络安全等级保护基本要求"
+        )
+        is False
+    )
+    assert doc_ocr.page_text_is_garbled("short") is False
+
+    data = _text_pdf()
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    try:
+        rect = doc[0].search_for("ACorp 13800138000")[0]
+    finally:
+        doc.close()
+    ocr_result = {
+        "engine": "mock",
+        "pages": [
+            {
+                "page": 1,
+                "lines": [
+                    {
+                        "text": "ACorp 13800138000",
+                        "score": 0.95,
+                        "bbox": [rect.x0, rect.y0, rect.x1, rect.y1],
+                    }
+                ],
+            }
+        ],
+    }
+    # Pretend the text layer is garbled: masking must use OCR line boxes
+    # instead of search_for on the (unusable) text layer.
+    original = doc_ocr.page_text_is_garbled
+    doc_ocr.page_text_is_garbled = lambda _text: True
+    try:
+        result = doc_mask.mask_document(
+            data,
+            "pdf",
+            [{"value": "ACorp", "kind": "token"}],
+            "salt-garbled",
+            ocr_result=ocr_result,
+        )
+    finally:
+        doc_ocr.page_text_is_garbled = original
+    assert result["total"] == 1
+    check = pymupdf.open(stream=result["content"], filetype="pdf")
+    try:
+        text = check[0].get_text()
+    finally:
+        check.close()
+    assert "ACorp" not in text
+    assert "[T:" in text
+
+
 def test_text_only_pdf_skips_render_and_ocr(monkeypatch) -> None:
     data = _text_pdf()
 

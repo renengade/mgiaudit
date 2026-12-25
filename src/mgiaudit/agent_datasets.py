@@ -379,6 +379,19 @@ def run_tool_code(
     }
 
 
+def dataset_ids_for_session(session_id: str | None) -> list[str]:
+    """Return in-memory dataset ids belonging to one OpenCode session."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return []
+    with _LOCK:
+        return [
+            dataset_id
+            for dataset_id, dataset in _STORE.items()
+            if str(dataset.get("session_id") or "") == sid
+        ]
+
+
 def scrub_text(dataset_ids: list[str], text: str) -> str:
     value = str(text or "")
     seen: set[int] = set()

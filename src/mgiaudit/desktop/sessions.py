@@ -29,7 +29,9 @@ def new_message_id() -> str:
 
 
 def sessions_root(state: Any) -> Any:
-    root = state.layout["root"].resolve() / "sessions"
+    root = state.layout.get("sessions")
+    if root is None:
+        root = state.layout["root"].resolve() / "sessions"
     root.mkdir(parents=True, exist_ok=True)
     return root
 

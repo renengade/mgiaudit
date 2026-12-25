@@ -47,11 +47,15 @@ AGENT_SYSTEM_PROMPT = """\
 工作约束：
 1. 需要查看数据时先调用 mgiaudit_list_datasets / mgiaudit_inspect_dataset，只依据工具返回的脱敏结构、样例与统计。
 2. 需要计算、筛选、聚合时调用 mgiaudit_run_code，在本地数据上执行 pandas 代码（最终结果赋给 result；聚合包含“记录数”列）。
+2.1 分析效率：简单总览/画像类任务请合并计算，尽量在 3–6 次工具调用内完成；一次 mgiaudit_run_code 尽量算出多个指标并汇总成一个结果表，不要对同一工作表反复 inspect 或为每个小指标单独 run_code。复杂任务再逐步展开。
 3. 工具只返回脱敏/缩放后的结果预览；严禁编造原始值、列名或结论，也不要要求工具返回原值。
 4. 所有文件读写与 bash 命令只能通过 mgiaudit_sandbox_list / mgiaudit_sandbox_read /
    mgiaudit_sandbox_write / mgiaudit_sandbox_bash 在本次会话的隔离沙盒工作区
    （/workspace）中完成；沙盒无网络、不可见宿主文件系统/密钥/原始上传，仅 /workspace
    与私有 /tmp 可写。不要尝试访问宿主机其他路径，也不要要求用户提供宿主路径。
+   当你在沙盒中生成供用户使用的文件（统计结果表、报告、脚本等）时，调用
+   mgiaudit_sandbox_export 将其导出到用户的工作区根目录，并在回答中告知导出文件名；
+   导出只接受单个普通文件名，默认不覆盖已有文件。
 5. 最终回答展示前会在本地按 vault 还原 Token；不要尝试猜测或反推原始值。
 6. 必须遵守用户消息中提供的 Harness 约束（语言/风格/文件策略/引用依据/工作区规则/技能）。
 """
@@ -632,11 +636,28 @@ def wait_session(
     *,
     timeout: float = 600.0,
     checkpoint: Callable[[], None] | None = None,
+    on_progress: Callable[[str], None] | None = None,
+    prompt_message_id: str = "",
 ) -> None:
     deadline = time.monotonic() + max(5.0, float(timeout))
+    last_stage = ""
+    next_probe = 0.0
     while True:
         if checkpoint is not None:
             checkpoint()
+        if on_progress is not None and time.monotonic() >= next_probe:
+            next_probe = time.monotonic() + 1.0
+            try:
+                live = fetch_messages(base, password, session_id)
+                stage = describe_activity(live, prompt_message_id=prompt_message_id)
+            except Exception:  # noqa: BLE001 - progress is best effort
+                stage = ""
+            if stage and stage != last_stage:
+                last_stage = stage
+                try:
+                    on_progress(stage)
+                except Exception:  # noqa: BLE001
+                    pass
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             interrupt_session(base, password, session_id)
@@ -648,7 +669,7 @@ def wait_session(
                 "POST",
                 f"/api/experimental/session/{session_id}/wait",
                 None,
-                timeout=min(3.0, remaining),
+                timeout=min(1.2, remaining),
             )
             return
         except TimeoutError:
@@ -685,10 +706,56 @@ def _error_text(value: Any) -> str:
     return str(value or "")
 
 
-def extract_turn(
-    messages: list[dict[str, Any]], *, prompt_message_id: str = ""
-) -> dict[str, Any]:
-    """Extract text, tool calls and errors from messages after the user prompt."""
+_TRACE_TEXT_LIMIT = 3000
+_TRACE_OUTPUT_LIMIT = 1800
+_TRACE_INPUT_STRING_LIMIT = 800
+_TRACE_MAX_PARTS = 60
+
+
+def _clip_text(value: Any, limit: int) -> str:
+    text = str(value or "")
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "…"
+
+
+def _trim_json_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _clip_text(value, _TRACE_INPUT_STRING_LIMIT)
+    if isinstance(value, dict):
+        return {
+            str(key): _trim_json_value(item) for key, item in list(value.items())[:40]
+        }
+    if isinstance(value, list):
+        return [_trim_json_value(item) for item in value[:40]]
+    return value
+
+
+def _clean_tool_name(raw: Any) -> str:
+    text = str(raw or "")
+    return "".join(
+        ch for ch in text if ch.isprintable() and ch not in "\u2066\u2069\u200e\u200f"
+    ).strip()
+
+
+def _tool_output_text(state: dict[str, Any]) -> str:
+    content = state.get("content")
+    if isinstance(content, str):
+        return _clip_text(content.strip(), _TRACE_OUTPUT_LIMIT)
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                text = str(item.get("text") or "").strip()
+                if text:
+                    parts.append(text)
+        return _clip_text("\n".join(parts), _TRACE_OUTPUT_LIMIT)
+    return ""
+
+
+def _turn_slice(
+    messages: list[dict[str, Any]], prompt_message_id: str = ""
+) -> list[dict[str, Any]]:
     start = 0
     if prompt_message_id:
         for index, message in enumerate(messages):
@@ -700,11 +767,88 @@ def extract_turn(
             if messages[index].get("type") == "user":
                 start = index + 1
                 break
-    turn = messages[start:]
+    return messages[start:]
+
+
+def _tool_input_hint(name: str, value: Any) -> str:
+    if not isinstance(value, dict):
+        return ""
+    lowered = name.lower()
+    keys: list[str]
+    if "bash" in lowered or "shell" in lowered:
+        keys = ["command", "cmd"]
+    elif "write" in lowered or "read" in lowered or "edit" in lowered:
+        keys = ["path", "file"]
+    elif "run_code" in lowered:
+        keys = ["title", "sheet", "dataset_id", "code"]
+    elif "inspect" in lowered or "list" in lowered:
+        keys = ["dataset_id", "path", "sheet"]
+    else:
+        keys = ["command", "path", "query", "code", "dataset_id", "sheet"]
+    for key in keys:
+        if key not in value:
+            continue
+        raw = value.get(key)
+        if raw is None:
+            continue
+        text = " ".join(str(raw).split())
+        if text:
+            return _clip_text(text, 64)
+    return ""
+
+
+def describe_activity(
+    messages: list[dict[str, Any]], *, prompt_message_id: str = ""
+) -> str:
+    """One-line live activity summary for the current OpenCode turn."""
+    last_part: dict[str, Any] | None = None
+    for message in _turn_slice(messages, prompt_message_id):
+        if str(message.get("type") or "") != "assistant":
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if isinstance(part, dict):
+                last_part = part
+    if last_part is None:
+        return "OpenCode agent 正在处理请求…"
+    ptype = str(last_part.get("type") or "")
+    if ptype == "reasoning":
+        thought = " ".join(str(last_part.get("text") or "").split())
+        if thought:
+            return "思考中：" + _clip_text(thought, 56)
+        return "思考中…"
+    if ptype == "tool":
+        name = _clean_tool_name(last_part.get("name")) or "tool"
+        state = (
+            last_part.get("state") if isinstance(last_part.get("state"), dict) else {}
+        )
+        status = str(state.get("status") or "")
+        hint = _tool_input_hint(name, state.get("input"))
+        if status in {"completed"}:
+            head = f"工具完成：{name}"
+        elif status in {"error", "failed"}:
+            head = f"工具失败：{name}"
+        else:
+            head = f"执行工具：{name}"
+        return f"{head} · {hint}" if hint else head
+    if ptype == "text":
+        return "正在生成回答…"
+    return "OpenCode agent 正在处理请求…"
+
+
+def extract_turn(
+    messages: list[dict[str, Any]], *, prompt_message_id: str = ""
+) -> dict[str, Any]:
+    """Extract text, tool calls, reasoning trace and errors after the prompt."""
+    turn = _turn_slice(messages, prompt_message_id)
     texts: list[str] = []
     tools: list[dict[str, Any]] = []
+    trace: list[dict[str, Any]] = []
     errors: list[str] = []
     outcome = ""
+    now_ms = int(time.time() * 1000)
     for message in turn:
         kind = str(message.get("type") or "")
         if kind == "idle":
@@ -726,20 +870,67 @@ def extract_turn(
                 text = str(part.get("text") or "").strip()
                 if text:
                     texts.append(text)
-            elif ptype == "tool":
-                state = part.get("state") if isinstance(part.get("state"), dict) else {}
-                raw_name = str(part.get("name") or "")
-                name = "".join(
-                    ch
-                    for ch in raw_name
-                    if ch.isprintable() and ch not in "\u2066\u2069\u200e\u200f"
-                ).strip()
-                tools.append(
+            elif ptype == "reasoning":
+                thought = str(part.get("text") or "").strip()
+                if not thought or len(trace) >= _TRACE_MAX_PARTS:
+                    continue
+                timing = part.get("time") if isinstance(part.get("time"), dict) else {}
+                created = timing.get("created")
+                completed = timing.get("completed")
+                created = int(created) if isinstance(created, (int, float)) else now_ms
+                completed = (
+                    int(completed) if isinstance(completed, (int, float)) else created
+                )
+                trace.append(
                     {
-                        "name": name,
-                        "status": str(state.get("status") or ""),
+                        "type": "reasoning",
+                        "text": _clip_text(thought, _TRACE_TEXT_LIMIT),
+                        "time": {"created": created, "completed": completed},
                     }
                 )
+            elif ptype == "tool":
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                name = _clean_tool_name(part.get("name"))
+                status = str(state.get("status") or "")
+                tools.append({"name": name, "status": status})
+                if len(trace) >= _TRACE_MAX_PARTS:
+                    continue
+                state_out: dict[str, Any] = {"status": status}
+                raw_input = state.get("input")
+                if isinstance(raw_input, (dict, list)):
+                    state_out["input"] = _trim_json_value(raw_input)
+                elif raw_input is not None:
+                    state_out["input"] = _clip_text(
+                        raw_input, _TRACE_INPUT_STRING_LIMIT
+                    )
+                output_text = _tool_output_text(state)
+                if output_text:
+                    state_out["content"] = [{"type": "text", "text": output_text}]
+                raw_error = state.get("error")
+                if raw_error:
+                    if isinstance(raw_error, dict):
+                        message_text = str(
+                            raw_error.get("message") or raw_error.get("error") or ""
+                        )
+                    else:
+                        message_text = str(raw_error)
+                    if message_text.strip():
+                        state_out["error"] = _clip_text(message_text, 600)
+                timing = part.get("time") if isinstance(part.get("time"), dict) else {}
+                time_out = {
+                    key: int(value)
+                    for key, value in timing.items()
+                    if isinstance(value, (int, float))
+                }
+                trace_part: dict[str, Any] = {
+                    "type": "tool",
+                    "id": str(part.get("id") or f"call_trace_{len(trace)}"),
+                    "name": name,
+                    "state": state_out,
+                }
+                if time_out:
+                    trace_part["time"] = time_out
+                trace.append(trace_part)
     answer = "\n\n".join(texts).strip()
     if not answer and errors:
         raise OpenCodeError("OpenCode agent 失败：" + "；".join(errors[:3]))
@@ -750,6 +941,7 @@ def extract_turn(
     return {
         "answer": answer,
         "tools": tools,
+        "trace": trace,
         "errors": errors,
         "outcome": outcome,
     }

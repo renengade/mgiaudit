@@ -35,7 +35,7 @@ from typing import Any
 
 import pandas as pd
 
-from mgiaudit.masker import TOKEN_RE
+from mgiaudit.masker import TOKEN_RE, residual_token_count
 
 DIRECT_AGGS = {
     "none",
@@ -524,22 +524,21 @@ def _round_number(value: float, integer: bool, agg: str) -> int | float:
 
 
 def _unmask_text(text: str, token_map: dict[str, str]) -> tuple[str, int, int]:
+    if "⟦T:" not in text:
+        return text, 0, 0
     replaced = 0
-    unresolved = 0
 
     def repl(match: re.Match[str]) -> str:
-        nonlocal replaced, unresolved
+        nonlocal replaced
         token = match.group(0)
         original = token_map.get(token)
         if original is not None:
             replaced += 1
             return original
-        unresolved += 1
         return token
 
-    if "⟦T:" not in text:
-        return text, 0, 0
-    return TOKEN_RE.sub(repl, text), replaced, unresolved
+    restored = TOKEN_RE.sub(repl, text)
+    return restored, replaced, residual_token_count(restored)
 
 
 def _token_map(masker: Any) -> dict[str, str]:
@@ -871,15 +870,15 @@ def restore_direct_result(
         for col_index, col_name in enumerate(result_df.columns):
             for row_index in range(len(result_df)):
                 value = result_df.iat[row_index, col_index]
-                if isinstance(value, str) and "⟦T:" in value:
-                    residual_count += len(TOKEN_RE.findall(value))
+                found = residual_token_count(value)
+                if found:
+                    residual_count += found
                     if str(col_name) not in residual_columns:
                         residual_columns.append(str(col_name))
-        if "⟦T:" in outcome.narrative:
-            narrative_residual = len(TOKEN_RE.findall(outcome.narrative))
+        narrative_residual = residual_token_count(outcome.narrative)
+        if narrative_residual:
             residual_count += narrative_residual
-            if narrative_residual:
-                residual_columns.append("分析结论")
+            residual_columns.append("分析结论")
         if residual_count:
             outcome.unresolved_tokens = max(outcome.unresolved_tokens, residual_count)
             outcome.warnings.append(

@@ -83,11 +83,15 @@ def assess_sheet(
 
     # High-cardinality identifiers
     high: list[str] = []
+    cached_stats: dict[str, dict[str, Any]] = getattr(masker, "_col_stats", None) or {}
     for c in l4:
         if policies[c].kind != "token":
             continue
-        unique = int(df[c].nunique(dropna=True))
-        if unique / max(n, 1) > 0.5:
+        cached = cached_stats.get(str(c), {})
+        unique = cached.get("nunique")
+        if unique is None:
+            unique = int(df[c].nunique(dropna=True))
+        if int(unique) / max(n, 1) > 0.5:
             high.append(f"{c}({unique} 唯一值)")
     add(
         "高基数标识列",

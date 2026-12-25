@@ -170,5 +170,58 @@ class DocMaskTests(unittest.TestCase):
             doc_mask.mask_document(b"x", "excel", [], "s")
 
 
+def test_docx_hyperlink_and_textbox_masking():
+    from docx.oxml import OxmlElement
+
+    doc = Document()
+    paragraph = doc.add_paragraph("联系人：")
+    run = OxmlElement("w:r")
+    text = OxmlElement("w:t")
+    text.text = "A公司"
+    run.append(text)
+    link = OxmlElement("w:hyperlink")
+    link.append(run)
+    paragraph._p.append(link)
+    paragraph.add_run("，电话 13800138000")
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    data = buffer.getvalue()
+    info = doc_mask.inspect_document(data, "word")
+    assert "A公司" in info["text"]
+    result = doc_mask.mask_document(
+        data,
+        "word",
+        [
+            {"value": "A公司", "kind": "token"},
+            {"value": "13800138000", "kind": "token"},
+        ],
+        "salt-hyperlink",
+    )
+    assert {s["value"]: s["replacements"] for s in result["stats"]} == {
+        "A公司": 1,
+        "13800138000": 1,
+    }
+    masked = Document(io.BytesIO(result["content"]))
+    assert "A公司" not in masked.element.body.xml
+    assert "13800138000" not in masked.element.body.xml
+    mapping = {t: v["original"] for t, v in result["tokens"].items()}
+    restored = doc_mask.restore_document(result["content"], "word", mapping)
+    assert restored["unresolved"] == 0 and restored["replaced"] == 2
+    out = Document(io.BytesIO(restored["content"]))
+    text_out = out.element.body.xml
+    assert "A公司" in text_out and "13800138000" in text_out
+
+
+def test_ocr_span_uses_character_widths_not_index_fraction():
+    text = "6.2 云计算安全扩展要求"
+    span = doc_mask._ocr_span_x(0.0, 100.0, text, 4, 9)
+    assert span is not None
+    start, end = span
+    # old equal-width estimate gave 30.8..69.2 (shifted one CJK char too far
+    # right); weighted estimate starts right after the narrower ASCII "6.2 ".
+    assert 16.5 < start < 18.5
+    assert 62.0 < end < 64.5
+
+
 if __name__ == "__main__":
     unittest.main()

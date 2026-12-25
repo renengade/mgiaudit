@@ -141,6 +141,44 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "sandbox_export",
+        "description": (
+            "Controlled export: copy one file you created inside this conversation's "
+            "sandbox workspace (/workspace) into the user's real workspace root so the "
+            "user can open it from the Files page. `path` is relative to /workspace; "
+            "optional `name` overrides the output filename (plain filename only). "
+            "Hidden files, path traversal, symlinks and directories are rejected; "
+            "existing files are never overwritten unless overwrite=true. Use this to "
+            "deliver generated reports, scripts or spreadsheets; do not export raw "
+            "uploaded data (which never exists in the sandbox)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Relative file path inside /workspace to export.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": (
+                        "Optional output filename in the workspace root (must not contain "
+                        "directory separators or start with a dot)."
+                    ),
+                },
+                "overwrite": {
+                    "type": "boolean",
+                    "description": (
+                        "Overwrite an existing file with the same name in the workspace "
+                        "root (default false)."
+                    ),
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "sandbox_bash",
         "description": (
             "Run a bash command in a bubblewrap sandbox. The working directory /workspace is "
@@ -168,7 +206,10 @@ mgiaudit_inspect_dataset to see masked schemas/samples and mgiaudit_run_code to 
 pandas code locally on masked frames; results are restored locally for the user. \
 All file reading/writing and bash execution is only available through the \
 mgiaudit_sandbox_* tools, which operate solely inside this conversation's isolated \
-sandbox workspace (/workspace). The sandbox has no host file access, no network and no \
+sandbox workspace (/workspace). Use mgiaudit_sandbox_export to copy a generated \
+file from /workspace to the user's workspace root when the user wants to receive \
+or open it (single filename only; existing files are not overwritten unless \
+overwrite=true). The sandbox has no host file access, no network and no \
 secrets; native read/write/shell tools are disabled. Never invent raw values or claim \
 columns/files that do not exist.
 """

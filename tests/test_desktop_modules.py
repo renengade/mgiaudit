@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -132,7 +133,7 @@ def test_restore_run_and_processed_workbook(desktop_server):
     restored = json.loads(raw.decode())
     assert status == 200, restored
     assert restored["output_name"] == "数据_restored.xlsx"
-    assert restored["saved_path"].startswith("downloads/")
+    assert restored["saved_path"] == "数据_restored.xlsx"
     assert restored["replaced_tokens"] > 0 and restored["restored_numbers"] > 0
     assert restored["restored_dates"] > 0
     assert (workspace / restored["saved_path"]).is_file()
@@ -213,7 +214,8 @@ def test_doc_inspect_mask_and_restore(desktop_server):
     assert status == 200, info
     assert info["file_kind"] == "word"
     assert info["output_name"] == "合同_masked.docx"
-    assert info["upload_path"].startswith("uploads/")
+    assert "upload_path" not in info
+    assert not (workspace / "uploads").exists()
 
     status, _h, raw = _request(
         base,
@@ -236,7 +238,9 @@ def test_doc_inspect_mask_and_restore(desktop_server):
     assert status == 200, masked
     assert masked["total_replacements"] >= 2
     assert masked["token_count"] >= 2
+    assert masked["saved_path"] == "合同_masked.docx"
     assert (workspace / masked["saved_path"]).is_file()
+    assert not (workspace / "downloads").exists()
     import zipfile
 
     with zipfile.ZipFile(
@@ -281,7 +285,8 @@ def test_policy_audit_and_workspace_settings(desktop_server):
     )
     assert status == 200
     assert json.loads(raw.decode())["policy"]["dtype_defaults"]["numeric"] == "affine"
-    assert (workspace / "gui_policy.yaml").is_file()
+    assert _state.layout["policy_file"].is_file()
+    assert not (workspace / "gui_policy.yaml").exists()
     # New inspect picks up the updated default numeric policy.
     status, _h, raw = _request(
         base,
@@ -399,7 +404,9 @@ def test_policy_audit_and_workspace_settings(desktop_server):
     assert saved["ui"] == {"font_size": 15.5, "font_family": "mono"}
     assert saved["preferences"]["theme"] == "opencode"
     assert saved["preferences"]["zoom"] == 1.15
-    assert (workspace2 / "runs").is_dir() and (workspace2 / "downloads").is_dir()
+    assert not (workspace2 / "runs").exists()
+    assert not (workspace2 / "downloads").exists()
+    assert _state.layout["runs"].is_dir()
     # New runs go to the new workspace; old workspace runs are no longer listed.
     status, _h, raw = _request(base, "/api/runs")
     assert json.loads(raw.decode())["runs"] == []
@@ -428,8 +435,10 @@ def test_policy_audit_and_workspace_settings(desktop_server):
     masked = json.loads(raw.decode())
     assert (
         status == 200
-        and (workspace2 / "runs" / masked["run_id"] / "vault.enc").is_file()
+        and (_state.layout["runs"] / masked["run_id"] / "vault.enc").is_file()
     )
+    assert (workspace2 / masked["saved_path"]).is_file()
+    assert not (_state.layout["runs"] / masked["run_id"] / "masked.xlsx").exists()
     status, _h, raw = _request(base, "/api/runs")
     assert len(json.loads(raw.decode())["runs"]) == 1
 
@@ -460,18 +469,16 @@ def test_workspace_upload_files_preview_and_safety(desktop_server):
         },
     )
     uploaded = json.loads(raw.decode())
-    assert status == 200 and uploaded["path"].startswith("uploads/")
+    assert status == 200 and uploaded["path"] == "上传样本.xlsx"
     assert (workspace / uploaded["path"]).is_file()
+    assert not (workspace / "uploads").exists()
 
     status, _h, raw = _request(
         base, "/api/workspace/files?" + urllib.parse.urlencode({"q": "样本"})
     )
     listing = json.loads(raw.decode())
     assert status == 200
-    assert any(
-        item["path"] == uploaded["path"] and item["kind"] == "upload"
-        for item in listing["files"]
-    )
+    assert any(item["path"] == uploaded["path"] for item in listing["files"])
     status, _h, raw = _request(base, "/api/workspace/files?q=nomatch")
     assert json.loads(raw.decode())["files"] == []
 
@@ -529,8 +536,9 @@ def test_agent_masks_first_then_analyzes_with_mock(desktop_server):
     result = json.loads(raw.decode())
     assert status == 200, result
     assert result["masked"]["run_id"]
-    assert result["masked"]["saved_path"].startswith("downloads/")
+    assert result["masked"]["saved_path"] == "业务数据_masked.xlsx"
     assert (workspace / result["masked"]["saved_path"]).is_file()
+    assert not (workspace / "downloads").exists()
     analysis = result["analysis"]
     assert analysis["mode"] == "code" and analysis["provider"] == "mock"
     assert analysis["narratives"]
@@ -607,8 +615,98 @@ def test_agent_direct_analysis_skips_premask_by_default(desktop_server):
     assert analysis["result_preview"]["columns"]
     status, _h, raw = _request(base, "/api/workspace/files")
     files = json.loads(raw.decode())["files"]
-    assert not any(item["kind"] == "masked" for item in files)
-    assert not any(item["kind"] == "report" for item in files)
+    # The pre-masked attachment itself is named *_masked; no new masked copy is generated.
+    assert sorted(
+        item["path"] for item in files if item["kind"] in {"masked", "report"}
+    ) == ["已脱敏数据_masked.xlsx"]
+
+
+def test_legacy_workspace_layout_migrates_and_dedupes(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("MGIAUDIT_DESKTOP_HOME", str(home))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    (workspace / "原始.xlsx").write_bytes(b"same-bytes")
+    (workspace / "uploads").mkdir()
+    (workspace / "uploads" / "原始.xlsx").write_bytes(b"same-bytes")
+    (workspace / "uploads" / "外部导入.txt").write_text("imported", encoding="utf-8")
+    (workspace / "downloads").mkdir()
+    (workspace / "downloads" / "输出_masked.txt").write_text("result", encoding="utf-8")
+    (workspace / "downloads" / "输出_masked.xlsx").write_bytes(b"same-output-bytes")
+    (workspace / "reports").mkdir()
+    (workspace / "analysis").mkdir()
+    (workspace / "keys").mkdir()
+    (workspace / "keys" / "master.key").write_bytes(b"k" * 32)
+    run_id = "20261225_144849_444772_8ea1"
+    run_dir = workspace / "runs" / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "masked.xlsx").write_bytes(b"same-output-bytes")
+    (run_dir / "vault.enc").write_bytes(b"vault")
+    (run_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "masked_file": "masked.xlsx",
+                "masked_filename": "输出_masked.xlsx",
+                "source_filename": "原始.xlsx",
+                "created_at": "2026-12-25T14:48:49",
+                "restorable": ["a"],
+                "sheets": [],
+                "rows": 1,
+                "columns": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (workspace / "sessions").mkdir()
+    (workspace / "sessions" / "ses_test.json").write_text("{}", encoding="utf-8")
+    (workspace / "audit.jsonl").write_text('{"event":"gui_mask"}\n', encoding="utf-8")
+
+    env_keys = (
+        "MGIAUDIT_GUI_RUNS_DIR",
+        "MGIAUDIT_GUI_KEY_PATH",
+        "MGIAUDIT_GUI_POLICY_FILE",
+        "MGIAUDIT_GUI_AUDIT_LOG",
+        "MGIAUDIT_GUI_WORKSPACE",
+    )
+    old_env = {key: __import__("os").environ.get(key) for key in env_keys}
+    try:
+        layout = desktop_settings.apply_workspace({"workspace_dir": str(workspace)})
+        assert layout["root"] == workspace.resolve()
+        for legacy in (
+            "uploads",
+            "downloads",
+            "reports",
+            "analysis",
+            "keys",
+            "runs",
+            "sessions",
+        ):
+            assert not (workspace / legacy).exists()
+        assert not (workspace / "audit.jsonl").exists()
+        assert (workspace / "原始.xlsx").read_bytes() == b"same-bytes"
+        assert (workspace / "外部导入.txt").read_text(encoding="utf-8") == "imported"
+        assert (workspace / "输出_masked.txt").read_text(encoding="utf-8") == "result"
+        assert (workspace / "输出_masked.xlsx").read_bytes() == b"same-output-bytes"
+        assert list(workspace.rglob("原始.xlsx")) == [workspace / "原始.xlsx"]
+        assert (layout["keys"] / "master.key").read_bytes() == b"k" * 32
+        assert (layout["sessions"] / "ses_test.json").is_file()
+        assert layout["audit_log"].is_file()
+        migrated_run = layout["runs"] / run_id
+        assert (migrated_run / "vault.enc").is_file()
+        meta = json.loads((migrated_run / "meta.json").read_text(encoding="utf-8"))
+        assert meta["masked_rel"] == "输出_masked.xlsx"
+        assert not (migrated_run / "masked.xlsx").exists()
+        runs = desktop_app.svc.list_runs()
+        assert any(record.run_id == run_id for record in runs)
+    finally:
+        import os
+
+        for key, value in old_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def test_settings_module_roundtrip(tmp_path, monkeypatch):
@@ -769,9 +867,20 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     path = desktop_settings.validate_workspace(str(workspace))
     assert path == workspace.resolve()
     layout = desktop_settings.apply_workspace({"workspace_dir": str(workspace)})
-    assert layout["downloads"] == workspace.resolve() / "downloads"
+    assert layout["root"] == workspace.resolve()
+    assert layout["data"].is_dir() and layout["data"] != workspace.resolve()
     assert layout["sessions"].is_dir()
-    assert layout["uploads"].is_dir() and layout["keys"].is_dir()
+    assert layout["keys"].is_dir() and layout["runs"].is_dir()
+    for legacy in (
+        "uploads",
+        "downloads",
+        "reports",
+        "runs",
+        "keys",
+        "analysis",
+        "sessions",
+    ):
+        assert not (workspace / legacy).exists()
 
 
 def test_agent_harness_settings_policy_and_snapshot(desktop_server):
@@ -1080,7 +1189,9 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
         },
     )
     uploaded = json.loads(raw.decode())
-    assert status == 200 and uploaded["path"].startswith("uploads/")
+    assert status == 200 and uploaded["path"] == "敏感名单.xlsx"
+    assert (workspace / uploaded["path"]).is_file()
+    assert not (workspace / "uploads").exists()
 
     created: list[str] = []
     prompts: list[str] = []
@@ -1261,7 +1372,7 @@ def test_workspace_file_actions_and_llm_connection_test(desktop_server, monkeypa
     )
     uploaded = json.loads(raw.decode())
     rel = uploaded["path"]
-    assert status == 200 and rel.startswith("uploads/")
+    assert status == 200 and rel == "待整理.txt"
 
     monkeypatch.setenv("MGIAUDIT_DISABLE_OPEN", "1")
     status, _h, raw = _request(
@@ -1319,17 +1430,17 @@ def test_workspace_file_actions_and_llm_connection_test(desktop_server, monkeypa
     assert status == 200 and deleted["ok"] is True
     assert not (workspace / renamed["path"]).exists()
 
-    # Paths outside uploads/downloads cannot be mutated through the file menu API.
-    (workspace / "keys").mkdir(parents=True, exist_ok=True)
-    (workspace / "keys" / "keep.txt").write_text("protected", encoding="utf-8")
+    # Hidden paths (e.g. .mgiaudit) cannot be mutated through the file menu API.
+    (workspace / ".mgiaudit").mkdir(parents=True, exist_ok=True)
+    (workspace / ".mgiaudit" / "keep.txt").write_text("protected", encoding="utf-8")
     status, _h, raw = _request(
         base,
         "/api/workspace/delete",
         method="POST",
-        data=json.dumps({"path": "keys/keep.txt"}).encode(),
+        data=json.dumps({"path": ".mgiaudit/keep.txt"}).encode(),
         headers={"Content-Type": "application/json"},
     )
-    assert status == 400 and (workspace / "keys" / "keep.txt").is_file()
+    assert status == 400 and (workspace / ".mgiaudit" / "keep.txt").is_file()
 
     # LLM connection test: mock mode passes without network.
     status, _h, raw = _request(
@@ -1526,8 +1637,9 @@ def test_agent_sessions_persist_multi_turn_and_delete(desktop_server):
     assert first["session"]["messages"][1]["kind"] == "analysis"
     assert not first["session"]["messages"][1]["analysis"].get("report_path")
     assert not list(workspace.rglob("*分析报告*"))
-    session_file = workspace / "sessions" / f"{session_id}.json"
+    session_file = _state.layout["sessions"] / f"{session_id}.json"
     assert session_file.is_file()
+    assert not (workspace / "sessions").exists()
 
     # Follow-up turn in the same interactive session keeps the full transcript.
     status, _h, raw = _request(
@@ -1597,8 +1709,9 @@ def test_session_archive_restore_and_permanent_delete(desktop_server):
     created = json.loads(raw.decode())
     assert status == 200, created
     session_id = created["session_id"]
-    session_file = workspace / "sessions" / f"{session_id}.json"
+    session_file = _state.layout["sessions"] / f"{session_id}.json"
     assert session_file.is_file()
+    assert not (workspace / "sessions").exists()
 
     status, _h, raw = _request(
         base,
@@ -1670,3 +1783,293 @@ def test_session_archive_restore_and_permanent_delete(desktop_server):
     assert status == 200, deleted
     assert deleted["sessions"] == []
     assert not session_file.exists()
+
+
+def test_export_restore_tokens_for_xlsx_and_text(monkeypatch):
+    from openpyxl import Workbook, load_workbook
+
+    from mgiaudit import agent_datasets
+
+    monkeypatch.setattr(
+        agent_datasets, "dataset_ids_for_session", lambda session_id: ["ds_test"]
+    )
+    monkeypatch.setattr(
+        agent_datasets,
+        "restore_text",
+        lambda ids, text: text.replace("⟦T:aaaabbbb⟧", "张三"),
+    )
+    workbook = Workbook()
+    workbook.active["A1"] = "采购单位 ⟦T:aaaabbbb⟧"
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    stats: dict[str, int] = {}
+    restored = desktop_app._restore_export_bytes(
+        None,  # type: ignore[arg-type]
+        "ses_export_restore",
+        buffer.getvalue(),
+        ".xlsx",
+        stats,
+    )
+    check = load_workbook(io.BytesIO(restored), read_only=True)
+    try:
+        assert check.active["A1"].value == "采购单位 张三"
+    finally:
+        check.close()
+    assert stats["cells"] == 1
+
+    text_stats: dict[str, int] = {}
+    text = desktop_app._restore_export_bytes(
+        None,  # type: ignore[arg-type]
+        "ses_export_restore",
+        "负责人：⟦T:aaaabbbb⟧\n".encode("utf-8"),
+        ".md",
+        text_stats,
+    )
+    assert text.decode("utf-8") == "负责人：张三\n"
+    assert text_stats["cells"] == 1
+
+
+def test_approval_modes_and_model_list_endpoints(desktop_server, monkeypatch):
+    import mgiaudit.llm_client as llm_client
+    from mgiaudit import agent_sandbox
+    from mgiaudit.desktop import app as desktop_app_module
+
+    base, _state, _workspace, _home = desktop_server
+    session_id = "ses_approval_mode_test"
+
+    # Default mode is auto; helper-level risk matrix.
+    status, _h, raw = _request(base, "/api/bootstrap")
+    boot = json.loads(raw.decode())
+    assert status == 200 and boot["settings"]["approval_mode"] == "auto"
+    assert desktop_app_module._tool_needs_approval("sandbox_write", {}, "ask") is True
+    assert desktop_app_module._tool_needs_approval("sandbox_read", {}, "ask") is False
+    assert (
+        desktop_app_module._tool_needs_approval(
+            "sandbox_export", {"overwrite": True}, "auto"
+        )
+        is True
+    )
+    assert (
+        desktop_app_module._tool_needs_approval(
+            "sandbox_export", {"overwrite": False}, "auto"
+        )
+        is False
+    )
+    assert (
+        desktop_app_module._tool_needs_approval(
+            "sandbox_export", {"overwrite": True}, "full"
+        )
+        is False
+    )
+
+    def put_settings(payload: dict) -> dict:
+        status, _h, raw = _request(
+            base,
+            "/api/settings",
+            method="PUT",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200, raw.decode()
+        return json.loads(raw.decode())["settings"]
+
+    def tool_call(name: str, arguments: dict) -> dict:
+        status, _h, raw = _request(
+            base,
+            "/api/mcp/tool",
+            method="POST",
+            data=json.dumps(
+                {"name": name, "arguments": arguments, "session_id": session_id}
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200, raw.decode()
+        return json.loads(raw.decode())
+
+    try:
+        # ask mode: sandbox_write blocks until approved.
+        assert put_settings({"approval_mode": "ask"})["approval_mode"] == "ask"
+        result_holder: dict = {}
+
+        def run_write() -> None:
+            result_holder["response"] = tool_call(
+                "mgiaudit_sandbox_write",
+                {"path": "approved.txt", "content": "ok"},
+            )
+
+        worker = threading.Thread(target=run_write)
+        worker.start()
+        pending = []
+        for _ in range(100):
+            time.sleep(0.05)
+            raw_pending = _request(base, "/api/approvals/pending")[2]
+            pending = json.loads(raw_pending.decode())["pending"]
+            if pending:
+                break
+        assert pending, "expected a pending approval request"
+        assert pending[0]["tool"] == "sandbox_write"
+        status, _h, raw = _request(
+            base,
+            "/api/approvals/resolve",
+            method="POST",
+            data=json.dumps({"id": pending[0]["id"], "decision": "approve"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200 and json.loads(raw.decode())["ok"] is True
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert result_holder["response"]["isError"] is False
+        sandbox_ws = agent_sandbox.workspace_dir(session_id)
+        assert (sandbox_ws / "approved.txt").read_text(encoding="utf-8") == "ok"
+
+        # Deny mode: the tool is not executed and returns a structured error.
+        def run_bash() -> None:
+            result_holder["denied"] = tool_call(
+                "mgiaudit_sandbox_bash", {"command": "touch denied.txt"}
+            )
+
+        worker = threading.Thread(target=run_bash)
+        worker.start()
+        pending = []
+        for _ in range(100):
+            time.sleep(0.05)
+            raw_pending = _request(base, "/api/approvals/pending")[2]
+            pending = json.loads(raw_pending.decode())["pending"]
+            if pending:
+                break
+        assert pending and pending[0]["tool"] == "sandbox_bash"
+        _request(
+            base,
+            "/api/approvals/resolve",
+            method="POST",
+            data=json.dumps({"id": pending[0]["id"], "decision": "deny"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        denied = result_holder["denied"]
+        assert denied["isError"] is True
+        assert "未执行" in denied["content"][0]["text"]
+        assert not (sandbox_ws / "denied.txt").exists()
+
+        # full mode: no approval prompt even for ask-gated tools.
+        assert put_settings({"approval_mode": "full"})["approval_mode"] == "full"
+        written = tool_call(
+            "mgiaudit_sandbox_write", {"path": "full.txt", "content": "auto"}
+        )
+        assert written["isError"] is False
+        assert (sandbox_ws / "full.txt").read_text(encoding="utf-8") == "auto"
+
+        # Model list endpoint: mock mode reports unavailable; configured mode
+        # proxies /models using saved base URL and key.
+        status, _h, raw = _request(base, "/api/llm/models")
+        mock_answer = json.loads(raw.decode())
+        assert status == 200 and mock_answer["ok"] is False
+        put_settings(
+            {
+                "llm": {
+                    "mock": False,
+                    "base_url": "https://example.test/v1",
+                    "model": "demo-model",
+                    "api_key": "sk-test",
+                }
+            }
+        )
+        calls: list[tuple[str, str]] = []
+
+        def fake_list(base_url: str, api_key: str, **_kwargs):
+            calls.append((base_url, api_key))
+            return ["demo-model", "demo-model-2"]
+
+        monkeypatch.setattr(llm_client, "list_models", fake_list)
+        status, _h, raw = _request(base, "/api/llm/models")
+        models = json.loads(raw.decode())
+        assert status == 200 and models["ok"] is True
+        assert models["models"] == ["demo-model", "demo-model-2"]
+        assert calls == [("https://example.test/v1", "sk-test")]
+    finally:
+        from mgiaudit.desktop import approvals as desktop_approvals
+
+        desktop_approvals.clear()
+        agent_sandbox.clear_session(session_id)
+
+
+def test_mcp_sandbox_export_is_controlled_and_audited(desktop_server):
+    from mgiaudit import agent_sandbox
+
+    base, _state, workspace, _home = desktop_server
+    workspace.mkdir(parents=True, exist_ok=True)
+    session_id = "ses_desktop_export_test"
+
+    def call(name: str, arguments: dict) -> dict:
+        status, _h, raw = _request(
+            base,
+            "/api/mcp/tool",
+            method="POST",
+            data=json.dumps(
+                {
+                    "name": name,
+                    "arguments": arguments,
+                    "session_id": session_id,
+                },
+                ensure_ascii=False,
+            ).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 200, raw.decode()
+        return json.loads(raw.decode())
+
+    try:
+        written = call(
+            "mgiaudit_sandbox_write",
+            {"path": "out/统计.md", "content": "# 统计结果\n"},
+        )
+        assert written["isError"] is False, written
+
+        exported = call(
+            "mgiaudit_sandbox_export",
+            {"path": "out/统计.md", "name": "统计结果.md"},
+        )
+        assert exported["isError"] is False, exported
+        parsed = json.loads(exported["content"][0]["text"])
+        assert parsed["name"] == "统计结果.md"
+        assert parsed["overwritten"] is False
+        assert (workspace / "统计结果.md").read_text(encoding="utf-8") == (
+            "# 统计结果\n"
+        )
+
+        # Existing workspace files are not overwritten by default.
+        call(
+            "mgiaudit_sandbox_write",
+            {"path": "out/统计.md", "content": "# changed\n"},
+        )
+        conflict = call(
+            "mgiaudit_sandbox_export",
+            {"path": "out/统计.md", "name": "统计结果.md"},
+        )
+        assert conflict["isError"] is True
+        assert (workspace / "统计结果.md").read_text(encoding="utf-8") == (
+            "# 统计结果\n"
+        )
+
+        # Path traversal target names and source paths are rejected.
+        for bad_args in (
+            {"path": "out/统计.md", "name": "../逃逸.md"},
+            {"path": "out/统计.md", "name": ".hidden.md"},
+            {"path": "../../etc/passwd", "name": "passwd.txt"},
+        ):
+            rejected = call("mgiaudit_sandbox_export", bad_args)
+            assert rejected["isError"] is True, rejected
+        assert not (workspace.parent / "逃逸.md").exists()
+
+        # Export events are visible in the audit API.
+        status, _h, raw = _request(base, "/api/audit?limit=100")
+        events = json.loads(raw.decode())["events"]
+        assert status == 200
+        assert any(
+            event.get("event") == "sandbox_export"
+            and event.get("output_name") == "统计结果.md"
+            for event in events
+        )
+    finally:
+        agent_sandbox.clear_session(session_id)

@@ -42,6 +42,14 @@ from mgiaudit.utils import is_text_series, short
 TOKEN_RE = re.compile(r"⟦T:[0-9a-f]{8,32}⟧")
 HASH_TOKEN_RE = re.compile(r"⟦H:[0-9a-f]{8,32}⟧")
 
+
+def residual_token_count(text: Any) -> int:
+    """Count leftover token prefixes, including malformed/truncated tokens."""
+    if not isinstance(text, str) or "⟦T:" not in text:
+        return 0
+    return text.count("⟦T:")
+
+
 QUESTION_TOKEN_TYPES = {
     "person",
     "phone",
@@ -53,8 +61,6 @@ QUESTION_TOKEN_TYPES = {
     "passport",
     "wxid",
 }
-
-NEVER_RE = re.compile(r"(?!)")
 
 
 def _value_pattern(value: str) -> str | None:
@@ -281,6 +287,40 @@ def _fullmatch_ratio(vals: pd.Series, pattern: re.Pattern[str]) -> float:
         return 0.0
 
 
+def _infer_text_ptype(name: str, s: pd.Series, stats: dict[str, Any]) -> str:
+    """Infer a scrubbable identifier type for an auto-tokenized text column."""
+    raw = str(name or "")
+    low = raw.lower()
+    if any(h in raw for h in PHONE_HINTS):
+        return "phone"
+    if any(h.lower() in low for h in EMAIL_HINTS):
+        return "email"
+    if any(h in raw for h in ADDRESS_HINTS):
+        return "address"
+    if any(h in raw for h in COMPANY_HINTS):
+        return "company"
+    samples = s.dropna().astype(str).head(200)
+    if not samples.empty:
+        pattern_types = {
+            "email": "email",
+            "phone": "phone",
+            "cn_id": "id",
+            "bank_card": "id",
+            "vehicle_plate": "vehicle_plate",
+            "passport": "passport",
+            "wxid": "wxid",
+        }
+        for pname, pattern in PII_PATTERNS:
+            ptype = pattern_types.get(pname)
+            if ptype and _fullmatch_ratio(samples, pattern) >= 0.8:
+                return ptype
+    if any(h in raw for h in PERSON_HINTS) and _looks_like_name(s, stats):
+        return "person"
+    if any(h.lower() in low for h in ID_HINTS):
+        return "id"
+    return "generic"
+
+
 def _column_stats(s: pd.Series) -> dict[str, Any]:
     """One-pass per-column summary, reused by classify / profile / stats.
 
@@ -325,7 +365,10 @@ def _parse_dates(s: pd.Series, sample: int | None = None) -> pd.Series | None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         parsed = pd.to_datetime(s, errors="coerce")
-    if float(parsed.notna().mean()) >= 0.8:
+    # Only use date_shift when every non-null value parses as a date; otherwise
+    # non-date entries (e.g. "N/A", "待定") would silently become NaT and be
+    # lost on restore.  Fall back to the reversible token policy instead.
+    if bool(parsed.notna().any()) and bool((parsed.notna() == s.notna()).all()):
         return parsed
     return None
 
@@ -469,9 +512,12 @@ class Masker:
         self.vault: dict[str, Any] = {}
         self._known_map: dict[str, str] = {}
         self._known_re: re.Pattern[str] | None = None
+        self._known_patterns: list[str] = []
         self._known_trie: dict[str, Any] = {}
         self._known_max_len: int = 0
         self._known_edges: dict[str, tuple[bool, bool]] = {}
+        self._known_ready: bool = False
+        self._known_count: int = 0
         self._col_stats: dict[str, dict[str, Any]] = {}
         self._ner = None
         self._ner_columns: set[str] | None = None
@@ -532,7 +578,13 @@ class Masker:
             if isinstance(override, str):
                 override = {"kind": override}
             kind = override.get("kind", "keep")
-            ptype = override.get("type", "generic")
+            ptype = override.get("type")
+            if not ptype:
+                ptype = (
+                    _infer_text_ptype(name, df[col], st)
+                    if kind == "token"
+                    else "generic"
+                )
             policies[col] = Policy(
                 kind=kind,
                 ptype=ptype,
@@ -569,7 +621,7 @@ class Masker:
         if is_text_series(s):
             return Policy(
                 "token",
-                "generic",
+                _infer_text_ptype(name, s, stats),
                 confidence=0.7,
                 evidence=["dtype_text"],
             )
@@ -578,6 +630,10 @@ class Masker:
     # ---- token generation ----------------------------------------------
     def _token(self, value: Any, ptype: str, field_name: str) -> str:
         original = str(value)
+        # Already-masked tokens from an earlier run are kept verbatim, never
+        # double-tokenized: their mapping lives in the original run's vault.
+        if TOKEN_RE.fullmatch(original):
+            return original
         key = self.salt.encode("utf-8")
         digest = hmac.new(
             key, (ptype + "|" + original).encode("utf-8"), hashlib.sha256
@@ -724,27 +780,27 @@ class Masker:
         self._known_edges = edges
         self._known_trie = trie if trie_ok else {}
         self._known_max_len = max_len
-        if patterns:
-            self._known_re = re.compile(
-                TOKEN_RE.pattern
-                + "|"
-                + HASH_TOKEN_RE.pattern
-                + "|"
-                + "|".join(patterns)
-            )
-        else:
-            self._known_re = NEVER_RE
+        self._known_patterns = patterns
+        self._known_re = None
+        self._known_count = len(self.tokens)
+        self._known_ready = True
+
+    def _ensure_known_values(self) -> None:
+        if not self._known_ready or self._known_count != len(self.tokens):
+            self._refresh_known_values()
 
     def _replace_known_values(self, text: str) -> str:
-        if self._known_re is None:
-            self._refresh_known_values()
-        if not self._known_re or self._known_re is NEVER_RE:
+        self._ensure_known_values()
+        if not self._known_map:
             return text
-        try:
-            replaced = self._replace_known_values_fast(text)
-        except Exception:  # noqa: BLE001 - masking must never fail; use regex
-            replaced = None
-        return replaced if replaced is not None else self._replace_known_values_re(text)
+        if self._known_trie:
+            try:
+                replaced = self._replace_known_values_fast(text)
+                if replaced is not None:
+                    return replaced
+            except Exception:  # noqa: BLE001 - masking must never fail; use regex
+                pass
+        return self._replace_known_values_re(text)
 
     def _replace_known_values_fast(self, text: str) -> str | None:
         """Trie fast path, provably equivalent to the regex reference.
@@ -821,8 +877,16 @@ class Masker:
 
     def _replace_known_values_re(self, text: str) -> str:
         """Reference implementation: one compiled alternation (longest first)."""
-        if not self._known_re or self._known_re is NEVER_RE:
+        if not self._known_patterns:
             return text
+        if self._known_re is None:
+            self._known_re = re.compile(
+                TOKEN_RE.pattern
+                + "|"
+                + HASH_TOKEN_RE.pattern
+                + "|"
+                + "|".join(self._known_patterns)
+            )
 
         def repl(match: re.Match[str]) -> str:
             value = match.group(0)
@@ -929,6 +993,14 @@ class Masker:
 
         if kind == "affine":
             numeric = pd.to_numeric(s, errors="coerce").astype(float)
+            unparsed = s.notna() & numeric.isna()
+            if bool(unparsed.any()):
+                policy.kind = "token"
+                policy.ptype = "category"
+                policy.note = "数值列含非数值内容，已退化为 Token"
+                tokenized = self._tokenize_series(s, "category", col)
+                self._refresh_known_values()
+                return tokenized, tokenized
             std = float(numeric.std(skipna=True)) if numeric.notna().sum() > 1 else 1.0
             std = std if std and std > 0 else 1.0
             a = round(
@@ -972,6 +1044,14 @@ class Masker:
 
         if kind == "scale":
             numeric = pd.to_numeric(s, errors="coerce").astype(float)
+            unparsed = s.notna() & numeric.isna()
+            if bool(unparsed.any()):
+                policy.kind = "token"
+                policy.ptype = "category"
+                policy.note = "数值列含非数值内容，已退化为 Token"
+                tokenized = self._tokenize_series(s, "category", col)
+                self._refresh_known_values()
+                return tokenized, tokenized
             a = round(
                 self.rng.uniform(*self.settings.get("scale_a_range", [0.5, 3.0])), 4
             )
@@ -1019,6 +1099,8 @@ class Masker:
         if not text:
             return text
         allowed = set(self.settings.get("question_token_types", QUESTION_TOKEN_TYPES))
+        if allowed == QUESTION_TOKEN_TYPES:
+            return self._replace_known_values(text)
         mapping: dict[str, str] = {}
         patterns: list[str] = []
         for token, info in self.tokens.items():

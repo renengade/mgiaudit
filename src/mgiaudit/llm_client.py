@@ -75,12 +75,14 @@ def test_llm_connection(
         raise LLMError("请填写模型名称。")
     if not api_key:
         raise LLMError("请填写 API Key。")
-    url = base_url if base_url.endswith("/chat/completions") else base_url + "/chat/completions"
+    url = (
+        base_url
+        if base_url.endswith("/chat/completions")
+        else base_url + "/chat/completions"
+    )
     payload = {
         "model": model,
-        "messages": [
-            {"role": "user", "content": "Connectivity check. Reply with OK."}
-        ],
+        "messages": [{"role": "user", "content": "Connectivity check. Reply with OK."}],
         "max_tokens": 8,
         "temperature": 0.0,
     }
@@ -93,7 +95,9 @@ def test_llm_connection(
             headers=_connection_headers(base_url, api_key),
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=max(2.0, float(timeout))) as response:
+        with urllib.request.urlopen(
+            request, timeout=max(2.0, float(timeout))
+        ) as response:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:500]
@@ -118,6 +122,61 @@ def test_llm_connection(
                     if isinstance(part, dict)
                 )[:80]
     return {"latency_ms": latency_ms, "reply": reply}
+
+
+def list_models(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float = 8.0,
+) -> list[str]:
+    """Query an OpenAI-compatible ``/models`` endpoint and return model IDs."""
+    base = str(base_url or "").strip().rstrip("/")
+    key = str(api_key or "").strip()
+    if not base:
+        raise LLMError("请填写 Base URL。")
+    if not key:
+        raise LLMError("请填写 API Key。")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")]
+    url = base if base.endswith("/models") else base + "/models"
+    request = urllib.request.Request(
+        url,
+        headers=_connection_headers(base_url, key),
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=max(2.0, float(timeout))
+        ) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:400]
+        raise LLMError(f"HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise LLMError(f"连接失败：{exc.reason}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise LLMError(f"获取模型列表失败：{exc}") from exc
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list) and isinstance(data, dict):
+        items = data.get("models")
+    models: list[str] = []
+    seen: set[str] = set()
+    for item in items or []:
+        if isinstance(item, dict):
+            model_id = item.get("id") or item.get("name")
+        else:
+            model_id = item
+        text = str(model_id or "").strip()
+        if not text or text in seen:
+            continue
+        low = text.lower()
+        if "embed" in low or "rerank" in low:
+            continue
+        seen.add(text)
+        models.append(text)
+    models.sort(key=str.lower)
+    return models[:300]
 
 
 class OpenAICompatLLM(BaseLLM):

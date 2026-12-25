@@ -47,6 +47,7 @@ from mgiaudit.masker import (
     Masker,
     load_or_create_key,
     make_date_delta,
+    residual_token_count,
     save_vault,
 )
 from mgiaudit.utils import df_to_markdown, is_text_series
@@ -202,6 +203,20 @@ def _sheet_meta(path: str | Path) -> list[tuple[str, bool]]:
     path = Path(path)
     if not _is_excel(path):
         return [(SINGLE_SHEET, True)]
+    if path.suffix.lower() == ".xls":
+        import xlrd
+
+        book = xlrd.open_workbook(str(path), on_demand=True)
+        try:
+            return [
+                (
+                    str(book.sheet_by_index(i).name),
+                    int(book.sheet_by_index(i).visibility) == 0,
+                )
+                for i in range(book.nsheets)
+            ]
+        finally:
+            book.release_resources()
     from openpyxl import load_workbook
 
     wb = load_workbook(path, read_only=True)
@@ -299,9 +314,10 @@ def read_excel_smart(path: str | Path, sheet: int | str = 0) -> pd.DataFrame:
             ) from exc
         df = _force_identifier_strings(df, _identifier_columns(list(df.columns)))
     else:
-        head = pd.read_excel(path, sheet_name=sheet, nrows=0, engine="openpyxl")
+        engine = "xlrd" if suffix == ".xls" else "openpyxl"
+        head = pd.read_excel(path, sheet_name=sheet, nrows=0, engine=engine)
         dtype = {c: str for c in _identifier_columns(list(head.columns))}
-        df = pd.read_excel(path, sheet_name=sheet, dtype=dtype, engine="openpyxl")
+        df = pd.read_excel(path, sheet_name=sheet, dtype=dtype, engine=engine)
 
     df = df.dropna(how="all")
     return _dedupe_columns(df)
@@ -406,6 +422,13 @@ def load_rules(module_path: str | Path) -> tuple[dict[str, Any], str]:
 # ---------------------------------------------------------------------------
 
 
+def _scrub_prompt_text(masker: Masker, text: str, label: str) -> str:
+    try:
+        return masker.scrub_text(text)
+    except Exception as exc:  # noqa: BLE001 - never fall back to raw data
+        raise RuntimeError(f"发送给 LLM 前脱敏失败（{label}）：{exc}") from exc
+
+
 def build_plan_prompt(
     cfg: dict,
     masker: Masker,
@@ -423,18 +446,16 @@ def build_plan_prompt(
         schema_df = schema_df.map(lambda v: _clean_text(v, 80))
     # 列名/统计里也可能携带 PII（如“张三的手机号”这类表头），出站前统一过一遍
     # 问题脱敏；scrub 失败不影响主流程。
-    try:
-        schema = masker.scrub_text(df_to_markdown(schema_df, max_rows=100))
-        sample = masker.scrub_text(
-            df_to_markdown(preview.head(sample_rows), max_rows=sample_rows)
-        )
-        stats = masker.scrub_text(masker.stats_text(preview))
-        safe_sheet = masker.scrub_text(_clean_text(sheet_name, 80))
-    except Exception:  # noqa: BLE001 - scrubbing must never break the prompt
-        schema = df_to_markdown(schema_df, max_rows=100)
-        sample = df_to_markdown(preview.head(sample_rows), max_rows=sample_rows)
-        stats = masker.stats_text(preview)
-        safe_sheet = _clean_text(sheet_name, 80)
+    schema = _scrub_prompt_text(
+        masker, df_to_markdown(schema_df, max_rows=100), "列结构"
+    )
+    sample = _scrub_prompt_text(
+        masker,
+        df_to_markdown(preview.head(sample_rows), max_rows=sample_rows),
+        "脱敏样例",
+    )
+    stats = _scrub_prompt_text(masker, masker.stats_text(preview), "脱敏统计")
+    safe_sheet = _scrub_prompt_text(masker, _clean_text(sheet_name, 80), "工作表名")
     tag = _data_tag()
 
     return f"""\
@@ -475,14 +496,11 @@ def build_direct_prompt(
     schema_df = masker.schema_table(df)
     if not schema_df.empty:
         schema_df = schema_df.map(lambda v: _clean_text(v, 80))
-    try:
-        schema = masker.scrub_text(df_to_markdown(schema_df, max_rows=100))
-        stats = masker.scrub_text(masker.stats_text(preview))
-        safe_sheet = masker.scrub_text(_clean_text(sheet_name, 80))
-    except Exception:  # noqa: BLE001 - scrubbing must not break the prompt
-        schema = df_to_markdown(schema_df, max_rows=100)
-        stats = masker.stats_text(preview)
-        safe_sheet = _clean_text(sheet_name, 80)
+    schema = _scrub_prompt_text(
+        masker, df_to_markdown(schema_df, max_rows=100), "列结构"
+    )
+    stats = _scrub_prompt_text(masker, masker.stats_text(preview), "脱敏统计")
+    safe_sheet = _scrub_prompt_text(masker, _clean_text(sheet_name, 80), "工作表名")
     payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     tag = _data_tag()
     return f"""\
@@ -1310,15 +1328,12 @@ def _analyze_sheet(
     # when the report is supposed to be re-identified.
     if restore_tokens:
         residual: list[str] = []
-        if TOKEN_RE.search(narrative or ""):
+        if residual_token_count(narrative):
             residual.append("分析结论")
         for col in report_result.columns:
             if (
                 is_text_series(report_result[col])
-                and report_result[col]
-                .astype(str)
-                .str.contains(TOKEN_RE.pattern, regex=True)
-                .any()
+                and report_result[col].map(residual_token_count).gt(0).any()
             ):
                 residual.append(str(col))
         if residual:

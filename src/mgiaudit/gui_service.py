@@ -53,7 +53,13 @@ from mgiaudit.mask_flow import (
     mask_workbook,
     policy_overlay,
 )
-from mgiaudit.masker import TOKEN_RE, load_or_create_key, load_vault, save_vault
+from mgiaudit.masker import (
+    TOKEN_RE,
+    load_or_create_key,
+    load_vault,
+    residual_token_count,
+    save_vault,
+)
 from mgiaudit.vault_tool import token_map
 
 from mgiaudit.paths import REPO_ROOT
@@ -183,9 +189,7 @@ def load_gui_policy(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         for family, allowed in DTYPE_ALLOWED_KINDS.items():
             if family not in defaults:
                 continue
-            kind = _validate_policy_kind(
-                defaults[family], f"数据类型「{family}」"
-            )
+            kind = _validate_policy_kind(defaults[family], f"数据类型「{family}」")
             if kind not in allowed:
                 raise GuiError(
                     f"数据类型「{family}」不支持策略：{kind}（可选：{', '.join(allowed)}）。"
@@ -222,9 +226,7 @@ def save_gui_policy(
     for family, allowed in DTYPE_ALLOWED_KINDS.items():
         if family not in defaults_raw:
             continue
-        kind = _validate_policy_kind(
-            defaults_raw[family], f"数据类型「{family}」"
-        )
+        kind = _validate_policy_kind(defaults_raw[family], f"数据类型「{family}」")
         if kind not in allowed:
             raise GuiError(
                 f"数据类型「{family}」不支持策略：{kind}（可选：{', '.join(allowed)}）。"
@@ -332,9 +334,7 @@ def audit_log_path(cfg: dict[str, Any] | None = None) -> Path:
     return PROJECT_ROOT / "output" / "audit.jsonl"
 
 
-def record_gui_audit(
-    cfg: dict[str, Any] | None, action: str, **fields: Any
-) -> None:
+def record_gui_audit(cfg: dict[str, Any] | None, action: str, **fields: Any) -> None:
     """Append one metadata-only GUI event to the local audit JSONL."""
     if cfg is not None and not bool((cfg.get("audit") or {}).get("enabled", True)):
         return
@@ -873,7 +873,6 @@ def inspect_workbook(
     for info in infos:
         for col in info.get("columns", []):
             col["kind"] = gui_default_policy(col, policy, info["sheet"])
-            col["type"] = "generic"
     return infos
 
 
@@ -885,14 +884,14 @@ def convert_xls_bytes(data: bytes, source_filename: str) -> tuple[bytes, str]:
         raise GuiError(f"无法读取 .xls 工作簿：{exc}") from exc
 
 
-def inspect_document(data: bytes, filename: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+def inspect_document(
+    data: bytes, filename: str, cfg: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Parse a Word/PDF upload into preview segments, full text and candidates."""
     base = validate_source_filename(filename)
     kind = source_kind(base)
     try:
-        info = doc_mask.inspect_document(
-            data, kind, include_page_texts=(kind == "pdf")
-        )
+        info = doc_mask.inspect_document(data, kind, include_page_texts=(kind == "pdf"))
     except RuntimeError as exc:
         raise GuiError(str(exc)) from exc
     except Exception as exc:
@@ -900,31 +899,52 @@ def inspect_document(data: bytes, filename: str, cfg: dict[str, Any] | None = No
     if kind == "pdf":
         page_texts = info.pop("_page_texts", None)
         missing_pages = (
-            [page for page, text in page_texts if not str(text).strip()]
+            [
+                page
+                for page, text in page_texts
+                if not str(text).strip() or doc_ocr.page_text_is_garbled(str(text))
+            ]
             if page_texts is not None
-            else doc_ocr.pdf_pages_without_text(data)
+            else doc_ocr.pdf_pages_requiring_ocr(data)
         )
-        # 混合/扫描版 PDF：文本页直接解析，只有没有文本层的页面才渲染并 OCR。
+        # 混合/扫描版 PDF：文本页直接解析，没有文本层或文本层乱码（字体编码损坏）
+        # 的页面都渲染并 OCR。
         if missing_pages:
             if doc_ocr.ocr_available():
+                preview_limit = 4
+                use_preview = len(missing_pages) > preview_limit
                 try:
                     from mgiaudit.desktop import jobs as desktop_jobs
 
                     desktop_jobs.set_stage(
-                        f"正在识别扫描版 PDF 页面（{len(missing_pages)} 页，PP-OCRv6）…"
+                        (
+                            "正在识别 PDF 文本层示例页（PP-OCRv6）…"
+                            if use_preview
+                            else f"正在识别 PDF 页面文字（{len(missing_pages)} 页，PP-OCRv6）…"
+                        )
                     )
                 except Exception:  # noqa: BLE001
                     desktop_jobs = None
                 try:
+                    if use_preview:
+                        ocr_result = doc_ocr.ocr_pdf_preview(data, limit=preview_limit)
+                    else:
+                        ocr_result = doc_ocr.ocr_pdf_cached(data)
                     info = doc_ocr.merge_pdf_info(
                         info,
-                        doc_ocr.ocr_pdf_cached(data),
+                        ocr_result,
                         page_texts=page_texts,
                     )
-                    if not info.get("ocr_applied"):
+                    if use_preview:
+                        total_needed = len(doc_ocr.pdf_pages_needing_ocr(data))
+                        info["ocr_partial"] = True
+                        info["ocr_preview_pages"] = len(ocr_result.get("pages") or [])
+                        info["ocr_total_pages"] = total_needed
+                    page_errors = info.get("ocr_page_errors") or []
+                    if page_errors and not info.get("ocr_applied"):
                         info["ocr_error"] = (
-                            "已使用 PP-OCRv6 自动 OCR，但扫描页未识别到任何文字；"
-                            "请检查扫描页是否为空白页或图像是否过于模糊。"
+                            "PP-OCRv6 自动 OCR 未识别到文字："
+                            + "；".join(str(item) for item in page_errors[:3])
                         )
                 except Exception as exc:  # noqa: BLE001 - 已尝试 OCR，错误回显给页面
                     if desktop_jobs is not None and isinstance(
@@ -1284,7 +1304,6 @@ def build_example_workbook() -> bytes:
         return Path(path).read_bytes()
 
 
-
 def generate_masked_document(
     data: bytes,
     source_filename: str,
@@ -1321,20 +1340,18 @@ def generate_masked_document(
 
     ocr_result: dict[str, Any] | None = None
     ocr_used = False
-    missing_pages = (
-        doc_ocr.pdf_pages_without_text(data) if kind == "pdf" else []
-    )
+    missing_pages = doc_ocr.pdf_pages_requiring_ocr(data) if kind == "pdf" else []
     if missing_pages:
         if not doc_ocr.ocr_available():
             raise GuiError(
-                "该 PDF 包含没有文本层的扫描页，需要先用 OCR 识别。"
+                "该 PDF 包含没有文本层的扫描页或文本层编码异常的页面，需要先用 OCR 识别。"
                 + doc_ocr.SETUP_HINT
             )
         try:
             from mgiaudit.desktop import jobs as desktop_jobs
 
             desktop_jobs.set_stage(
-                f"正在识别扫描版 PDF 页面（{len(missing_pages)} 页，PP-OCRv6）…"
+                f"正在识别 PDF 页面文字（{len(missing_pages)} 页，PP-OCRv6）…"
             )
             desktop_jobs.checkpoint()
         except ImportError:  # pragma: no cover
@@ -1345,7 +1362,7 @@ def generate_masked_document(
         except Exception as exc:  # noqa: BLE001
             if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
                 raise
-            raise GuiError(f"扫描版 PDF 自动 OCR 失败：{exc}") from exc
+            raise GuiError(f"PDF 自动 OCR 失败：{exc}") from exc
 
     run_id = _new_run_id()
     run_path = runs_dir() / run_id
@@ -1369,6 +1386,13 @@ def generate_masked_document(
             raise GuiError(
                 "未在文档中匹配到任何已添加字段（0 处）；请确认字段内容与原文完全一致"
                 "（区分大小写）。若为扫描版 PDF，请核对 OCR 识别出的文字是否准确。"
+            )
+        residual = [str(v) for v in (result.get("residual") or [])]
+        if residual:
+            raise GuiError(
+                "仍有字段可能未被完全脱敏："
+                + "、".join(residual[:8])
+                + "。请检查 PDF 中换行/拆分的同一字段，或改用扫描版 OCR 后重试。"
             )
         content = result["content"]
         tokens = result["tokens"]
@@ -1465,6 +1489,85 @@ def _load_run_meta(run_dir: Path) -> dict[str, Any] | None:
     return meta if isinstance(meta, dict) else None
 
 
+def workspace_root() -> Path | None:
+    raw = os.environ.get("MGIAUDIT_GUI_WORKSPACE", "").strip()
+    return Path(raw).expanduser() if raw else None
+
+
+def _resolve_run_masked_path(run_dir: Path, meta: dict[str, Any]) -> Path | None:
+    """Locate the masked output for a run.
+
+    New runs keep the only copy of the masked file in the user's workspace
+    (``masked_rel`` relative to the workspace root); legacy runs kept a copy
+    inside the run directory itself.
+    """
+    rel = str(meta.get("masked_rel") or "").strip()
+    candidates: list[Path] = []
+    if rel:
+        root = workspace_root()
+        if root is not None:
+            candidates.append(root / rel)
+        abs_raw = str(meta.get("masked_abs") or "").strip()
+        if abs_raw:
+            candidates.append(Path(abs_raw))
+    masked_name = str(meta.get("masked_file") or "masked.xlsx")
+    candidates.append(run_dir / masked_name)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def resolve_run_masked_path(run_id: str) -> Path:
+    """Public: absolute path of a run's masked output file."""
+    run_dir = _run_dir(run_id)
+    meta = _load_run_meta(run_dir)
+    if not meta:
+        raise GuiError("该脱敏记录的元数据损坏。")
+    path = _resolve_run_masked_path(run_dir, meta)
+    if path is None:
+        raise GuiError(
+            "该脱敏记录的脱敏副本文件已不在原位置（可能被移动或删除），无法读取。"
+        )
+    return path
+
+
+def bind_run_output(
+    run_id: str, output_rel: str, workspace_root_dir: str | Path
+) -> None:
+    """Record the workspace output path for a run and drop the duplicate copy.
+
+    The generated masked/restored file lives only in the user's workspace;
+    the run directory under app data keeps just ``vault.enc`` + ``meta.json``.
+    """
+    run_dir = _run_dir(run_id)
+    meta = _load_run_meta(run_dir)
+    if not meta:
+        return
+    meta["masked_rel"] = str(output_rel)
+    meta["masked_abs"] = str(
+        (Path(workspace_root_dir).expanduser() / str(output_rel)).resolve()
+    )
+    legacy_name = str(meta.get("masked_file") or "")
+    if legacy_name:
+        legacy = run_dir / legacy_name
+        try:
+            if legacy.is_file():
+                legacy.unlink()
+        except OSError:
+            pass
+    try:
+        _write_private(
+            run_dir / "meta.json",
+            json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8"),
+        )
+    except OSError:
+        pass
+
+
 def list_runs() -> list[RunRecord]:
     """List complete saved runs, newest first."""
     base = runs_dir()
@@ -1481,8 +1584,10 @@ def list_runs() -> list[RunRecord]:
         meta = _load_run_meta(entry)
         if not meta:
             continue
-        masked_name = str(meta.get("masked_file") or "masked.xlsx")
-        if not (entry / masked_name).is_file() or not (entry / "vault.enc").is_file():
+        if (
+            _resolve_run_masked_path(entry, meta) is None
+            or not (entry / "vault.enc").is_file()
+        ):
             continue
         restorable = meta.get("restorable")
         if isinstance(restorable, list) and restorable:
@@ -1532,9 +1637,9 @@ def restore_run(
     meta = _load_run_meta(run_dir)
     if not meta:
         raise GuiError("该脱敏记录的元数据损坏，无法还原。")
-    masked_path = run_dir / str(meta.get("masked_file") or "masked.xlsx")
+    masked_path = _resolve_run_masked_path(run_dir, meta)
     vault_path = run_dir / "vault.enc"
-    if not masked_path.is_file() or not vault_path.is_file():
+    if masked_path is None or not vault_path.is_file():
         raise GuiError("该脱敏记录缺少脱敏副本或 vault 文件，无法还原。")
 
     source_filename = str(meta.get("source_filename") or "脱敏数据.xlsx")
@@ -1556,7 +1661,9 @@ def restore_run(
         _meta, vault = _load_run_vault(run_id)
         mapping = token_map(vault)
         try:
-            outcome = doc_mask.restore_document(masked_path.read_bytes(), file_type, mapping)
+            outcome = doc_mask.restore_document(
+                masked_path.read_bytes(), file_type, mapping
+            )
         except RuntimeError as exc:
             raise GuiError(str(exc)) from exc
         except Exception as exc:
@@ -1707,6 +1814,32 @@ def _load_run_vault(run_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return meta, vault
 
 
+def persistent_token_map() -> dict[str, str]:
+    """Merge token→original maps from every saved run vault."""
+    mapping: dict[str, str] = {}
+    for record in list_runs():
+        try:
+            _meta, vault = _load_run_vault(record.run_id)
+        except GuiError:
+            continue
+        for token, original in token_map(vault).items():
+            mapping.setdefault(token, original)
+    return mapping
+
+
+def restore_text_with_runs(text: str, mapping: dict[str, str] | None = None) -> str:
+    """Restore ``⟦T:...⟧`` tokens using saved run vaults (locally)."""
+    value = str(text or "")
+    if "⟦T:" not in value:
+        return value
+    token_map_all = mapping if mapping is not None else persistent_token_map()
+    if not token_map_all:
+        return value
+    return TOKEN_RE.sub(
+        lambda match: token_map_all.get(match.group(0), match.group(0)), value
+    )
+
+
 def match_runs_for_tokens(tokens: set[str]) -> dict[str, int]:
     """Return ``{run_id: matched_token_count}`` for all saved runs."""
     matches: dict[str, int] = {}
@@ -1852,6 +1985,20 @@ def _column_restore_plan(
         params = policy.get("params") or {}
         if not isinstance(params, dict):
             params = {}
+        if kind == "affine":
+            # An affine sum with b != 0 cannot be inverted without the group
+            # row count: (sum_y - b*n)/a.  Processed workbooks carry no such
+            # provenance, so only restore affine when b == 0.
+            try:
+                b = float(params.get("b", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                ambiguous.append(f"{ws.title}.{header}（affine 参数无效，未还原）")
+                continue
+            if b != 0.0:
+                ambiguous.append(
+                    f"{ws.title}.{header}（affine 含截距，加工后可能为聚合值，未还原）"
+                )
+                continue
         specs.append((col_idx, header, kind, params, _is_integer_dtype(dtype)))
     return specs, header_row, ambiguous
 
@@ -1943,16 +2090,16 @@ def restore_processed_workbook(
                         continue
 
                     def repl(match: re.Match[str]) -> str:
-                        nonlocal replaced, unresolved
+                        nonlocal replaced
                         token = match.group(0)
                         original = mapping.get(token)
                         if original is None:
-                            unresolved += 1
                             return token
                         replaced += 1
                         return original
 
                     new_value = TOKEN_RE.sub(repl, value)
+                    unresolved += residual_token_count(new_value)
                     if new_value != value:
                         cell.value = new_value
                         changed_cells += 1

@@ -44,6 +44,7 @@ import pandas as pd
 
 from mgiaudit import __version__
 from mgiaudit import gui_service as svc
+from mgiaudit.desktop import approvals as desktop_approvals
 from mgiaudit.desktop import jobs as desktop_jobs
 from mgiaudit.desktop import sessions as desktop_sessions
 from mgiaudit.desktop import settings as desktop_settings
@@ -205,12 +206,11 @@ def _read_json_file(path: Path) -> dict[str, Any]:
 
 
 def _read_saved_workbook(
-    run_dir: Path, masked_file: str
+    path: Path,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]]]:
-    path = (run_dir / (masked_file or "masked.xlsx")).resolve()
     previews: dict[str, dict[str, Any]] = {}
     policy_rows: list[dict[str, str]] = []
-    if path.parent != run_dir.resolve() or not path.is_file():
+    if not path.is_file():
         return previews, policy_rows
     try:
         excel = pd.ExcelFile(path, engine="openpyxl")
@@ -294,11 +294,12 @@ class DesktopState:
     upload_order: list[str] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
     daemon_info: dict[str, Any] = field(default_factory=dict)
+    wps_token: str = ""
 
 
 def _load_state_config(state: DesktopState) -> dict[str, Any]:
     cfg = svc.load_app_config(state.config_path)
-    cfg.setdefault("audit", {})["log_file"] = str(state.layout["root"] / "audit.jsonl")
+    cfg.setdefault("audit", {})["log_file"] = str(state.layout["audit_log"])
     return cfg
 
 
@@ -326,9 +327,7 @@ def _settings_payload(state: DesktopState) -> dict[str, Any]:
     data = desktop_settings.public_settings(state.settings)
     data["workspace"] = {
         "root": str(state.layout["root"]),
-        "uploads": str(state.layout["uploads"]),
-        "downloads": str(state.layout["downloads"]),
-        "runs": str(state.layout["runs"]),
+        "data": str(state.layout["data"]),
     }
     root = state.layout["root"]
     workspace_raw, ws_warnings = load_workspace_harness(root)
@@ -473,14 +472,43 @@ def _remember_upload(state: DesktopState, file_id: str, entry: dict[str, Any]) -
             state.uploads.pop(old, None)
 
 
-def _save_upload_copy(state: DesktopState, data: bytes, filename: str) -> str:
-    target = _unique_path(state.layout["uploads"], filename)
+def _import_workspace_file(state: DesktopState, data: bytes, filename: str) -> str:
+    """Return a workspace-relative name for ``data`` without duplicating files.
+
+    If the workspace already contains an identical file (same name and bytes,
+    or same bytes under another top-level name) that existing file is reused.
+    Otherwise the file is written once into the workspace root.
+    """
+    root = state.layout["root"].resolve()
+    base = Path(str(filename).replace("\\", "/").rsplit("/", 1)[-1] or "file").name
+    exact = root / base
+    if exact.is_file():
+        try:
+            if exact.stat().st_size == len(data) and exact.read_bytes() == data:
+                return base
+        except OSError:
+            pass
+    try:
+        for item in root.iterdir():
+            if not item.is_file() or item.name.startswith("."):
+                continue
+            try:
+                if item.stat().st_size != len(data):
+                    continue
+                if item.read_bytes() == data:
+                    return item.name
+            except OSError:
+                continue
+    except OSError:
+        pass
+    target = _unique_path(root, base)
     _write_private(target, data)
-    return target.relative_to(state.layout["root"]).as_posix()
+    return target.relative_to(root).as_posix()
 
 
-def _write_download(state: DesktopState, filename: str, data: bytes) -> tuple[str, str]:
-    target = _unique_path(state.layout["downloads"], filename)
+def _write_output(state: DesktopState, filename: str, data: bytes) -> tuple[str, str]:
+    """Save a generated result directly in the workspace root (single copy)."""
+    target = _unique_path(state.layout["root"], filename)
     _write_private(target, data)
     rel = target.relative_to(state.layout["root"]).as_posix()
     return target.name, rel
@@ -507,59 +535,62 @@ def workspace_file_payload(state: DesktopState, rel: str) -> Path:
     return target
 
 
+def _is_hidden_workspace_rel(rel: str) -> bool:
+    return any(part.startswith(".") for part in Path(rel).parts)
+
+
 def workspace_files(state: DesktopState, query: str = "") -> list[dict[str, Any]]:
     root = state.layout["root"].resolve()
     entries: list[dict[str, Any]] = []
-    seen: set[str] = set()
     q = str(query or "").strip().lower()
-    for sub, _kind, _label in (
-        (state.layout["uploads"], "upload", "上传文件"),
-        (state.layout["downloads"], None, None),
-    ):
-        if not sub.is_dir():
+    try:
+        candidates = root.rglob("*")
+    except OSError:
+        return []
+    scanned = 0
+    for path in candidates:
+        scanned += 1
+        if scanned > 4000:
+            break
+        if not path.is_file():
             continue
-        for path in sorted(sub.rglob("*")):
-            if not path.is_file():
-                continue
-            try:
-                rel = path.resolve().relative_to(root).as_posix()
-            except ValueError:
-                continue
-            if rel in seen:
-                continue
-            seen.add(rel)
-            kind, label = _classify_download(path.name)
-            if sub == state.layout["uploads"]:
-                kind, label = "upload", "上传文件"
-            if q and q not in path.name.lower() and q not in rel.lower():
-                continue
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if _is_hidden_workspace_rel(rel):
+            continue
+        if q and q not in path.name.lower() and q not in rel.lower():
+            continue
+        kind, label = _classify_download(path.name)
+        try:
             stat = path.stat()
-            entries.append(
-                {
-                    "path": rel,
-                    "name": path.name,
-                    "kind": kind,
-                    "kind_label": label,
-                    "size": int(stat.st_size),
-                    "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(
-                        timespec="seconds"
-                    ),
-                    "download_url": _workspace_file_url(rel, download=True),
-                    "preview_url": f"/api/workspace/file/preview?{urllib.parse.urlencode({'path': rel})}",
-                }
-            )
+        except OSError:
+            continue
+        entries.append(
+            {
+                "path": rel,
+                "name": path.name,
+                "kind": kind,
+                "kind_label": label,
+                "size": int(stat.st_size),
+                "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(
+                    timespec="seconds"
+                ),
+                "download_url": _workspace_file_url(rel, download=True),
+                "preview_url": f"/api/workspace/file/preview?{urllib.parse.urlencode({'path': rel})}",
+            }
+        )
     entries.sort(key=lambda item: item["modified_at"], reverse=True)
     return entries
 
 
 def _managed_workspace_path(state: DesktopState, rel: str) -> Path:
     path = workspace_file_payload(state, rel)
-    allowed = (
-        state.layout["uploads"].resolve(),
-        state.layout["downloads"].resolve(),
-    )
-    if not any(path == base or base in path.parents for base in allowed):
-        raise svc.GuiError("仅支持管理上传目录与下载目录内的文件。")
+    root = state.layout["root"].resolve()
+    rel_path = path.relative_to(root).as_posix()
+    if _is_hidden_workspace_rel(rel_path):
+        raise svc.GuiError("不支持管理隐藏文件。")
     return path
 
 
@@ -767,7 +798,6 @@ def inspect_upload(state: DesktopState, data: bytes, filename: str) -> dict[str,
     infos = svc.inspect_workbook(data, base, state.config, include_samples=True)
     states = svc.initial_states(infos)
     file_id = secrets.token_urlsafe(12)
-    upload_path = _save_upload_copy(state, data, base)
     _remember_upload(
         state,
         file_id,
@@ -776,7 +806,6 @@ def inspect_upload(state: DesktopState, data: bytes, filename: str) -> dict[str,
             "data": data,
             "filename": base,
             "infos": infos,
-            "upload_path": upload_path,
             "created": time.time(),
         },
     )
@@ -811,7 +840,6 @@ def inspect_upload(state: DesktopState, data: bytes, filename: str) -> dict[str,
     return {
         "file_id": file_id,
         "filename": base,
-        "upload_path": upload_path,
         "output_name": svc.default_output_name(base),
         "sheets": sheets,
         "states": states,
@@ -867,9 +895,8 @@ def mask_upload(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     artifact = svc.generate_masked_workbook(
         upload["data"], filename, state.config, selected_infos, states, output_name
     )
-    saved_name, saved_rel = _write_download(
-        state, artifact.output_name, artifact.content
-    )
+    saved_name, saved_rel = _write_output(state, artifact.output_name, artifact.content)
+    svc.bind_run_output(artifact.run_id, saved_rel, state.layout["root"])
     run_record = next((r for r in svc.list_runs() if r.run_id == artifact.run_id), None)
     previews = {
         str(sheet): frame_preview(frame, limit=5)
@@ -906,8 +933,7 @@ def run_detail(state: DesktopState, run_id: str) -> dict[str, Any]:
     if record is None:
         raise svc.GuiError("该任务记录不完整或已损坏。")
     meta = _read_json_file(run_dir / "meta.json")
-    masked_file = str(meta.get("masked_file") or "masked.xlsx")
-    previews, policy_rows = _read_saved_workbook(run_dir, masked_file)
+    previews, policy_rows = _read_saved_workbook(svc.resolve_run_masked_path(run_id))
     file_type = str(meta.get("file_type") or "excel")
     fields = meta.get("fields") or []
     return {
@@ -930,12 +956,8 @@ def run_detail(state: DesktopState, run_id: str) -> dict[str, Any]:
 def run_download_path(run_id: str) -> tuple[Path, str]:
     run_dir = _run_dir_checked(run_id)
     meta = _read_json_file(run_dir / "meta.json")
-    masked_file = str(meta.get("masked_file") or "masked.xlsx")
-    path = (run_dir / masked_file).resolve()
-    base = run_dir.resolve()
-    if path.parent != base or not path.is_file():
-        raise svc.GuiError("脱敏副本不存在或已被移除。")
-    filename = str(meta.get("masked_filename") or f"{run_id}.xlsx")
+    path = svc.resolve_run_masked_path(run_id)
+    filename = str(meta.get("masked_filename") or path.name or f"{run_id}.xlsx")
     return path, filename
 
 
@@ -957,7 +979,6 @@ def doc_inspect_upload(
         raise svc.GuiError("文件过大（上限 200 MB）。")
     info = svc.inspect_document(data, base, state.config)
     file_id = secrets.token_urlsafe(12)
-    upload_path = _save_upload_copy(state, data, base)
     _remember_upload(
         state,
         file_id,
@@ -967,7 +988,6 @@ def doc_inspect_upload(
             "data": data,
             "filename": base,
             "info": info,
-            "upload_path": upload_path,
             "created": time.time(),
         },
     )
@@ -980,7 +1000,6 @@ def doc_inspect_upload(
         "file_id": file_id,
         "filename": base,
         "file_kind": kind,
-        "upload_path": upload_path,
         "output_name": svc.default_output_name(base),
         "info": safe_info,
     }
@@ -1002,9 +1021,8 @@ def doc_mask_upload(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
     artifact = svc.generate_masked_document(
         upload["data"], filename, state.config, fields, output_name
     )
-    saved_name, saved_rel = _write_download(
-        state, artifact.output_name, artifact.content
-    )
+    saved_name, saved_rel = _write_output(state, artifact.output_name, artifact.content)
+    svc.bind_run_output(artifact.run_id, saved_rel, state.layout["root"])
     run_record = next((r for r in svc.list_runs() if r.run_id == artifact.run_id), None)
     return {
         "run_id": artifact.run_id,
@@ -1038,7 +1056,7 @@ def restore_run_action(state: DesktopState, payload: dict[str, Any]) -> dict[str
     )
     output_name = svc.validate_output_name(output_name, source)
     artifact = svc.restore_run(run_id, output_name, state.config)
-    saved_name, saved_rel = _write_download(state, output_name, artifact.content)
+    saved_name, saved_rel = _write_output(state, output_name, artifact.content)
     preview = None
     if str(meta.get("file_type") or "excel") not in {"word", "pdf"}:
         preview = _preview_xlsx_bytes(artifact.content, limit=5)
@@ -1084,7 +1102,6 @@ def processed_inspect(
         reverse=True,
     )
     file_id = secrets.token_urlsafe(12)
-    upload_path = _save_upload_copy(state, data, base)
     _remember_upload(
         state,
         file_id,
@@ -1092,13 +1109,11 @@ def processed_inspect(
             "kind": "processed",
             "data": data,
             "filename": base,
-            "upload_path": upload_path,
         },
     )
     return {
         "file_id": file_id,
         "filename": base,
-        "upload_path": upload_path,
         "tokens_found": len(tokens),
         "runs": runs,
         "output_name": svc.default_restore_name(base),
@@ -1121,7 +1136,7 @@ def processed_restore(state: DesktopState, payload: dict[str, Any]) -> dict[str,
     result = svc.restore_processed_workbook(
         upload["data"], str(upload["filename"]), run_id, output_name, state.config
     )
-    saved_name, saved_rel = _write_download(state, output_name, result.content)
+    saved_name, saved_rel = _write_output(state, output_name, result.content)
     return {
         "kind": "restored",
         "result_id": result.result_id,
@@ -1159,7 +1174,12 @@ def policy_payload(state: DesktopState) -> dict[str, Any]:
     }
 
 
-MASK_RESTORE_EVENTS = ("gui_mask", "gui_restore", "gui_restore_processed")
+MASK_RESTORE_EVENTS = (
+    "gui_mask",
+    "gui_restore",
+    "gui_restore_processed",
+    "sandbox_export",
+)
 
 
 def audit_payload(state: DesktopState, limit: int = 500) -> dict[str, Any]:
@@ -1193,6 +1213,10 @@ def update_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
             raise svc.GuiError(str(exc)) from exc
     if payload.get("close_behavior") in {"background", "quit"}:
         settings["close_behavior"] = payload["close_behavior"]
+    if "approval_mode" in payload:
+        settings["approval_mode"] = desktop_settings._normalise_approval_mode(
+            payload.get("approval_mode")
+        )
     ui_patch = payload.get("ui")
     if isinstance(ui_patch, dict):
         ui = dict(settings.get("ui") or {})
@@ -1331,7 +1355,7 @@ def _agent_cfg(state: DesktopState, mode: str) -> dict[str, Any]:
     cfg = copy.deepcopy(state.config)
     cfg.setdefault("llm", {})["mode"] = mode
     cfg["audit"] = dict(cfg.get("audit") or {})
-    cfg["audit"]["log_file"] = str(state.layout["root"] / "audit.jsonl")
+    cfg["audit"]["log_file"] = str(state.layout["audit_log"])
     return cfg
 
 
@@ -1714,9 +1738,10 @@ def _agent_run_offline_mock(
             states,
             svc.default_output_name(filename),
         )
-        masked_name, masked_rel = _write_download(
+        masked_name, masked_rel = _write_output(
             state, masked_artifact.output_name, masked_artifact.content
         )
+        svc.bind_run_output(masked_artifact.run_id, masked_rel, state.layout["root"])
         masked_payload = {
             "run_id": masked_artifact.run_id,
             "output_name": masked_name,
@@ -2069,6 +2094,8 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
                 oc_sid,
                 timeout=timeout,
                 checkpoint=desktop_jobs.checkpoint,
+                on_progress=desktop_jobs.set_stage,
+                prompt_message_id=prompt_id,
             )
             messages = bridge.fetch_messages(base, password, oc_sid)
             turn = bridge.extract_turn(messages, prompt_message_id=prompt_id)
@@ -2088,7 +2115,12 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         raise svc.GuiError("OpenCode agent 未返回结果。")
 
     answer = agent_datasets.restore_text(dataset_ids, str(turn.get("answer") or ""))
+    persistent_map: dict[str, str] | None = None
+    if "⟦T:" in answer:
+        persistent_map = svc.persistent_token_map()
+        answer = svc.restore_text_with_runs(answer, persistent_map)
     tools = list(turn.get("tools") or [])
+    trace = list(turn.get("trace") or [])
     if datasets:
         analysis_payload = agent_datasets.build_analysis_payload(
             dataset_ids,
@@ -2107,6 +2139,10 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             "result_preview": None,
             "errors": list(harness_warnings),
         }
+    if "⟦T:" in json.dumps(analysis_payload, ensure_ascii=False, default=str):
+        if persistent_map is None:
+            persistent_map = svc.persistent_token_map()
+        analysis_payload = _restore_json_tokens(analysis_payload, persistent_map)
 
     masked_payload: dict[str, Any] | None = None
     if bool(payload.get("mask_first")) and first_xlsx is not None:
@@ -2123,9 +2159,10 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             states,
             svc.default_output_name(filename),
         )
-        masked_name, masked_rel = _write_download(
+        masked_name, masked_rel = _write_output(
             state, masked_artifact.output_name, masked_artifact.content
         )
+        svc.bind_run_output(masked_artifact.run_id, masked_rel, state.layout["root"])
         masked_payload = {
             "run_id": masked_artifact.run_id,
             "output_name": masked_name,
@@ -2199,6 +2236,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             "question": question,
             "harness": harness_snap,
             "tools": tools,
+            "trace": trace,
         }
     else:
         assistant_message = {
@@ -2214,6 +2252,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             "question": question,
             "harness": harness_snap,
             "tools": tools,
+            "trace": trace,
         }
     assistant_message["id"] = desktop_sessions.new_message_id()
     assistant_message["role"] = "assistant"
@@ -2243,6 +2282,150 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     }
 
 
+def _tool_needs_approval(short: str, arguments: dict[str, Any], mode: str) -> bool:
+    """Decide whether an MCP tool call needs explicit user approval."""
+    mode = desktop_settings._normalise_approval_mode(mode)
+    if mode == "full":
+        return False
+    side_effect_tools = {"sandbox_write", "sandbox_bash", "sandbox_export"}
+    if short not in side_effect_tools:
+        return False
+    if mode == "ask":
+        return True
+    # auto (recommended): isolated sandbox calls are auto-approved; only a
+    # workspace export that may overwrite an existing file needs confirmation.
+    if short == "sandbox_export":
+        return bool(arguments.get("overwrite"))
+    return False
+
+
+def _approval_preview(short: str, arguments: dict[str, Any]) -> tuple[str, str]:
+    if short == "sandbox_bash":
+        command = str(arguments.get("command") or "").strip()
+        snippet = " ".join(command.split())
+        if len(snippet) > 200:
+            snippet = snippet[:200] + "…"
+        return ("在沙盒中执行 shell 命令", snippet)
+    if short == "sandbox_write":
+        path = str(arguments.get("path") or "")
+        content = str(arguments.get("content") or "")
+        return ("写入沙盒工作区文件", f"{path}（{len(content.encode('utf-8'))} 字节）")
+    if short == "sandbox_export":
+        path = str(arguments.get("path") or "")
+        name = str(arguments.get("name") or "")
+        target = name or path.rsplit("/", 1)[-1]
+        action = "覆盖导出到工作区" if arguments.get("overwrite") else "导出到工作区"
+        return (f"{action}：{target}", f"沙盒来源：{path}")
+    return (short, "")
+
+
+def _restore_export_bytes(
+    state: DesktopState,
+    session_id: str,
+    payload: bytes,
+    suffix: str,
+    stats: dict[str, int],
+) -> bytes:
+    """Best-effort local restore before exporting sandbox artifacts.
+
+    Agent-generated tables often still contain session-level ``⟦T:...⟧``
+    tokens (and those may wrap tokens from an earlier persistent masking run).
+    Restore them through the session dataset maskers, then any persistent run
+    vaults, so exported files are readable without a manual restore step.
+    Numeric scaling is left as-is (derived tables have no reliable inverse
+    unless the original schema/aggregation is known).
+    """
+    from mgiaudit import agent_datasets
+    from mgiaudit.masker import TOKEN_RE
+    from mgiaudit.vault_tool import token_map
+
+    dataset_ids = agent_datasets.dataset_ids_for_session(session_id)
+    persistent_map: dict[str, str] | None = None
+
+    def restore_text(text: str) -> str:
+        nonlocal persistent_map
+        original = text
+        restored = (
+            agent_datasets.restore_text(dataset_ids, text) if dataset_ids else text
+        )
+        if "⟦T:" in restored:
+            if persistent_map is None:
+                persistent_map = {}
+                for record in svc.list_runs():
+                    try:
+                        _meta, vault = svc._load_run_vault(record.run_id)
+                        persistent_map.update(token_map(vault))
+                    except Exception:  # noqa: BLE001 - skip damaged runs
+                        continue
+
+            def _repl(match: re.Match[str]) -> str:
+                token = match.group(0)
+                value = persistent_map.get(token)
+                if value is None:
+                    return token
+                stats["tokens"] = stats.get("tokens", 0) + 1
+                return value
+
+            restored = TOKEN_RE.sub(_repl, restored)
+        if restored != original:
+            stats["cells"] = stats.get("cells", 0) + 1
+        return restored
+
+    suffix = suffix.lower()
+    if suffix == ".xlsx":
+        try:
+            from openpyxl import load_workbook
+
+            workbook = load_workbook(io.BytesIO(payload))
+            changed = False
+            try:
+                for sheet in workbook.worksheets:
+                    for row in sheet.iter_rows():
+                        for cell in row:
+                            value = cell.value
+                            if isinstance(value, str) and "⟦T:" in value:
+                                restored = restore_text(value)
+                                if restored != value:
+                                    cell.value = restored
+                                    changed = True
+                if not changed:
+                    return payload
+                out = io.BytesIO()
+                workbook.save(out)
+                return out.getvalue()
+            finally:
+                workbook.close()
+        except Exception:  # noqa: BLE001 - leave original bytes on failure
+            return payload
+    if suffix in {
+        ".txt",
+        ".md",
+        ".csv",
+        ".json",
+        ".jsonl",
+        ".yaml",
+        ".yml",
+        ".py",
+        ".tsv",
+    }:
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            return payload
+        return restore_text(text).encode("utf-8")
+    return payload
+
+
+def _restore_json_tokens(value: Any, mapping: dict[str, str]) -> Any:
+    if isinstance(value, str):
+        return svc.restore_text_with_runs(value, mapping)
+    if isinstance(value, list):
+        return [_restore_json_tokens(item, mapping) for item in value]
+    if isinstance(value, dict):
+        return {key: _restore_json_tokens(item, mapping) for key, item in value.items()}
+    return value
+
+
 def mcp_tool_call(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     """Dispatch one MCP tool call from the OpenCode sidecar (local loopback)."""
     from mgiaudit import agent_datasets, agent_sandbox
@@ -2253,6 +2436,27 @@ def mcp_tool_call(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any
     arguments = arguments if isinstance(arguments, dict) else {}
     session_id = str(payload.get("session_id") or "").strip() or None
     try:
+        settings = state.settings if state is not None else {}
+        approval_mode = str((settings or {}).get("approval_mode") or "auto")
+        if _tool_needs_approval(short, arguments, approval_mode):
+            summary, detail = _approval_preview(short, arguments)
+            decision = desktop_approvals.request(
+                session_id or "", short, summary, detail
+            )
+            if decision != "approve":
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "用户未批准该操作（审批被拒绝或超时），工具调用未执行。"
+                                if decision == "deny"
+                                else "等待用户审批超时，工具调用未执行。"
+                            ),
+                        }
+                    ],
+                    "isError": True,
+                }
         if short == "list_datasets":
             result: Any = agent_datasets.list_datasets(session_id)
         elif short == "inspect_dataset":
@@ -2301,6 +2505,43 @@ def mcp_tool_call(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any
                     arguments.get("timeout") or agent_sandbox.DEFAULT_BASH_TIMEOUT
                 ),
             )
+        elif short == "sandbox_export":
+            raw_name = arguments.get("name")
+            source_rel = str(arguments.get("path") or "")
+            suffix = Path(source_rel).suffix
+            restore_stats: dict[str, int] = {"cells": 0, "tokens": 0}
+
+            def _transform(raw: bytes) -> bytes:
+                if state is None:
+                    return raw
+                return _restore_export_bytes(
+                    state, session_id or "", raw, suffix, restore_stats
+                )
+
+            result = agent_sandbox.export_to_workspace(
+                session_id or "",
+                state.layout["root"],
+                source_rel,
+                name=None if raw_name in (None, "") else str(raw_name),
+                overwrite=bool(arguments.get("overwrite")),
+                transform=_transform,
+            )
+            result["restored_cells"] = int(restore_stats.get("cells", 0))
+            result["restored_tokens"] = int(restore_stats.get("tokens", 0))
+            try:
+                svc.record_gui_audit(
+                    state.config,
+                    "sandbox_export",
+                    session=session_id or "",
+                    source_path=result.get("source_path"),
+                    output_name=result.get("name"),
+                    bytes=result.get("size"),
+                    overwritten=result.get("overwritten"),
+                    restored_cells=result.get("restored_cells"),
+                    restored_tokens=result.get("restored_tokens"),
+                )
+            except Exception:  # noqa: BLE001 - audit failure never blocks export
+                pass
         else:
             return {
                 "content": [{"type": "text", "text": f"未知 mgiaudit 工具：{name}"}],
@@ -2352,6 +2593,10 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
+        origin = self.headers.get("Origin", "").strip()
+        if origin and self._wps_token_ok():
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
         for key, value in (extra_headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -2365,6 +2610,20 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
 
     def _error(self, status: int, message: str) -> None:
         self._json(status, {"error": message})
+
+    def _wps_token_ok(self) -> bool:
+        expected = getattr(self.server.desktop_state, "wps_token", "")
+        provided = self.headers.get("X-MGI-WPS-Token", "")
+        return bool(expected and provided and secrets.compare_digest(expected, provided))
+
+    def _reject_cross_origin(self) -> bool:
+        # Native desktop clients send no Origin; WPS add-in pages are file://
+        # origins and must carry the daemon's per-run token on every request.
+        origin = self.headers.get("Origin", "").strip()
+        if origin and not self._wps_token_ok():
+            self._error(403, "跨域请求被拒绝：缺少有效的 WPS 访问令牌。")
+            return True
+        return False
 
     def _content_length(self, limit: int) -> int:
         raw = self.headers.get("Content-Length")
@@ -2421,8 +2680,33 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             "Content-Type": content_type,
         }
 
-    # -- GET --------------------------------------------------------------
+    # -- OPTIONS / GET / PUT / POST --------------------------------------
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        origin = self.headers.get("Origin", "").strip()
+        if not origin:
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Vary", "Origin")
+        self.send_header(
+            "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS"
+        )
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, X-Filename, X-MGI-WPS-Token, X-Job-Id",
+        )
+        self.send_header("Access-Control-Max-Age", "600")
+        if self.headers.get("Access-Control-Request-Private-Network") == "true":
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self) -> None:  # noqa: N802
+        if self._reject_cross_origin():
+            return
         try:
             parsed = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(parsed.path)
@@ -2444,6 +2728,30 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/job/status":
                 jid = (query.get("job_id") or [""])[0]
                 self._json(200, desktop_jobs.status(jid))
+                return
+            if path == "/api/approvals/pending":
+                sid = (query.get("session_id") or [""])[0]
+                self._json(200, {"pending": desktop_approvals.pending(sid or None)})
+                return
+            if path == "/api/llm/models":
+                from mgiaudit.llm_client import LLMError, list_models
+
+                llm = dict((state.settings or {}).get("llm") or {})
+                if bool(llm.get("mock")):
+                    self._json(
+                        200,
+                        {"ok": False, "models": [], "message": "当前为 Mock 模式。"},
+                    )
+                    return
+                try:
+                    models = list_models(
+                        str(llm.get("base_url") or ""),
+                        str(llm.get("api_key") or ""),
+                    )
+                except LLMError as exc:
+                    self._json(200, {"ok": False, "models": [], "message": str(exc)})
+                    return
+                self._json(200, {"ok": True, "models": models})
                 return
             if path == "/api/bootstrap":
                 self._json(200, bootstrap_payload(state))
@@ -2567,8 +2875,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._error(500, f"服务内部错误：{type(exc).__name__}: {exc}")
 
-    # -- PUT --------------------------------------------------------------
     def do_PUT(self) -> None:  # noqa: N802
+        if self._reject_cross_origin():
+            return
         try:
             path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
             state = self.server.desktop_state
@@ -2609,8 +2918,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._error(500, f"服务内部错误：{type(exc).__name__}: {exc}")
 
-    # -- POST -------------------------------------------------------------
     def do_POST(self) -> None:  # noqa: N802
+        if self._reject_cross_origin():
+            return
         try:
             parsed = urllib.parse.urlsplit(self.path)
             path = urllib.parse.unquote(parsed.path)
@@ -2625,6 +2935,14 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                         str(payload.get("action") or ""),
                     ),
                 )
+                return
+            if path == "/api/approvals/resolve":
+                payload = self._read_json()
+                resolved = desktop_approvals.resolve(
+                    str(payload.get("id") or ""),
+                    str(payload.get("decision") or ""),
+                )
+                self._json(200, {"ok": resolved})
                 return
             if path == "/api/inspect":
                 data = self._read_body(MAX_UPLOAD_BYTES)
@@ -2855,7 +3173,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 base = Path(filename.replace("\\", "/")).name
                 if not base:
                     raise svc.GuiError("缺少文件名。")
-                rel = _save_upload_copy(state, data, base)
+                rel = _import_workspace_file(state, data, base)
                 self._json(
                     200,
                     {
@@ -2881,6 +3199,7 @@ def create_server(
     config_path: str | Path | None = None,
 ) -> tuple[DesktopHTTPServer, DesktopState]:
     state = load_desktop_state(config_path)
+    state.wps_token = secrets.token_urlsafe(32)
     server = DesktopHTTPServer((host, int(port)), state)
     return server, state
 
@@ -2994,6 +3313,7 @@ def run_serve(config_path: str | None, host: str, port: int) -> int:
         "port": actual_port,
         "started_at": datetime.now().isoformat(timespec="seconds"),
         "config_path": str(Path(config_path).resolve()) if config_path else None,
+        "wps_token": state.wps_token,
     }
     state.daemon_info = daemon_info
     desktop_settings.write_daemon_state(daemon_info)

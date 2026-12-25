@@ -14,6 +14,7 @@ use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -59,7 +60,7 @@ impl Page {
                 Page::Task => ("新建对话", "New"),
                 Page::Mask => ("数据脱敏", "Mask"),
                 Page::Restore => ("数据还原", "Restore"),
-                Page::Files => ("文件与下载", "Files"),
+                Page::Files => ("文件", "Files"),
                 Page::Settings => ("设置", "Settings"),
             }
         }
@@ -169,6 +170,8 @@ struct ActiveJob {
     label: String,
     started: Instant,
     paused: bool,
+    stage: String,
+    stop: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -217,7 +220,12 @@ struct State {
     current_session_id: Option<String>,
     archived_sessions_open: bool,
     session_messages: Vec<Value>,
-    task_mask_first: bool,
+    model_menu_open: bool,
+    model_query: TextEdit,
+    model_options: Vec<String>,
+    model_options_loading: bool,
+    approval_menu_open: bool,
+    pending_approval: Option<Value>,
     settings_section: SettingsSection,
     excel: Option<Value>,
     excel_states: Value,
@@ -242,7 +250,6 @@ struct State {
     picker: Option<PickerState>,
     picker_direct_workspace: bool,
     recent_dir: PathBuf,
-    pipeline_modal: bool,
     help_modal: bool,
     harness_preview_open: bool,
     harness_preview_text: String,
@@ -336,7 +343,12 @@ impl State {
             current_session_id: None,
             archived_sessions_open: false,
             session_messages: Vec::new(),
-            task_mask_first: false,
+            model_menu_open: false,
+            model_query: TextEdit::default(),
+            model_options: Vec::new(),
+            model_options_loading: false,
+            approval_menu_open: false,
+            pending_approval: None,
             settings_section: SettingsSection::Appearance,
             excel: None,
             excel_states: json!({}),
@@ -361,7 +373,6 @@ impl State {
             picker: None,
             picker_direct_workspace: false,
             recent_dir: default_picker_dir(),
-            pipeline_modal: false,
             help_modal: false,
             harness_preview_open: false,
             harness_preview_text: String::new(),
@@ -512,6 +523,7 @@ impl State {
         self.job_seq = self.job_seq.wrapping_add(1);
         let seq = self.job_seq;
         let job_id = format!("{}-{}", std::process::id(), seq);
+        let stop = Arc::new(AtomicBool::new(false));
         self.busy = true;
         self.busy_msg = msg.to_owned();
         self.error = None;
@@ -521,6 +533,8 @@ impl State {
                 label: msg.to_owned(),
                 started: Instant::now(),
                 paused: false,
+                stage: String::new(),
+                stop: stop.clone(),
             });
             self.job_elapsed = "0.0 秒".to_owned();
         } else {
@@ -528,14 +542,82 @@ impl State {
         }
         let base = self.base_url.clone();
         let handle = self.handle.clone();
+        if show_progress {
+            let probe_base = base.clone();
+            let probe_job = job_id.clone();
+            let probe_handle = handle.clone();
+            let probe_stop = stop.clone();
+            std::thread::spawn(move || {
+                while !probe_stop.load(Ordering::Relaxed) {
+                    let path = format!(
+                        "/api/job/status?job_id={}",
+                        encode_component(&probe_job)
+                    );
+                    match get_json(&probe_base, &path) {
+                        Ok(value) => {
+                            if !value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                                break;
+                            }
+                            let stage = value
+                                .pointer("/job/stage")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            let job_key = probe_job.clone();
+                            probe_handle.update(move |s: &mut State, tx: &mut Tx| {
+                                if s.job_seq != seq {
+                                    return;
+                                }
+                                if let Some(job) = s.active_job.as_mut()
+                                    && job.id == job_key
+                                    && job.stage != stage
+                                {
+                                    job.stage = stage;
+                                    tx.instant();
+                                }
+                            });
+                        }
+                        Err(_) => {}
+                    }
+                    let approval = get_json(&probe_base, "/api/approvals/pending")
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("pending")
+                                .and_then(Value::as_array)
+                                .and_then(|items| items.first().cloned())
+                        });
+                    let approval_handle = probe_handle.clone();
+                    approval_handle.update(move |s: &mut State, tx: &mut Tx| {
+                        if s.job_seq != seq {
+                            return;
+                        }
+                        if s.pending_approval != approval {
+                            s.pending_approval = approval;
+                            tx.instant();
+                        }
+                    });
+                    for _ in 0..7 {
+                        if probe_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+            });
+        }
+        let job_thread_id = job_id.clone();
+        let stop_done = stop.clone();
         std::thread::spawn(move || {
-            let res = with_job_id(job_id, move || job(base));
+            let res = with_job_id(job_thread_id, move || job(base));
             handle.update(move |s: &mut State, tx: &mut Tx| {
+                stop_done.store(true, Ordering::Relaxed);
                 if s.job_seq != seq {
                     return;
                 }
                 s.busy = false;
                 s.busy_msg.clear();
+                s.pending_approval = None;
                 if show_progress {
                     s.active_job = None;
                     s.job_elapsed.clear();
@@ -574,10 +656,12 @@ impl State {
         let Some(job) = self.active_job.take() else {
             return;
         };
+        job.stop.store(true, Ordering::Relaxed);
         self.job_seq = self.job_seq.wrapping_add(1);
         self.busy = false;
         self.busy_msg.clear();
         self.job_elapsed.clear();
+        self.pending_approval = None;
         self.notice = Some("已取消当前任务。".into());
         send_job_control_async(self.base_url.clone(), job.id, "cancel", 20);
         tx.instant();
@@ -959,7 +1043,6 @@ impl State {
         let prompt = QueuedPrompt {
             question,
             files: self.task_files.clone(),
-            mask_first: self.task_mask_first,
             session_id: self.current_session_id.clone(),
         };
         if self.task_phase == RunPhase::Stopping {
@@ -1010,17 +1093,14 @@ impl State {
         let session_id = prompt.session_id.clone();
         let paths: Vec<String> = prompt.files.iter().map(|(path, _)| path.clone()).collect();
         let has_files = !paths.is_empty();
-        let mask_first = prompt.mask_first;
         let payload = json!({
             "paths": paths,
             "question": prompt.question,
-            "mask_first": mask_first,
             "session_id": session_id,
         });
         self.task_history.add(&prompt.question);
         self.task_question.replace_text("");
         self.task_files.clear();
-        self.task_mask_first = mask_first;
         self.task_popup_index = 0;
         self.task_popup_dismissed.clear();
         self.task_history.reset();
@@ -1045,11 +1125,6 @@ impl State {
         self.task_pending = Some(prompt);
         let busy_msg = if !has_files {
             tr("正在生成回答…", "Generating answer…")
-        } else if mask_first {
-            tr(
-                "正在先脱敏，再基于脱敏数据回答…",
-                "Masking first, then answering from masked data…",
-            )
         } else {
             tr(
                 "正在基于当前文件回答…",
@@ -1138,7 +1213,6 @@ impl State {
             {
                 self.task_question.replace_text(&prompt.question);
                 self.task_files = prompt.files;
-                self.task_mask_first = prompt.mask_first;
             }
         }
         self.error = Some(err);
@@ -1157,12 +1231,14 @@ impl State {
         }
         self.task_phase = RunPhase::Stopping;
         if let Some(job) = self.active_job.take() {
+            job.stop.store(true, Ordering::Relaxed);
             send_job_control_async(self.base_url.clone(), job.id, "cancel", 20);
         }
         self.job_seq = self.job_seq.wrapping_add(1);
         self.busy = false;
         self.busy_msg.clear();
         self.job_elapsed.clear();
+        self.pending_approval = None;
         self.task_phase = RunPhase::Idle;
         if self
             .session_messages
@@ -1183,7 +1259,6 @@ impl State {
             {
                 self.task_question.replace_text(&prompt.question);
                 self.task_files = prompt.files;
-                self.task_mask_first = prompt.mask_first;
             }
         }
         let restored = ui_restore_failed_draft();
@@ -1741,8 +1816,140 @@ impl State {
         tx.instant();
     }
 
-    fn close_pipeline_modal(&mut self, tx: &mut Tx) {
-        self.pipeline_modal = false;
+    fn toggle_model_menu(&mut self, tx: &mut Tx) {
+        let opening = !self.model_menu_open;
+        self.approval_menu_open = false;
+        self.app_menu_open = false;
+        self.palette_open = false;
+        self.model_menu_open = opening;
+        if opening {
+            self.model_query.replace_text("");
+            let current = self.settings["llm"]["model"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let mut options: Vec<String> = Vec::new();
+            if !current.is_empty() {
+                options.push(current);
+            }
+            self.model_options = options;
+            self.model_options_loading = true;
+            let base = self.base_url.clone();
+            let handle = self.handle.clone();
+            std::thread::spawn(move || {
+                let result = get_json(&base, "/api/llm/models");
+                handle.update(move |s: &mut State, tx: &mut Tx| {
+                    s.model_options_loading = false;
+                    if let Ok(value) = result
+                        && value.get("ok").and_then(Value::as_bool).unwrap_or(false)
+                    {
+                        if let Some(items) = value.get("models").and_then(Value::as_array) {
+                            let mut models: Vec<String> = items
+                                .iter()
+                                .filter_map(|item| item.as_str().map(str::to_owned))
+                                .collect();
+                            let current = s.settings["llm"]["model"]
+                                .as_str()
+                                .unwrap_or("")
+                                .trim()
+                                .to_owned();
+                            if !current.is_empty()
+                                && !models.iter().any(|model| model == &current)
+                            {
+                                models.insert(0, current);
+                            }
+                            if !models.is_empty() {
+                                s.model_options = models;
+                            }
+                        }
+                    }
+                    tx.instant();
+                });
+            });
+        }
+        tx.instant();
+    }
+
+    fn toggle_approval_menu(&mut self, tx: &mut Tx) {
+        let opening = !self.approval_menu_open;
+        self.model_menu_open = false;
+        self.app_menu_open = false;
+        self.palette_open = false;
+        self.approval_menu_open = opening;
+        tx.instant();
+    }
+
+    fn select_llm_model(&mut self, model: String) {
+        let model = model.trim().to_owned();
+        if model.is_empty() {
+            return;
+        }
+        self.model_menu_open = false;
+        let payload = json!({"llm": {"model": model.clone()}});
+        self.spawn_job_with(
+            "正在切换模型…",
+            false,
+            move |base| put_json(&base, "/api/settings", &payload),
+            move |s, value| {
+                s.settings = value["settings"].clone();
+                s.api_model.replace_text(&model);
+            },
+        );
+    }
+
+    fn select_reasoning_effort(&mut self, effort: String) {
+        let normalized = match effort.as_str() {
+            "minimal" | "low" | "medium" | "high" => effort.clone(),
+            _ => String::new(),
+        };
+        let payload = json!({"llm": {"reasoning_effort": normalized.clone()}});
+        self.spawn_job_with(
+            "正在更新思考强度…",
+            false,
+            move |base| put_json(&base, "/api/settings", &payload),
+            move |s, value| {
+                s.settings = value["settings"].clone();
+                s.api_reasoning_effort = normalized.clone();
+            },
+        );
+    }
+
+    fn select_approval_mode(&mut self, mode: &str) {
+        let normalized = match mode {
+            "ask" => "ask",
+            "full" => "full",
+            _ => "auto",
+        };
+        self.approval_menu_open = false;
+        let payload = json!({"approval_mode": normalized});
+        self.spawn_job_with(
+            "正在更新审批模式…",
+            false,
+            move |base| put_json(&base, "/api/settings", &payload),
+            |s, value| {
+                s.settings = value["settings"].clone();
+            },
+        );
+    }
+
+    fn resolve_approval(&mut self, approve: bool, tx: &mut Tx) {
+        let Some(pending) = self.pending_approval.take() else {
+            return;
+        };
+        let id = pending
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !id.is_empty() {
+            let base = self.base_url.clone();
+            let decision = if approve { "approve" } else { "deny" };
+            std::thread::spawn(move || {
+                let payload = json!({"id": id, "decision": decision});
+                let _ = post_json(&base, "/api/approvals/resolve", &payload);
+            });
+        }
         tx.instant();
     }
 
@@ -2509,52 +2716,6 @@ fn default_workspace_dir() -> PathBuf {
     }
 }
 
-fn windows_special_dirs() -> Vec<(&'static str, PathBuf)> {
-    let mut out = Vec::new();
-    if let Some(user) = windows_user_dir() {
-        for (label, name) in [
-            ("下载", "Downloads"),
-            ("桌面", "Desktop"),
-            ("文档", "Documents"),
-        ] {
-            let path = user.join(name);
-            if path.is_dir() {
-                out.push((label, path));
-            }
-        }
-        if let Some(onedrive) = std::fs::read_dir(&user)
-            .ok()
-            .and_then(|entries| {
-                entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .find(|p| {
-                        p.is_dir()
-                            && p.file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.to_ascii_lowercase().starts_with("onedrive"))
-                            && p.join("Desktop").is_dir()
-                    })
-            })
-        {
-            for (label, name) in [
-                ("OneDrive 下载", "Downloads"),
-                ("OneDrive 桌面", "Desktop"),
-                ("OneDrive 文档", "Documents"),
-            ] {
-                let path = onedrive.join(name);
-                if path.is_dir() {
-                    out.push((label, path));
-                }
-            }
-        }
-        if !out.iter().any(|(_, p)| p == &user) {
-            out.push(("Windows 主目录", user));
-        }
-    }
-    out
-}
-
 fn drive_shortcut_label(letter: char) -> String {
     if ui_language_en() {
         format!("{letter} drive")
@@ -2742,7 +2903,7 @@ fn read_picker_entries(dir: &Path, purpose: PickerPurpose) -> Result<Vec<PickerE
 const TASK_COMMANDS: &[(&str, &str)] = &[
     ("/mask", "打开脱敏页，选择 Excel / Word / PDF"),
     ("/restore", "打开还原页，从本机 vault 还原"),
-    ("/analyze", "用当前模型基于文件回答问题（可切换为先脱敏再回答）"),
+    ("/analyze", "用当前模型基于文件回答问题"),
     ("/files", "打开下载页，查看生成文件"),
     ("/policy", "打开脱敏页调整逐列策略"),
     ("/audit", "打开设置中的脱敏与还原日志"),
@@ -2761,8 +2922,8 @@ fn task_command_desc(cmd: &'static str) -> &'static str {
         "/mask" => tr("打开脱敏页，选择 Excel / Word / PDF", "Open Mask to choose Excel / Word / PDF"),
         "/restore" => tr("打开还原页，从本机 vault 还原", "Open Restore to restore from the local vault"),
         "/analyze" => tr(
-            "用当前模型基于文件回答问题（可切换为先脱敏再回答）",
-            "Answer from the current file (optionally mask first)",
+            "用当前模型基于文件回答问题",
+            "Answer from the current file",
         ),
         "/files" => tr("打开下载页，查看生成文件", "Open Downloads to view generated files"),
         "/policy" => tr("打开脱敏页调整逐列策略", "Open Mask to adjust per-column policy"),
@@ -2932,44 +3093,8 @@ fn task_suggestions(s: &State, trigger: &TaskTrigger) -> Vec<SuggestionItem> {
         }
         TaskTriggerKind::Files => {
             let query = trigger.query.as_str();
-            let per_root = if query.is_empty() { 4 } else { 4 };
-            let mut seen: Vec<PathBuf> = Vec::new();
-            let mut roots: Vec<(String, PathBuf)> = Vec::new();
-            if s.recent_dir.is_dir() && picker_dir_allowed(&s.recent_dir) {
-                roots.push((format!("当前目录 {}", windows_display_path(&s.recent_dir)), s.recent_dir.clone()));
-            }
-            for (label, path) in windows_special_dirs() {
-                if path == s.recent_dir || roots.iter().any(|(_, p)| p == &path) {
-                    continue;
-                }
-                roots.push((format!("Windows {label}"), path));
-            }
-            for (source, dir) in roots {
-                for (name, path, size) in list_local_suggestions(&dir, query, per_root) {
-                    if seen.contains(&path) {
-                        continue;
-                    }
-                    seen.push(path.clone());
-                    out.push(SuggestionItem {
-                        key: format!("suggest-file-{}", out.len()),
-                        title: name.clone(),
-                        detail: format!("{source} · {}", format_file_size(size)),
-                        is_command: false,
-                        action: SuggestionAction::AttachFile {
-                            path,
-                            name,
-                            workspace_rel: None,
-                        },
-                    });
-                    if out.len() >= 6 {
-                        break;
-                    }
-                }
-                if out.len() >= 6 {
-                    break;
-                }
-            }
-            // 其次列出工作区中的已有文件，方便直接 @ 引用上传/下载结果
+            // 仅列出当前工作目录（本地工作区根目录）中的文件，不扫描 Windows
+            // 下载 / 桌面 / 文档等其它目录。
             let workspace_root = s.settings["workspace"]["root"]
                 .as_str()
                 .map(PathBuf::from)
@@ -2979,42 +3104,23 @@ fn task_suggestions(s: &State, trigger: &TaskTrigger) -> Vec<SuggestionItem> {
                         .map(PathBuf::from)
                 })
                 .unwrap_or_else(default_workspace_dir);
-            if picker_dir_allowed(&workspace_root) {
-                for item in &s.files {
-                    if out.len() >= 8 {
-                        break;
-                    }
-                    let name = as_str(item, "name");
-                    let rel = as_str(item, "path");
-                    if name.is_empty() || rel.is_empty() {
-                        continue;
-                    }
-                    let path = workspace_root.join(&rel);
-                    if !is_suggestion_file(&path) {
-                        continue;
-                    }
-                    if !query.is_empty()
-                        && !name.to_lowercase().contains(query)
-                        && !rel.to_lowercase().contains(query)
-                    {
-                        continue;
-                    }
-                    if seen.contains(&path) {
-                        continue;
-                    }
-                    seen.push(path.clone());
-                    out.push(SuggestionItem {
-                        key: format!("suggest-workspace-{}", out.len()),
-                        title: name.clone(),
-                        detail: format!("工作区 · {rel}"),
-                        is_command: false,
-                        action: SuggestionAction::AttachFile {
-                            path,
-                            name,
-                            workspace_rel: Some(rel),
-                        },
-                    });
-                }
+            for (name, path, size) in list_local_suggestions(&workspace_root, query, 8) {
+                let rel = name.clone();
+                out.push(SuggestionItem {
+                    key: format!("suggest-file-{}", out.len()),
+                    title: name.clone(),
+                    detail: format!(
+                        "{} · {}",
+                        tr("当前工作目录", "Working directory"),
+                        format_file_size(size)
+                    ),
+                    is_command: false,
+                    action: SuggestionAction::AttachFile {
+                        path,
+                        name,
+                        workspace_rel: Some(rel),
+                    },
+                });
             }
         }
     }
@@ -4380,154 +4486,8 @@ fn top_action(
         .no_window_drag()
 }
 
-fn tab_badge_label(page: Page) -> &'static str {
-    match page {
-        Page::Task => "M",
-        Page::Mask => tr("脱", "D"),
-        Page::Restore => tr("还", "R"),
-        Page::Files => tr("文", "F"),
-        Page::Settings => tr("设", "S"),
-    }
-}
-
-fn top_tab(
-    key: impl Into<String>,
-    page: Page,
-    title: String,
-    active: bool,
-    running: bool,
-    o: Pal,
-) -> El {
-    let badge = tab_badge_label(page);
-    let mut tab = row()
-        .key(key.into())
-        .role("tab")
-        .label(title.clone())
-        .focusable(true)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .no_window_drag()
-        .h(30.0)
-        .max_w(210.0)
-        .min_w(58.0)
-        .px(7.0)
-        .gap(7.0)
-        .center_y()
-        .radius(8.0)
-        .fill(if active { o.surface } else { Color::TRANSPARENT })
-        .border(1.0, if active { o.border_weak } else { Color::TRANSPARENT })
-        .hover_fill(if active { o.surface } else { o.hover })
-        .press_fill(o.layer2)
-        .hover_group()
-        .on_press(move |s: &mut State, tx: &mut Tx| s.open_top_page(page, tx))
-        .child(
-            row()
-                .size(18.0, 18.0)
-                .center()
-                .radius(5.0)
-                .fill(if active { o.accent } else { o.layer2 })
-                .child(
-                    text(badge)
-                        .font(ui_style(10.0, 650.0, 12.0, false))
-                        .color(if active { o.accent_ink } else { o.muted }),
-                ),
-        )
-        .child(
-            text(title)
-                .font(f_label())
-                .color(if active { o.text } else { o.muted })
-                .group_color(o.text)
-                .truncate(),
-        );
-    if running {
-        tab = tab.child(
-            row()
-                .size(7.0, 7.0)
-                .radius(3.5)
-                .fill(o.success)
-                .a11y_hidden(),
-        );
-    }
-    tab
-}
-
 fn topbar(s: &State, o: Pal, maximized: bool) -> El {
     let max_icon = if maximized { &WIN_RESTORE } else { &WIN_MAX };
-    let task_title = s
-        .current_session_id
-        .as_deref()
-        .and_then(|id| {
-            s.sessions
-                .iter()
-                .find(|item| as_str(item, "id") == id)
-                .map(|item| as_str(item, "title"))
-        })
-        .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| tr("新建对话", "New chat").to_owned());
-    let mut tabs = row()
-        .h_full()
-        .min_w(0.0)
-        .grow(1.0)
-        .gap(3.0)
-        .center_y()
-        .px(4.0)
-        .no_window_drag()
-        .child(top_tab(
-            "tab-task",
-            Page::Task,
-            task_title,
-            s.page == Page::Task,
-            s.task_phase.active(),
-            o,
-        ))
-        .child(top_tab(
-            "tab-mask",
-            Page::Mask,
-            tr("数据脱敏", "Mask data").to_owned(),
-            s.page == Page::Mask,
-            false,
-            o,
-        ))
-        .child(top_tab(
-            "tab-restore",
-            Page::Restore,
-            tr("数据还原", "Restore data").to_owned(),
-            s.page == Page::Restore,
-            false,
-            o,
-        ))
-        .child(top_tab(
-            "tab-files",
-            Page::Files,
-            tr("文件与下载", "Files").to_owned(),
-            s.page == Page::Files,
-            false,
-            o,
-        ));
-    if s.page == Page::Settings {
-        tabs = tabs.child(top_tab(
-            "tab-settings",
-            Page::Settings,
-            tr("设置", "Settings").to_owned(),
-            true,
-            false,
-            o,
-        ));
-    }
-    tabs = tabs.child(
-        ui_icon_button(
-            "top-new",
-            &ic::PLUS,
-            tr("新建对话", "New chat"),
-            false,
-            o.muted,
-            o,
-        )
-        .size(28.0, 28.0)
-        .no_window_drag()
-        .help(tr("新建对话", "New chat"))
-        .on_press(|s: &mut State, tx: &mut Tx| s.start_new_session(tx)),
-    );
 
     row()
         .key("titlebar")
@@ -4597,7 +4557,6 @@ fn topbar(s: &State, o: Pal, maximized: bool) -> El {
                         .child(wordmark_static_el(o).size(82.0, 14.2)),
                 ),
         )
-        .child(tabs)
         .child(spacer())
         .child(
             caption_button("win-min", &WIN_MIN, tr("最小化", "Minimize"), false)
@@ -4917,7 +4876,7 @@ fn sidebar(s: &State, o: Pal) -> El {
             tr("数据还原", "Restore data"),
             &ic::ARROW_UNDO_DOWN,
         ),
-        (Page::Files, tr("文件与下载", "Files & downloads"), &ic::DOWNLOAD),
+        (Page::Files, tr("文件", "Files"), &ic::DOWNLOAD),
     ] {
         nav = nav.child(nav_button(page, label, glyph, o, s.page == page, expanded));
     }
@@ -5464,20 +5423,24 @@ fn page_task(s: &State, o: Pal) -> El {
     });
 
     let llm = &s.settings["llm"];
+    let effort_key = llm["reasoning_effort"].as_str().unwrap_or("");
     let model_label = if llm["mock"].as_bool().unwrap_or(false) {
         tr("本地 / Mock", "Local / Mock").to_owned()
     } else if llm["has_api_key"].as_bool().unwrap_or(false) {
-        format!(
-            "{} · {}",
-            llm["model"].as_str().unwrap_or("API"),
-            if llm["mode"].as_str() == Some("direct") {
-                tr("直出", "Direct")
-            } else {
-                tr("代码", "Code")
-            }
-        )
+        let model = llm["model"].as_str().unwrap_or("API").to_owned();
+        if effort_key.is_empty() {
+            model
+        } else {
+            format!("{model} · {}", effort_label(effort_key))
+        }
     } else {
         tr("未配置 API", "API not configured").to_owned()
+    };
+    let approval_mode = s.settings["approval_mode"].as_str().unwrap_or("auto");
+    let approval_label = match approval_mode {
+        "ask" => tr("始终询问", "Always ask"),
+        "full" => tr("完全自动", "Full auto"),
+        _ => tr("自动批准", "Auto-approve"),
     };
 
     let agent_active = s.task_phase.active();
@@ -5518,56 +5481,18 @@ fn page_task(s: &State, o: Pal) -> El {
             .on_press(|s: &mut State| s.pick_task_file()),
         )
         .child(
-            ui_tool_button(
-                "task-pipeline",
-                &ic::SHIELD,
-                if s.task_mask_first {
-                    tr("先脱敏 · 再回答", "Mask first · answer")
-                } else {
-                    tr("直接分析", "Direct analysis")
+            ui_tool_button("task-approval", &ic::SHIELD, approval_label, o).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    s.toggle_approval_menu(tx);
                 },
-                o,
-            )
-            .on_press(|s: &mut State| {
-                s.task_mask_first = !s.task_mask_first;
-                s.notice = Some(if s.task_mask_first {
-                    tr(
-                        "已切换为“先脱敏 · 再回答”：发送时先生成脱敏副本。",
-                        "Switched to “Mask first · answer”: a masked copy is saved on send.",
-                    )
-                    .into()
-                } else {
-                    tr(
-                        "已切换为“直接分析”：直接分析当前文件，不再先生成脱敏副本。",
-                        "Switched to “Direct analysis”: current file is used directly without a new masked copy.",
-                    )
-                    .into()
-                });
-            }),
+            ),
         )
         .child(
-            ui_icon_button(
-                "task-pipeline-info",
-                &ic::HELP,
-                tr("处理方式说明", "How it works"),
-                s.busy,
-                o.faint,
-                o,
-            )
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                s.pipeline_modal = true;
-                tx.instant();
-            }),
-        )
-        .child(
-            ui_tool_button("task-model", &ic::MODELS, model_label, o)
-                .on_press(|s: &mut State, tx: &mut Tx| {
-                    s.page = Page::Settings;
-                    s.settings_section = SettingsSection::Api;
-                    s.notice = None;
-                    tx.color_motion(Spring::new(0.18, 0.0));
-                    tx.motion(Spring::new(0.26, 0.0));
-                }),
+            ui_tool_button("task-model", &ic::MODELS, model_label, o).on_press(
+                |s: &mut State, tx: &mut Tx| {
+                    s.toggle_model_menu(tx);
+                },
+            ),
         )
         .child(spacer())
         .child(
@@ -5665,7 +5590,7 @@ fn page_task(s: &State, o: Pal) -> El {
             ),
             (
                 &ic::DOWNLOAD,
-                tr("文件与下载", "Files & downloads"),
+                tr("文件", "Files"),
                 tr(
                     "浏览工作区文件、打开位置与文件管理",
                     "Browse workspace files, reveal and manage files",
@@ -5888,14 +5813,26 @@ fn agent_working_row(s: &State, o: Pal) -> El {
                         .child(text(label).font(f_label()).color(o.text))
                         .child(text(detail).font(f_small()).color(o.faint)),
                 )
-                .child(
-                    text(tr(
-                        "Esc 或 Ctrl+G 可停止本次生成；继续输入并发送会自动排队。",
-                        "Press Esc or Ctrl+G to stop; keep typing and sending to queue the next prompt.",
-                    ))
-                    .font(f_small())
-                    .color(o.faint),
-                ),
+                .child({
+                    let stage = s
+                        .active_job
+                        .as_ref()
+                        .map(|job| job.stage.trim().to_owned())
+                        .unwrap_or_default();
+                    if stage.is_empty() {
+                        text(tr(
+                            "Esc 或 Ctrl+G 可停止本次生成；继续输入并发送会自动排队。",
+                            "Press Esc or Ctrl+G to stop; keep typing and sending to queue the next prompt.",
+                        ))
+                        .font(f_small())
+                        .color(o.faint)
+                    } else {
+                        text(stage)
+                            .font(f_small())
+                            .color(o.muted)
+                            .truncate()
+                    }
+                }),
         )
         .child(
             ui_button(
@@ -6080,7 +6017,13 @@ fn build_session_transcript(messages: &[Value], session_id: &str, base_ms: i64) 
                     ));
                 }
             }
-            if let Some(tools) = msg.get("tools").and_then(Value::as_array) {
+            let has_trace = msg
+                .get("trace")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+            if !has_trace
+                && let Some(tools) = msg.get("tools").and_then(Value::as_array)
+            {
                 let mut counts: Vec<(String, u32)> = Vec::new();
                 for tool in tools {
                     let name = tool["name"].as_str().unwrap_or("").trim();
@@ -6143,11 +6086,20 @@ fn build_session_transcript(messages: &[Value], session_id: &str, base_ms: i64) 
             if text.trim().is_empty() {
                 text = tr("（无内容）", "(empty)").to_owned();
             }
+            let mut content_parts: Vec<Value> = Vec::new();
+            if let Some(trace) = msg.get("trace").and_then(Value::as_array) {
+                for item in trace {
+                    if item.get("type").and_then(Value::as_str).is_some() {
+                        content_parts.push(item.clone());
+                    }
+                }
+            }
+            content_parts.push(json!({"type": "text", "text": text}));
             data.push(json!({
                 "id": id,
                 "type": "assistant",
                 "time": {"created": created, "completed": created + 800},
-                "content": [{"type": "text", "text": text}]
+                "content": content_parts
             }));
         }
     }
@@ -6399,11 +6351,12 @@ fn page_mask(s: &State, o: Pal) -> El {
                             .child(
                                 text(format!(
                                     "{}: {}",
-                                    tr("上传副本", "Uploaded copy"),
-                                    as_str(info, "upload_path")
+                                    tr("本地读取（不复制文件）", "Read locally (no copy)"),
+                                    as_str(info, "filename")
                                 ))
                                     .font(f_small())
-                                    .color(o.faint),
+                                    .color(o.faint)
+                                    .truncate(),
                             ),
                     )
                     .child(
@@ -6612,6 +6565,7 @@ fn page_mask(s: &State, o: Pal) -> El {
             doc_card = doc_card.child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .padding(10.0)
                     .radius(8.0)
                     .fill(o.danger.alpha(0.12))
@@ -6619,7 +6573,42 @@ fn page_mask(s: &State, o: Pal) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(icon(&ic::WARNING, 14.0).color(o.danger))
-                    .child(text(err.to_owned()).font(f_label()).color(o.text).wrap()),
+                    .child(
+                        col().grow(1.0).min_w(0.0).child(
+                            text(err.to_owned()).font(f_label()).color(o.text).wrap(),
+                        ),
+                    ),
+            );
+        }
+        if info_obj["ocr_partial"].as_bool().unwrap_or(false) {
+            let preview_pages = as_u64(info_obj, "ocr_preview_pages");
+            let total_pages = as_u64(info_obj, "ocr_total_pages");
+            let note = if ui_language_en() {
+                format!(
+                    "This PDF's text layer is broken (garbled encoding); OCR previewed {preview_pages}/{total_pages} pages. All pages are OCR'd automatically when generating the masked document, which can take a few minutes for long documents."
+                )
+            } else {
+                format!(
+                    "该 PDF 文本层编码异常（无法直接提取文字）；已用 OCR 识别前 {preview_pages}/{total_pages} 页作为预览。生成脱敏文档时会自动 OCR 识别全部页面，页数较多时需等待数分钟。"
+                )
+            };
+            doc_card = doc_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(10.0)
+                    .radius(8.0)
+                    .fill(o.accent.alpha(0.08))
+                    .border(1.0, o.accent.alpha(0.3))
+                    .gap(8.0)
+                    .center_y()
+                    .child(icon(&ic::INFO, 14.0).color(o.accent))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(text(note).font(f_small()).color(o.muted).wrap()),
+                    ),
             );
         }
         let candidates: Vec<String> = info_obj["candidates"]
@@ -6857,7 +6846,10 @@ fn processed_restore_card(s: &State, o: Pal) -> El {
         } else {
             let selected_id = s.processed_run.clone();
             card = card.child(
-                text(tr("选择匹配的脱敏原文件", "Choose the matching masked source"))
+                text(tr(
+                    "选择对应的原始未脱敏文件（匹配到本机脱敏记录）",
+                    "Choose the original unmasked source (matched to a local mask record)",
+                ))
                     .font(f_label())
                     .color(o.muted),
             );
@@ -6888,7 +6880,7 @@ fn processed_restore_card(s: &State, o: Pal) -> El {
                     row()
                         .key(format!("processed-run-{id}"))
                         .role("button")
-                        .label(masked.clone())
+                        .label(source.clone())
                         .focusable(true)
                         .press_on_return()
                         .cursor(Cursor::Pointer)
@@ -6916,12 +6908,12 @@ fn processed_restore_card(s: &State, o: Pal) -> El {
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .gap(1.0)
-                                .child(text(masked).font(f_label()).color(o.text).truncate())
+                                .child(text(source).font(f_label()).color(o.text).truncate())
                                 .child(
                                     text(if ui_language_en() {
-                                        format!("Source {source} · {created} · {token_hits} token hits · {column_hits} column hits · {restorable} restorable")
+                                        format!("Masked copy {masked} · {created} · {token_hits} token hits · {column_hits} column hits · {restorable} restorable")
                                     } else {
-                                        format!("原文件 {source} · {created} · Token 命中 {token_hits} · 列命中 {column_hits} · 可还原 {restorable} 项")
+                                        format!("脱敏副本 {masked} · {created} · Token 命中 {token_hits} · 列命中 {column_hits} · 可还原 {restorable} 项")
                                     })
                                     .font(f_small())
                                     .color(o.muted)
@@ -6930,7 +6922,17 @@ fn processed_restore_card(s: &State, o: Pal) -> El {
                         ),
                 );
             }
-            let can_restore = selected_id.is_some() || !runs.is_empty();
+            let effective_id = selected_id
+                .clone()
+                .or_else(|| runs.first().map(|run| as_str(run, "id")));
+            let selected_hits = effective_id
+                .as_deref()
+                .and_then(|id| {
+                    runs.iter().find(|run| as_str(run, "id") == id)
+                })
+                .map(|run| as_u64(run, "token_hits") + as_u64(run, "column_hits"))
+                .unwrap_or(0);
+            let can_restore = effective_id.is_some() && selected_hits > 0;
             card = card
                 .child(hairline("processed-rule-2", o.border_weak))
                 .child(
@@ -6962,13 +6964,23 @@ fn processed_restore_card(s: &State, o: Pal) -> El {
                         .center_y()
                         .gap(8.0)
                         .child(
-                            text(if ui_language_en() {
+                            text(if effective_id.is_some() && selected_hits == 0 {
+                                tr(
+                                    "所选脱敏记录与文件命中为 0，无法还原；请确认文件来自本机脱敏副本并选中了对应记录。",
+                                    "The selected mask record has 0 token/column hits, so nothing can be restored. Check the file and the selected record.",
+                                )
+                                .to_owned()
+                            } else if ui_language_en() {
                                 format!("Matched {} mask run(s); restores with the selected run's vault", runs.len())
                             } else {
                                 format!("已匹配 {} 条历史脱敏记录；将按所选原文件的 vault 规则还原", runs.len())
                             })
                             .font(f_small())
-                            .color(o.faint)
+                            .color(if effective_id.is_some() && selected_hits == 0 {
+                                o.danger
+                            } else {
+                                o.faint
+                            })
                             .grow(1.0)
                             .wrap(),
                         )
@@ -6999,8 +7011,8 @@ fn page_restore(s: &State, o: Pal) -> El {
         )
         .child(
             text(tr(
-                "从本机加密 vault 一键还原脱敏副本，或浏览其他处理后的 .xlsx 文件并自动匹配脱敏原文件进行还原。",
-                "Restore a masked copy from the local encrypted vault, or choose a processed .xlsx to match its source run and restore.",
+                "从本机加密 vault 一键还原脱敏副本，或浏览其他处理后的 .xlsx 文件并自动匹配原始未脱敏文件对应的脱敏记录进行还原。",
+                "Restore a masked copy from the local encrypted vault, or choose a processed .xlsx to match its original unmasked source record and restore.",
             ))
                 .font(f_body())
                 .color(o.muted)
@@ -7153,12 +7165,12 @@ fn page_restore(s: &State, o: Pal) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(1.0)
-                            .child(text(masked).font(f_body()).color(o.text).truncate())
+                            .child(text(source).font(f_body()).color(o.text).truncate())
                             .child(
                                 text(if ui_language_en() {
-                                    format!("{source} · {created} · {restorable} restorable")
+                                    format!("Masked copy {masked} · {created} · {restorable} restorable")
                                 } else {
-                                    format!("{source} · {created} · 可还原 {restorable} 项")
+                                    format!("脱敏副本 {masked} · {created} · 可还原 {restorable} 项")
                                 })
                                     .font(f_small())
                                     .color(o.muted)
@@ -7190,14 +7202,14 @@ fn page_files(s: &State, o: Pal) -> El {
     let mut root = col().w_full().max_w(820.0).gap(14.0).pt(2.0);
     root = root
         .child(
-            text(tr("下载", "Downloads"))
+            text(tr("文件", "Files"))
                 .font(f_heading())
                 .color(o.text),
         )
         .child(
             text(tr(
-                "查看已生成与下载的脱敏文件、还原文件与上传文件。",
-                "Browse generated/downloaded masked files, restored files and uploads.",
+                "查看工作区内的原始文件，以及生成的脱敏文件与还原文件。",
+                "Browse your workspace files plus generated masked and restored files.",
             ))
                 .font(f_body())
                 .color(o.muted)
@@ -7213,7 +7225,7 @@ fn page_files(s: &State, o: Pal) -> El {
             .center_y()
             .child(icon(&ic::FOLDER, 16.0).color(o.muted))
             .child(
-                text(tr("工作区文件与下载", "Workspace files & downloads"))
+                text(tr("工作区文件", "Workspace files"))
                     .font(f_title())
                     .color(o.text)
                     .grow(1.0),
@@ -7260,8 +7272,8 @@ fn page_files(s: &State, o: Pal) -> El {
                 )
                 .child(
                     text(tr(
-                        "脱敏副本、还原文件与上传文件都会出现在这里。",
-                        "Masked copies, restored files and uploads appear here.",
+                        "脱敏文件、还原文件与工作区内的其它文件都会显示在这里。",
+                        "Masked/restored copies and other workspace files appear here.",
                     ))
                         .font(f_small())
                         .color(o.muted),
@@ -7330,6 +7342,7 @@ fn audit_event_label(action: &str) -> &'static str {
         "gui_mask" => tr("脱敏", "Mask"),
         "gui_restore" => tr("还原", "Restore"),
         "gui_restore_processed" => tr("还原结果表", "Restore workbook"),
+        "sandbox_export" => tr("沙盒导出", "Sandbox export"),
         _ => tr("记录", "Entry"),
     }
 }
@@ -7814,6 +7827,7 @@ fn about_card(s: &State, o: Pal) -> El {
 fn error_banner(msg: &str, o: Pal) -> El {
     row()
         .w_full()
+        .min_w(0.0)
         .padding(10.0)
         .radius(8.0)
         .fill(o.danger.alpha(0.10))
@@ -7821,7 +7835,12 @@ fn error_banner(msg: &str, o: Pal) -> El {
         .gap(8.0)
         .center_y()
         .child(icon(&ic::WARNING, 15.0).color(o.danger))
-        .child(text(msg.to_owned()).font(f_body()).color(o.text).wrap())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(text(msg.to_owned()).font(f_body()).color(o.text).wrap()),
+        )
 }
 
 fn settings_screen(s: &State, o: Pal) -> El {
@@ -7875,8 +7894,8 @@ fn page_settings(s: &State, o: Pal) -> El {
         )
         .child(
             text(tr(
-                "上传、下载、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。默认 Documents\\mgiaudit；文件选择器仅浏览 Windows 目录，并按本机实际盘符动态展示快捷入口。",
-                "Uploads, downloads, masked/restored files, vault and logs are stored here. Default: Documents\\mgiaudit; the picker only browses Windows folders and lists the drives actually present on this PC.",
+                "工作区只存放你的文件与生成结果（脱敏/还原文件直接写在工作区根目录，不再复制到 uploads/downloads）。会话、vault、主密钥与审计日志保存在应用数据目录（%APPDATA%\\mgiaudit-desktop）。默认 Documents\\mgiaudit；文件选择器仅浏览 Windows 目录，并按本机实际盘符动态展示快捷入口。",
+                "The workspace holds only your files and generated outputs (masked/restored files are written directly in the workspace root, no uploads/downloads copies). Sessions, vaults, the master key and the audit log live in the app data folder (%APPDATA%\\mgiaudit-desktop). Default: Documents\\mgiaudit; the picker only browses Windows folders and lists the drives actually present on this PC.",
             ))
                 .font(f_body())
                 .color(o.muted)
@@ -9597,8 +9616,8 @@ fn page_settings(s: &State, o: Pal) -> El {
         SettingsSection::Workspace => (
             tr("本地工作区", "Workspace"),
             tr(
-                "设置工作目录；上传、下载、会话、脱敏副本、还原文件、vault 与脱敏/还原日志统一保存在该目录。",
-                "Set the workspace folder for uploads, downloads, sessions, masked/restored files, vault and logs.",
+                "设置工作区目录：你的原始文件与生成的脱敏/还原文件保存在此目录；会话、vault、密钥等应用状态保存在应用数据目录，不在工作区内创建杂乱文件夹。",
+                "Set the workspace folder: your source files and generated masked/restored outputs live here; sessions, vaults, keys and other app state live in the app data folder instead of cluttering the workspace.",
             ),
             workspace_card,
             "settings-panel-workspace",
@@ -9661,7 +9680,7 @@ fn palette_items(
         ),
         (
             &ic::DOWNLOAD,
-            tr("文件与下载", "Files & downloads"),
+            tr("文件", "Files"),
             tr("浏览工作区文件与生成结果", "Browse workspace files and outputs"),
             PaletteAction::Goto(Page::Files),
         ),
@@ -9782,6 +9801,418 @@ fn app_menu_item(
         .child(text(detail).font(f_small()).color(o.faint).truncate())
 }
 
+fn effort_label(value: &str) -> &'static str {
+    match value {
+        "minimal" => tr("最低", "Minimal"),
+        "low" => tr("低", "Low"),
+        "medium" => tr("中", "Medium"),
+        "high" => tr("高", "High"),
+        _ => tr("默认", "Default"),
+    }
+}
+
+fn model_menu_popover(s: &State, o: Pal) -> El {
+    let current_model = s.settings["llm"]["model"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    let current_effort = s.settings["llm"]["reasoning_effort"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    let query = s.model_query.text.trim().to_lowercase();
+    let filtered: Vec<String> = s
+        .model_options
+        .iter()
+        .filter(|model| query.is_empty() || model.to_lowercase().contains(&query))
+        .cloned()
+        .collect();
+
+    let mut list = col().w_full().gap(2.0);
+    if filtered.is_empty() {
+        let empty = if s.model_options_loading {
+            tr("正在获取模型列表…", "Loading models…").to_owned()
+        } else if !query.is_empty() {
+            tr("没有匹配的模型", "No matching models").to_owned()
+        } else {
+            tr(
+                "暂无可用模型列表；请在设置中检查 API 连接。",
+                "No models available; check the API connection in Settings.",
+            )
+            .to_owned()
+        };
+        list = list.child(
+            text(empty)
+                .font(f_small())
+                .color(o.faint)
+                .w_full()
+                .px(6.0)
+                .py(10.0)
+                .wrap(),
+        );
+    } else {
+        for (idx, model) in filtered.iter().take(80).enumerate() {
+            let selected = model == &current_model;
+            let model_click = model.clone();
+            let mut item = row()
+                .key(format!("model-opt-{idx}"))
+                .role("button")
+                .label(model.clone())
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(7.0)
+                .fill(if selected { o.layer2 } else { Color::TRANSPARENT })
+                .hover_fill(o.pick_hover)
+                .press_fill(o.layer2)
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.select_llm_model(model_click.clone());
+                })
+                .child(
+                    icon(&ic::MODELS, 15.0)
+                        .color(if selected { o.accent } else { o.muted }),
+                )
+                .child(
+                    text(model.clone())
+                        .font(f_body())
+                        .color(o.text)
+                        .grow(1.0)
+                        .truncate(),
+                );
+            if selected {
+                item = item.child(icon(&ic::CHECK, 15.0).color(o.accent));
+            }
+            list = list.child(item);
+        }
+    }
+
+    let mut effort_row = row().w_full().gap(6.0).flex_wrap();
+    for (value, key, label) in [
+        ("", "model-effort-default", tr("默认", "Default")),
+        ("minimal", "model-effort-minimal", tr("最低", "Minimal")),
+        ("low", "model-effort-low", tr("低", "Low")),
+        ("medium", "model-effort-medium", tr("中", "Medium")),
+        ("high", "model-effort-high", tr("高", "High")),
+    ] {
+        let selected = current_effort == value;
+        let value_owned = value.to_owned();
+        effort_row = effort_row.child(
+            ui_button(key, label, None, selected, s.busy, o)
+                .h(28.0)
+                .px(10.0)
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.select_reasoning_effort(value_owned.clone());
+                }),
+        );
+    }
+
+    let scroll = col()
+        .key("model-menu-scroll")
+        .w_full()
+        .max_h(230.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(list)
+        .scroll_bar_styled(
+            rune_kit::ScrollBarStyle::native(o.border, o.muted)
+                .inside()
+                .always_visible(),
+        );
+
+    col()
+        .key("model-menu")
+        .role("menu")
+        .label(tr("选择模型与思考强度", "Choose model & thinking effort"))
+        .w(340.0)
+        .padding(8.0)
+        .gap(6.0)
+        .radius(12.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(18.0, 36.0, Color::BLACK.alpha(0.42))
+        .transition(Transition::none())
+        .anchored_fit("task-model", Side::Top, Align::End, 8.0)
+        .modal(true, |s: &mut State| s.model_menu_open = false)
+        .child(
+            row()
+                .w_full()
+                .px(4.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&ic::MODELS, 14.0).color(o.accent))
+                .child(
+                    text(tr("模型", "Model"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(current_model.clone())
+                        .font(f_small())
+                        .color(o.faint)
+                        .truncate(),
+                ),
+        )
+        .child(
+            ui_input(
+                &s.model_query,
+                "model-filter",
+                tr("筛选模型", "Filter models"),
+                tr("输入关键词筛选模型…", "Type to filter models…"),
+                o,
+                |s: &mut State| &mut s.model_query,
+            )
+            .w_full(),
+        )
+        .child(scroll)
+        .child(hairline("model-menu-rule", o.border_weak))
+        .child(
+            row()
+                .w_full()
+                .px(4.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(tr("思考强度", "Thinking effort"))
+                        .font(f_label())
+                        .color(o.muted)
+                        .grow(1.0),
+                )
+                .child(
+                    text(effort_label(&current_effort))
+                        .font(f_small())
+                        .color(o.faint),
+                ),
+        )
+        .child(effort_row)
+        .child(hairline("model-menu-rule-2", o.border_weak))
+        .child(
+            ui_button(
+                "model-open-settings",
+                tr("模型与 API 连接设置…", "Model & API connection settings…"),
+                Some(&ic::SETTINGS_GEAR),
+                false,
+                s.busy,
+                o,
+            )
+            .w_full()
+            .h(32.0)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.model_menu_open = false;
+                s.page = Page::Settings;
+                s.settings_section = SettingsSection::Api;
+                s.notice = None;
+                tx.color_motion(Spring::new(0.18, 0.0));
+                tx.motion(Spring::new(0.26, 0.0));
+                tx.instant();
+            }),
+        )
+}
+
+fn approval_menu_popover(s: &State, o: Pal) -> El {
+    let current = s.settings["approval_mode"].as_str().unwrap_or("auto");
+    let options = [
+        (
+            "ask",
+            tr("始终询问", "Always ask"),
+            tr(
+                "沙盒写入、命令执行与导出，每次都需要你确认。",
+                "Ask before every sandbox write, shell command and export.",
+            ),
+            false,
+        ),
+        (
+            "auto",
+            tr("自动批准（推荐）", "Auto-approve (recommended)"),
+            tr(
+                "沙盒内操作自动批准；仅在可能覆盖工作区已有文件等风险操作时确认。",
+                "Sandbox operations are auto-approved; confirm only risky actions such as overwriting an existing workspace file.",
+            ),
+            false,
+        ),
+        (
+            "full",
+            tr("完全自动（不再询问）", "Full auto (no prompts)"),
+            tr(
+                "所有工具调用自动批准；仍受沙盒隔离与受控导出边界约束。",
+                "Approve every tool call without asking; sandbox isolation and controlled-export limits still apply.",
+            ),
+            false,
+        ),
+    ];
+    let mut menu = col()
+        .key("approval-menu")
+        .role("menu")
+        .label(tr("审批模式", "Approval mode"))
+        .w(350.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(18.0, 36.0, Color::BLACK.alpha(0.42))
+        .transition(Transition::none())
+        .anchored_fit("task-approval", Side::Top, Align::Start, 8.0)
+        .modal(true, |s: &mut State| s.approval_menu_open = false);
+    for (value, title, desc, danger) in options {
+        let selected = current == value;
+        let value_owned = value.to_owned();
+        let mut item = row()
+            .key(format!("approval-mode-{value}"))
+            .role("menuitemradio")
+            .label(title)
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .w_full()
+            .min_h(52.0)
+            .px(8.0)
+            .py(6.0)
+            .gap(10.0)
+            .center_y()
+            .radius(8.0)
+            .fill(if selected { o.layer2 } else { Color::TRANSPARENT })
+            .hover_fill(o.pick_hover)
+            .press_fill(o.layer2)
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.select_approval_mode(&value_owned);
+            })
+            .child(
+                icon(&ic::SHIELD, 17.0).color(if danger { o.danger } else { o.muted }),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(title).font(f_label()).color(o.text))
+                    .child(text(desc).font(f_small()).color(o.muted).wrap()),
+            );
+        if selected {
+            item = item.child(icon(&ic::CHECK, 15.0).color(o.accent));
+        }
+        menu = menu.child(item);
+    }
+    menu
+}
+
+fn approval_modal(pending: &Value, o: Pal) -> El {
+    let tool = pending.get("tool").and_then(Value::as_str).unwrap_or("");
+    let tool_label = match tool {
+        "sandbox_bash" => tr("在沙盒中执行 shell 命令", "Run shell command in sandbox"),
+        "sandbox_write" => tr("写入沙盒工作区文件", "Write file in sandbox workspace"),
+        "sandbox_export" => tr("导出文件到工作区", "Export file to workspace"),
+        _ => tool,
+    };
+    let summary = pending
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let detail = pending
+        .get("detail")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let mut dialog = col()
+        .key("approval-dialog")
+        .role("dialog")
+        .label(tr("需要你的批准", "Approval required"))
+        .w(540.0)
+        .gap(12.0)
+        .padding(20.0)
+        .radius(14.0)
+        .fill(o.panel)
+        .border(1.0, o.border)
+        .shadow(20.0, 42.0, Color::BLACK.alpha(0.32))
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&ic::WARNING, 17.0).color(o.accent))
+                .child(
+                    text(tr("需要你的批准", "Approval required"))
+                        .font(f_title())
+                        .color(o.text)
+                        .grow(1.0),
+                )
+                .child(
+                    text(tool_label)
+                        .font(f_small())
+                        .color(o.muted),
+                ),
+        )
+        .child(
+            text(if ui_language_en() {
+                "The agent wants to run a potentially sensitive operation. Approve this call once, or reject it."
+            } else {
+                "Agent 请求执行可能影响文件的操作。批准仅对本次调用生效，也可以拒绝。"
+            })
+            .font(f_body())
+            .color(o.muted)
+            .wrap(),
+        );
+    if !summary.is_empty() {
+        dialog = dialog.child(
+            text(summary)
+                .font(f_label())
+                .color(o.text)
+                .wrap(),
+        );
+    }
+    if !detail.is_empty() {
+        dialog = dialog.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .radius(8.0)
+                .fill(o.input)
+                .border(1.0, o.border_weak)
+                .child(text(detail).font(f_mono()).color(o.text).wrap()),
+        );
+    }
+    dialog = dialog.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(tr(
+                    "可在输入框的“审批”菜单中调整审批策略。",
+                    "Change this behavior from the approval menu in the composer.",
+                ))
+                .font(f_small())
+                .color(o.faint)
+                .grow(1.0)
+                .wrap(),
+            )
+            .child(
+                ui_button("approval-deny", tr("拒绝", "Deny"), None, false, false, o)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.resolve_approval(false, tx)),
+            )
+            .child(
+                ui_button(
+                    "approval-approve",
+                    tr("批准一次", "Approve once"),
+                    Some(&ic::CHECK),
+                    true,
+                    false,
+                    o,
+                )
+                .on_press(|s: &mut State, tx: &mut Tx| s.resolve_approval(true, tx)),
+            ),
+    );
+    modal_backdrop(dialog)
+}
+
 fn app_menu_popover(s: &State, o: Pal) -> El {
     let mut menu = col()
         .key("app-menu")
@@ -9838,7 +10269,7 @@ fn app_menu_popover(s: &State, o: Pal) -> El {
         ),
         (
             &ic::DOWNLOAD,
-            tr("文件与下载", "Files & downloads"),
+            tr("文件", "Files"),
             tr("工作区文件", "Workspace files"),
             PaletteAction::Goto(Page::Files),
         ),
@@ -10175,16 +10606,6 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
             .color(o.faint),
         );
 
-    let workspace_uploads = s.settings["workspace"]["uploads"]
-        .as_str()
-        .map(PathBuf::from)
-        .filter(|path| path.is_dir() && picker_dir_allowed(path))
-        .or_else(|| {
-            cwd.parent()
-                .map(Path::to_path_buf)
-                .map(|parent| parent.join("uploads"))
-                .filter(|path| path.is_dir() && picker_dir_allowed(path))
-        });
     let workspace_root = s.settings["workspace"]["root"]
         .as_str()
         .map(PathBuf::from)
@@ -10228,23 +10649,6 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
             .on_press(move |s: &mut State| s.set_picker_dir(path.clone())),
         );
     }
-    if purpose != PickerPurpose::Folder
-        && let Some(uploads) = workspace_uploads
-    {
-        shortcuts = shortcuts.child(
-            ui_button(
-                "picker-shortcut-uploads",
-                tr("上传缓存", "Uploads"),
-                None,
-                false,
-                false,
-                o,
-            )
-                .h(26.0)
-                .on_press(move |s: &mut State| s.set_picker_dir(uploads.clone())),
-        );
-    }
-
     let mut list = col().w_full().gap(2.0);
     if entries.is_empty() {
         let empty_label = if !filter_query.trim().is_empty() {
@@ -10438,12 +10842,18 @@ fn picker_modal(s: &State, o: Pal) -> Option<El> {
         dialog = dialog.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .px(8.0)
                 .py(6.0)
                 .radius(6.0)
                 .fill(o.danger.alpha(0.12))
                 .border(1.0, o.danger.alpha(0.35))
-                .child(text(err).font(f_small()).color(o.text)),
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(text(err).font(f_small()).color(o.text).wrap()),
+                ),
         );
     }
     dialog = dialog.child(footer);
@@ -10470,197 +10880,6 @@ fn modal_backdrop(dialog: El) -> El {
         .center()
         .fill(Color::BLACK.alpha(0.55))
         .child(dialog)
-}
-
-fn pipeline_step(num: &'static str, title: &'static str, desc: &'static str, o: Pal) -> El {
-    row()
-        .w_full()
-        .gap(11.0)
-        .child(
-            row()
-                .size(26.0, 26.0)
-                .center()
-                .radius(13.0)
-                .fill(o.accent.alpha(0.16))
-                .child(text(num).font(f_small()).color(o.accent)),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(text(title).font(f_title()).color(o.text))
-                .child(text(desc).font(f_small()).color(o.muted).wrap()),
-        )
-}
-
-fn pipeline_modal(s: &State, o: Pal) -> El {
-    let dialog = col()
-        .key("pipeline-dialog")
-        .role("dialog")
-        .label(tr(
-            "处理方式：直接分析或先脱敏再分析",
-            "Processing: direct analysis or mask first",
-        ))
-        .w(590.0)
-        .gap(14.0)
-        .padding(20.0)
-        .radius(14.0)
-        .fill(o.panel)
-        .border(1.0, o.border)
-        .shadow(20.0, 42.0, Color::BLACK.alpha(0.32))
-        .modal_tx(true, State::close_pipeline_modal)
-        .on_escape(State::close_pipeline_modal)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(icon(&ic::SHIELD, 18.0).color(o.accent))
-                .child(
-                    text(tr(
-                        "处理方式 · 默认直接分析",
-                        "Processing · direct analysis by default",
-                    ))
-                        .font(f_title())
-                        .color(o.text)
-                        .grow(1.0),
-                )
-                .child(
-                    ui_icon_button(
-                        "pipeline-close",
-                        &ic::CLOSE,
-                        tr("关闭", "Close"),
-                        false,
-                        o.faint,
-                        o,
-                    )
-                        .on_press(|s: &mut State, tx: &mut Tx| s.close_pipeline_modal(tx)),
-                ),
-        )
-        .child(
-            text(tr(
-                "默认为直接分析：当前文件（可能已经脱敏）直接进入分析，不再默认先生成脱敏副本。需要时也可选择先生成脱敏副本再分析。无论哪种方式，模型调用前都会在本机脱敏，结果返回后按 vault 还原。",
-                "Direct analysis is the default: the current file is used as-is without pre-generating a masked copy. You can optionally mask first. Either way, data is masked locally before any model call and restored from the local vault.",
-            ))
-                .font(f_body())
-                .color(o.muted)
-                .wrap(),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    ui_button(
-                        "pipeline-mode-direct",
-                        tr("直接分析（默认）", "Direct analysis (default)"),
-                        Some(&ic::CIRCLE_CHECK_BOLD),
-                        !s.task_mask_first,
-                        false,
-                        o,
-                    )
-                    .grow(1.0)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.task_mask_first = false;
-                        s.pipeline_modal = false;
-                        s.notice = Some(
-                            tr(
-                                "已切换为“直接分析”：不预先生成脱敏副本，直接分析当前文件。",
-                                "Switched to “Direct analysis”: use the current file without a new masked copy.",
-                            )
-                                .into(),
-                        );
-                        tx.instant();
-                    }),
-                )
-                .child(
-                    ui_button(
-                        "pipeline-mode-mask",
-                        tr("先脱敏 · 再分析", "Mask first · then analyze"),
-                        Some(&ic::SHIELD),
-                        s.task_mask_first,
-                        false,
-                        o,
-                    )
-                    .grow(1.0)
-                    .on_press(|s: &mut State, tx: &mut Tx| {
-                        s.task_mask_first = true;
-                        s.pipeline_modal = false;
-                        s.notice = Some(
-                            tr(
-                                "已切换为“先脱敏 · 再分析”：发送时先生成脱敏副本再分析。",
-                                "Switched to “Mask first”: a masked copy is saved before analysis.",
-                            ).into(),
-                        );
-                        tx.instant();
-                    }),
-                ),
-        )
-        .child(pipeline_step(
-            "1",
-            tr("可选：选择或引用文件", "Optional: choose or reference a file"),
-            tr(
-                "点击 + 选择文件，或输入 @ 引用当前目录 / 工作区文件（.xlsx / .xls / .csv）；不添加文件也可直接提问，已脱敏文件可直接选用。",
-                "Press + to attach a file, or type @ to reference a local/workspace file (.xlsx / .xls / .csv). You can also ask without a file; already-masked files work directly.",
-            ),
-            o,
-        ))
-        .child(pipeline_step(
-            "2",
-            tr("直接分析，或按需先脱敏", "Analyze directly, or mask first"),
-            tr(
-                "直接分析不另存脱敏副本；选择先脱敏时会按当前策略逐列脱敏并生成新的脱敏副本。",
-                "Direct analysis saves no extra masked copy; Mask first applies the current policy and saves a masked copy.",
-            ),
-            o,
-        ))
-        .child(pipeline_step(
-            "3",
-            tr("仅发送脱敏数据与问题", "Only masked data and your question leave the device"),
-            tr(
-                "模型只接收脱敏后的数据和你输入的问题，返回自然语言回答或结果预览。",
-                "The model only receives masked data and your question, and returns a natural-language answer or result preview.",
-            ),
-            o,
-        ))
-        .child(pipeline_step(
-            "4",
-            tr("本地还原并直接在对话中回答", "Restore locally and answer in the chat"),
-            tr(
-                "回答里的脱敏 Token 按 vault 在本机还原后显示在会话时间线中；不会在工作区生成 *_分析报告_*.xlsx。先脱敏模式的副本仍保存在工作区“下载”。",
-                "Tokens in the answer are restored locally from the vault and shown in the timeline; no *_分析报告_*.xlsx workbook is written. A Mask-first copy is still saved under downloads.",
-            ),
-            o,
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    ui_button(
-                        "pipeline-mask",
-                        tr("去脱敏页", "Open Mask page"),
-                        None,
-                        false,
-                        false,
-                        o,
-                    )
-                        .on_press(|s: &mut State, tx: &mut Tx| {
-                            s.pipeline_modal = false;
-                            s.page = Page::Mask;
-                            tx.color_motion(Spring::new(0.18, 0.0));
-                            tx.motion(Spring::new(0.25, 0.0));
-                        }),
-                )
-                .child(spacer())
-                .child(
-                    ui_button("pipeline-ok", tr("知道了", "Got it"), None, true, false, o)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.close_pipeline_modal(tx)),
-                ),
-        );
-    modal_backdrop(dialog)
 }
 
 fn help_modal(o: Pal) -> El {
@@ -10728,8 +10947,8 @@ fn help_modal(o: Pal) -> El {
         )
         .child(
             text(tr(
-                "在输入框输入 @ 列出当前目录文件（Windows 下载 / 桌面 / 文档优先，其次工作区），输入 / 调用命令；↑↓ 选择，Enter 或 Tab 确认，Esc 关闭列表。",
-                "Type @ in the composer to list files (Windows Downloads/Desktop/Documents first, then workspace), or / for commands. Use ↑↓ to choose, Enter/Tab to confirm, Esc to close.",
+                "在输入框输入 @ 列出当前工作目录（本地工作区根目录）中的文件，输入 / 调用命令；↑↓ 选择，Enter 或 Tab 确认，Esc 关闭列表。",
+                "Type @ in the composer to list files in the current working directory (workspace root), or / for commands. Use ↑↓ to choose, Enter/Tab to confirm, Esc to close.",
             ))
                 .font(f_body())
                 .color(o.muted)
@@ -10852,6 +11071,25 @@ fn job_progress_card(s: &State, o: Pal) -> Option<El> {
         tr("已用时", "elapsed"),
         s.job_elapsed
     );
+    let stage_line = job.stage.trim().to_owned();
+    let mut info_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(title).font(f_title()).color(o.text).truncate())
+        .child(
+            text(status_line)
+                .font(f_small())
+                .color(if paused { o.faint } else { o.muted }),
+        );
+    if !stage_line.is_empty() {
+        info_col = info_col.child(
+            text(stage_line)
+                .font(f_small())
+                .color(o.muted)
+                .truncate(),
+        );
+    }
     Some(
         ui_card(o)
             .key("job-progress-card")
@@ -10864,18 +11102,7 @@ fn job_progress_card(s: &State, o: Pal) -> Option<El> {
                     .gap(14.0)
                     .center_y()
                     .child(ring)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(2.0)
-                            .child(text(title).font(f_title()).color(o.text).truncate())
-                            .child(
-                                text(status_line)
-                                    .font(f_small())
-                                    .color(if paused { o.faint } else { o.muted }),
-                            ),
-                    )
+                    .child(info_col)
                     .child(
                         ui_button(
                             "job-pause",
@@ -11488,9 +11715,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .fill(o.root)
         .child(topbar(s, o, maximized))
         .child(body);
-    if s.pipeline_modal {
-        root = root.child(pipeline_modal(s, o));
-    }
     if s.help_modal {
         root = root.child(help_modal(o));
     }
@@ -11520,8 +11744,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.app_menu_open {
         root = root.child(app_menu_popover(s, o));
     }
+    if s.approval_menu_open {
+        root = root.child(approval_menu_popover(s, o));
+    }
+    if s.model_menu_open {
+        root = root.child(model_menu_popover(s, o));
+    }
     if s.palette_open {
         root = root.child(palette_modal(s, o));
+    }
+    if let Some(pending) = &s.pending_approval {
+        root = root.child(approval_modal(pending, o));
     }
     root
 }
@@ -11607,8 +11840,15 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         s.app_menu_open = false;
         return true;
     }
-    let modal_open = s.pipeline_modal
-        || s.help_modal
+    if s.model_menu_open && matches!(event.key, Key::Escape) {
+        s.model_menu_open = false;
+        return true;
+    }
+    if s.approval_menu_open && matches!(event.key, Key::Escape) {
+        s.approval_menu_open = false;
+        return true;
+    }
+    let modal_open = s.help_modal
         || s.harness_preview_open
         || s.picker.is_some()
         || s.file_menu.is_some()
@@ -11616,6 +11856,9 @@ fn on_key(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         || s.delete_target.is_some()
         || s.delete_session_target.is_some()
         || s.app_menu_open
+        || s.model_menu_open
+        || s.approval_menu_open
+        || s.pending_approval.is_some()
         || s.palette_open;
     if !modal_open
         && s.page == Page::Task

@@ -78,62 +78,6 @@ def _auto_candidates(text: str, limit: int = 30) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Paragraph replacement machinery (Word)
-# ---------------------------------------------------------------------------
-
-
-def replace_in_paragraph(
-    paragraph: Any,
-    find_spans: Any,
-    on_replace: Any = None,
-) -> int:
-    """Replace spans inside one paragraph while keeping per-run formatting.
-
-    ``find_spans(full_text)`` returns ``[(start, end, replacement, value)]``.
-    Spans may cross run boundaries: the first overlapping run keeps its prefix
-    and gains the replacement, middle runs are emptied, the last one keeps its
-    suffix.  ``on_replace(value)`` fires once per applied span.
-    """
-    runs = list(paragraph.runs)
-    if not runs:
-        return 0
-    texts = [run.text or "" for run in runs]
-    if not any(texts):
-        return 0
-    starts: list[int] = []
-    position = 0
-    for text in texts:
-        starts.append(position)
-        position += len(text)
-    spans = find_spans("".join(texts))
-    if not spans:
-        return 0
-    # Apply from the last span backwards so earlier indices stay valid.
-    for start, end, replacement, value in reversed(spans):
-        done = False
-        for idx, _run in enumerate(runs):
-            run_start = starts[idx]
-            run_end = run_start + len(texts[idx])
-            if run_end <= start or run_start >= end:
-                continue
-            if not done:
-                local_start = start - run_start
-                local_end = min(end - run_start, len(texts[idx]))
-                texts[idx] = (
-                    texts[idx][:local_start] + replacement + texts[idx][local_end:]
-                )
-                done = True
-            else:
-                local_end = min(end - run_start, len(texts[idx]))
-                texts[idx] = texts[idx][local_end:]
-        if on_replace is not None:
-            on_replace(value)
-    for run, text in zip(runs, texts):
-        run.text = text
-    return len(spans)
-
-
-# ---------------------------------------------------------------------------
 # Word (.docx)
 # ---------------------------------------------------------------------------
 
@@ -190,6 +134,107 @@ def _docx_paragraphs(doc: Any) -> list[tuple[str, Any]]:
     return entries
 
 
+def _docx_xml_parts(doc: Any) -> list[Any]:
+    """Word XML parts that can contain user-visible paragraphs."""
+    pattern = re.compile(
+        r"^/word/(document|header\d*|footer\d*|footnotes|endnotes|comments)\.xml$"
+    )
+    parts: list[Any] = []
+    try:
+        candidates = list(doc.part.package.parts)
+    except Exception:  # noqa: BLE001
+        return parts
+    for part in candidates:
+        element = getattr(part, "element", None)
+        if element is None:
+            continue
+        if pattern.match(str(getattr(part, "partname", ""))):
+            parts.append(element)
+    return parts
+
+
+def _paragraph_text_nodes(paragraph_el: Any, qn: Any) -> list[Any]:
+    """``w:t`` nodes owned by this paragraph (excluding nested text boxes)."""
+    nodes: list[Any] = []
+    for node in paragraph_el.iter(qn("w:t")):
+        ancestor = node.getparent()
+        while ancestor is not None and ancestor.tag != qn("w:p"):
+            ancestor = ancestor.getparent()
+        if ancestor is paragraph_el:
+            nodes.append(node)
+    return nodes
+
+
+def _replace_in_xml_paragraph(
+    paragraph_el: Any, qn: Any, find_spans: Any, on_replace: Any = None
+) -> int:
+    nodes = _paragraph_text_nodes(paragraph_el, qn)
+    if not nodes:
+        return 0
+    texts = [node.text or "" for node in nodes]
+    if not any(texts):
+        return 0
+    starts: list[int] = []
+    position = 0
+    for text in texts:
+        starts.append(position)
+        position += len(text)
+    spans = find_spans("".join(texts))
+    if not spans:
+        return 0
+    for start, end, replacement, value in reversed(spans):
+        done = False
+        for idx, _node in enumerate(nodes):
+            node_start = starts[idx]
+            node_end = node_start + len(texts[idx])
+            if node_end <= start or node_start >= end:
+                continue
+            if not done:
+                local_start = start - node_start
+                local_end = min(end - node_start, len(texts[idx]))
+                texts[idx] = (
+                    texts[idx][:local_start] + replacement + texts[idx][local_end:]
+                )
+                done = True
+            else:
+                local_end = min(end - node_start, len(texts[idx]))
+                texts[idx] = texts[idx][local_end:]
+        if on_replace is not None:
+            on_replace(value)
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    for node, text in zip(nodes, texts):
+        node.text = text
+        if text[:1].isspace() or text[-1:].isspace():
+            node.set(xml_space, "preserve")
+    return len(spans)
+
+
+def _replace_in_docx(doc: Any, find_spans: Any, on_replace: Any = None) -> int:
+    """Apply span replacement across all Word XML parts (body, tables,
+    headers/footers, text boxes, hyperlinks, footnotes, endnotes, comments)."""
+    from docx.oxml.ns import qn
+
+    total = 0
+    for root in _docx_xml_parts(doc):
+        for paragraph_el in root.iter(qn("w:p")):
+            total += _replace_in_xml_paragraph(paragraph_el, qn, find_spans, on_replace)
+    return total
+
+
+def _docx_xml_text(doc: Any) -> str:
+    from docx.oxml.ns import qn
+
+    lines: list[str] = []
+    for root in _docx_xml_parts(doc):
+        for paragraph_el in root.iter(qn("w:p")):
+            text = "".join(
+                node.text or "" for node in _paragraph_text_nodes(paragraph_el, qn)
+            )
+            if text.strip():
+                lines.append(text)
+    return "\n".join(lines)
+
+
 def inspect_docx(data: bytes) -> dict[str, Any]:
     doc = _open_docx(data)
     entries = _docx_paragraphs(doc)
@@ -197,7 +242,9 @@ def inspect_docx(data: bytes) -> dict[str, Any]:
         {"kind": "text", "label": label, "text": paragraph.text.strip()}
         for label, paragraph in entries[:400]
     ]
-    full_text = "\n".join(paragraph.text for _label, paragraph in entries)
+    full_text = _docx_xml_text(doc) or "\n".join(
+        paragraph.text for _label, paragraph in entries
+    )
     return {
         "file_type": "docx",
         "segments": segments,
@@ -235,32 +282,15 @@ def mask_docx(data: bytes, fields: list[dict[str, Any]], salt: str) -> dict[str,
     ordered = _ordered_fields(fields)
 
     def find_spans(text: str) -> list[tuple[int, int, str, str]]:
-        spans: list[tuple[int, int, str, str]] = []
-        for field in ordered:
-            value = str(field["value"])
-            kind = str(field.get("kind", "token"))
-            start = 0
-            while True:
-                idx = text.find(value, start)
-                if idx < 0:
-                    break
-                spans.append((idx, idx + len(value), replacement(value, kind), value))
-                start = idx + len(value)
-        # 长字段优先，重叠时保留先加入（更长）的跨度。
-        spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
-        result: list[tuple[int, int, str, str]] = []
-        last_end = -1
-        for span in spans:
-            if span[0] >= last_end:
-                result.append(span)
-                last_end = span[1]
-        return result
+        return [
+            (start, end, replacement(value, kind), value)
+            for start, end, value, kind in _field_matches(text, ordered)
+        ]
 
     def on_replace(value: str) -> None:
         counters[value] = counters.get(value, 0) + 1
 
-    for _label, paragraph in _docx_paragraphs(doc):
-        replace_in_paragraph(paragraph, find_spans, on_replace)
+    _replace_in_docx(doc, find_spans, on_replace)
 
     buffer = io.BytesIO()
     doc.save(buffer)
@@ -282,7 +312,6 @@ def mask_docx(data: bytes, fields: list[dict[str, Any]], salt: str) -> dict[str,
 
 def restore_docx(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
     doc = _open_docx(data)
-    entries = _docx_paragraphs(doc)
     items = sorted(mapping.items(), key=lambda kv: len(kv[0]), reverse=True)
 
     def find_spans(text: str) -> list[tuple[int, int, str, str]]:
@@ -305,13 +334,11 @@ def restore_docx(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
                 last_end = span[1]
         return result
 
-    replaced = 0
-    for _label, paragraph in entries:
-        replaced += replace_in_paragraph(paragraph, find_spans)
+    replaced = _replace_in_docx(doc, find_spans)
 
     buffer = io.BytesIO()
     doc.save(buffer)
-    full_text = "\n".join(paragraph.text for _label, paragraph in _docx_paragraphs(doc))
+    full_text = _docx_xml_text(doc)
     unresolved = sum(
         1 for match in DOC_TOKEN_RE.finditer(full_text) if match.group(0) not in mapping
     )
@@ -344,6 +371,35 @@ def _pdf_rect(values: tuple[float, float, float, float]) -> Any:
     return pymupdf.Rect(values)
 
 
+class _RectGrid:
+    """Spatial hash for redaction rectangles (avoids O(n²) overlap scans)."""
+
+    def __init__(self, cell: float = 32.0) -> None:
+        self.cell = cell
+        self._cells: dict[tuple[int, int], list[Any]] = {}
+
+    def _keys(self, rect: Any) -> Any:
+        size = self.cell
+        for gx in range(int(rect.x0 // size), int(rect.x1 // size) + 1):
+            for gy in range(int(rect.y0 // size), int(rect.y1 // size) + 1):
+                yield (gx, gy)
+
+    def intersects(self, rect: Any) -> bool:
+        for key in self._keys(rect):
+            for other in self._cells.get(key, ()):
+                if rect.intersects(other):
+                    return True
+        return False
+
+    def add(self, rect: Any) -> None:
+        for key in self._keys(rect):
+            self._cells.setdefault(key, []).append(rect)
+
+
+def _normalize_pdf_text(text: str) -> str:
+    return re.sub(r"\s+", "", text or "")
+
+
 def _pdf_fontsize(rect: Any, text_length: int) -> float:
     by_height = max(4.0, rect.height * 0.8)
     by_width = rect.width / max(1, text_length) / 0.62
@@ -374,7 +430,9 @@ def _draw_fitted_text(page: Any, rect: Any, text: str) -> None:
     page_width = float(page.rect.width)
     if x + width > page_width - 3:
         x = max(3.0, page_width - 3 - width)
-    baseline = float(rect.y0) + max(size, min(float(rect.height) * 0.8, float(rect.height) - 1))
+    baseline = float(rect.y0) + max(
+        size, min(float(rect.height) * 0.8, float(rect.height) - 1)
+    )
     page.insert_text(
         (x, baseline),
         text,
@@ -443,7 +501,47 @@ def _field_matches(
     return result
 
 
-def _ocr_lines_by_page(ocr_result: dict[str, Any] | None) -> dict[int, list[dict[str, Any]]]:
+def _ocr_char_weight(ch: str) -> float:
+    """Relative advance width estimate for an OCR character."""
+    if ch.isspace():
+        return 0.5
+    code = ord(ch)
+    if code < 128:
+        if ch.isupper():
+            return 0.62
+        if ch.isalnum():
+            return 0.55
+        if ch in ".,:;'!|":
+            return 0.28
+        return 0.4
+    return 1.0
+
+
+def _ocr_span_x(
+    x0: float, x1: float, text: str, start: int, end: int
+) -> tuple[float, float] | None:
+    """Map a character span in OCR line text to an x range inside its bbox.
+
+    Whole-line OCR boxes include mixed ASCII/CJK characters with different
+    advances; treating every character as equal width shifts redactions of
+    headings like ``6.2 云计算安全扩展要求``.  Weight ASCII narrower than CJK
+    so the sub-span lands on the right glyphs.
+    """
+    weights = [_ocr_char_weight(ch) for ch in text]
+    total = sum(weights)
+    if total <= 0 or x1 <= x0:
+        return None
+    start = max(0, min(start, len(text)))
+    end = max(start, min(end, len(text)))
+    before = sum(weights[:start])
+    upto = sum(weights[:end])
+    width = x1 - x0
+    return x0 + width * before / total, x0 + width * upto / total
+
+
+def _ocr_lines_by_page(
+    ocr_result: dict[str, Any] | None,
+) -> dict[int, list[dict[str, Any]]]:
     if not isinstance(ocr_result, dict):
         return {}
     pages: dict[int, list[dict[str, Any]]] = {}
@@ -480,12 +578,22 @@ def mask_pdf(
 
     ordered = _ordered_fields(fields)
     ocr_pages = _ocr_lines_by_page(ocr_result)
+    from mgiaudit import doc_ocr as _doc_ocr
+
     total = 0
+    residual: set[str] = set()
     try:
         for page_idx, page in enumerate(doc, 1):
             placed: list[Any] = []
+            grid = _RectGrid()
             draws: list[tuple[Any, str]] = []
-            has_text = bool(page.get_text("text").strip())
+            raw_text = page.get_text("text")
+            # A garbled text layer (broken font encoding) cannot be searched
+            # by ``search_for``: use the OCR line boxes for that page instead,
+            # just like an image-only scan.
+            has_text = bool(raw_text.strip()) and not _doc_ocr.page_text_is_garbled(
+                raw_text
+            )
             if has_text:
                 for field in ordered:
                     value = str(field["value"])
@@ -494,13 +602,15 @@ def mask_pdf(
                     except Exception:  # noqa: BLE001 - 单字段检索失败不影响其它字段
                         rects = []
                     for rect in rects:
-                        if any(rect.intersects(other) for other in placed):
+                        if grid.intersects(rect):
                             continue
                         text = replacement(value, str(field.get("kind", "token")))
                         try:
                             page.add_redact_annot(rect, fill=(1, 1, 1))
                         except Exception:  # noqa: BLE001 - 跳过无法标注的位置
+                            residual.add(value)
                             continue
+                        grid.add(rect)
                         placed.append(rect)
                         if text is not None:
                             draws.append((rect, text))
@@ -515,29 +625,39 @@ def mask_pdf(
                 for line in ocr_pages.get(page_idx, []):
                     line_text = str(line.get("text") or "")
                     bbox = line.get("bbox")
-                    if not line_text or not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+                    if (
+                        not line_text
+                        or not isinstance(bbox, (list, tuple))
+                        or len(bbox) < 4
+                    ):
                         continue
                     x0, y0, x1, y1 = (float(v) for v in bbox[:4])
                     if x1 <= x0 or y1 <= y0:
                         continue
                     matches = _field_matches(line_text, ordered)
-                    n_chars = max(1, len(line_text))
                     for start, end, value, kind in matches:
+                        span_x = _ocr_span_x(x0, x1, line_text, start, end)
+                        if span_x is None:
+                            residual.add(value)
+                            continue
+                        rx0, rx1 = span_x
                         rect = _pdf_rect(
                             (
-                                x0 + (x1 - x0) * start / n_chars - 1,
+                                max(x0, rx0 - 1),
                                 y0 - 1,
-                                x0 + (x1 - x0) * end / n_chars + 1,
+                                min(x1, rx1 + 1),
                                 y1 + 1,
                             )
                         )
-                        if any(rect.intersects(other) for other in placed):
+                        if grid.intersects(rect):
                             continue
                         text = replacement(value, kind)
                         try:
                             page.add_redact_annot(rect, fill=(1, 1, 1))
                         except Exception:  # noqa: BLE001 - 跳过无法标注的位置
+                            residual.add(value)
                             continue
+                        grid.add(rect)
                         placed.append(rect)
                         if text is not None:
                             draws.append((rect, text))
@@ -547,6 +667,15 @@ def mask_pdf(
                     for rect, text in draws:
                         _draw_fitted_text(page, rect, text)
             total += len(placed)
+        if ordered:
+            normalized = _normalize_pdf_text(
+                "\n".join(page.get_text("text") for page in doc)
+            )
+            for field in ordered:
+                value = str(field["value"])
+                needle = _normalize_pdf_text(value)
+                if needle and needle in normalized:
+                    residual.add(value)
         content = doc.tobytes()
     finally:
         doc.close()
@@ -563,6 +692,7 @@ def mask_pdf(
         "tokens": tokens,
         "stats": stats,
         "total": sum(item["replacements"] for item in stats),
+        "residual": sorted(residual),
     }
 
 
@@ -577,6 +707,7 @@ def restore_pdf(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
     try:
         for page in doc:
             placed: list[Any] = []
+            grid = _RectGrid()
             draws: list[tuple[Any, str]] = []
             for token, original in items:
                 try:
@@ -584,12 +715,13 @@ def restore_pdf(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
                 except Exception:  # noqa: BLE001
                     rects = []
                 for rect in rects:
-                    if any(rect.intersects(other) for other in placed):
+                    if grid.intersects(rect):
                         continue
                     try:
                         page.add_redact_annot(rect, fill=(1, 1, 1))
                     except Exception:  # noqa: BLE001 - 无法标注则跳过
                         continue
+                    grid.add(rect)
                     placed.append(rect)
                     draws.append((rect, original))
                     replaced += 1
@@ -609,9 +741,7 @@ def restore_pdf(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
     try:
         for page in check:
             text = page.get_text("text")
-            for match in PDF_TOKEN_RE.finditer(text):
-                if match.group(0) not in mapping:
-                    unresolved += 1
+            unresolved += len(PDF_TOKEN_RE.findall(text))
     finally:
         check.close()
     return {"content": content, "replaced": replaced, "unresolved": unresolved}

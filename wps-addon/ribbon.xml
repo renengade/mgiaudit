@@ -1,0 +1,14 @@
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
+    <ribbon startFromScratch="false">
+        <tabs>
+            <tab id="mgiauditTab" label="MGI Audit">
+                <group id="mgiauditMaskGroup" label="数据脱敏">
+                    <button id="btnMask" label="数据脱敏" onAction="OnAction" getEnabled="OnGetEnabled" getVisible="OnGetVisible" getImage="GetImage" size="large"/>
+                </group>
+                <group id="mgiauditRestoreGroup" label="数据还原">
+                    <button id="btnRestore" label="数据还原" onAction="OnAction" getEnabled="OnGetEnabled" getVisible="OnGetVisible" getImage="GetImage" size="large"/>
+                </group>
+            </tab>
+        </tabs>
+    </ribbon>
+</customUI>

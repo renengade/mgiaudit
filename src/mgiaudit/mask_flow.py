@@ -139,16 +139,24 @@ def inspect_headers(
         df = read_excel_smart(excel_path, sheet_name)
         masker = Masker(cfg, sheet_name=sheet_name)
         policies = masker.classify(df)
+        col_stats = masker._col_stats
         sample_position = _sample_row_position(df) if include_samples else None
         columns: list[dict[str, Any]] = []
         for idx, col in enumerate(df.columns, start=1):
             policy = policies[col]
+            cached = col_stats.get(str(col), {})
+            non_null = cached.get("non_null")
+            unique = cached.get("nunique")
+            if non_null is None:
+                non_null = int(df[col].notna().sum())
+            if unique is None:
+                unique = int(df[col].nunique(dropna=True))
             entry: dict[str, Any] = {
                 "index": idx,
                 "name": str(col),
                 "dtype": str(df[col].dtype),
-                "non_null": int(df[col].notna().sum()),
-                "unique": int(df[col].nunique(dropna=True)),
+                "non_null": int(non_null),
+                "unique": int(unique),
                 "kind": policy.kind,
                 "type": policy.ptype,
                 "note": policy.note,
@@ -364,16 +372,20 @@ def _apply_command(
         raise ValueError(f"用法：{command} <列>")
     targets = _parse_selector(args, columns)
     for name in targets:
+        origin = next(c for c in columns if c["name"] == name)
         if kind == "auto":
             # Restore the auto-suggested policy for that column.
-            origin = next(c for c in columns if c["name"] == name)
             state[name] = {
                 "kind": origin["kind"],
-                "type": "generic",
+                "type": origin["type"],
                 "note": origin["note"],
             }
         else:
-            state[name] = {"kind": kind, "type": "generic", "note": ""}
+            state[name] = {
+                "kind": kind,
+                "type": state.get(name, {}).get("type") or origin["type"],
+                "note": "",
+            }
     return active, False, False
 
 
@@ -469,8 +481,11 @@ def _policy_columns(
     for sheet_name, per_col in states.items():
         columns: dict[str, dict[str, Any]] = {}
         for col_name, policy in per_col.items():
-            kind = policy.get("kind", "keep")
-            columns[col_name] = {"kind": kind}
+            entry: dict[str, Any] = {"kind": policy.get("kind", "keep")}
+            ptype = policy.get("type")
+            if ptype:
+                entry["type"] = ptype
+            columns[col_name] = entry
         nested[sheet_name] = columns
     return nested
 
@@ -536,7 +551,18 @@ def cfg_with_policies(
     sheets_cfg = masking.setdefault("sheets", {})
     for sheet_name, per_col in states.items():
         sheet_cfg = sheets_cfg.setdefault(sheet_name, {})
-        sheet_cfg["columns"] = _policy_columns({sheet_name: per_col})[sheet_name]
+        existing_raw = sheet_cfg.get("columns")
+        existing: dict[str, Any] = (
+            copy.deepcopy(existing_raw) if isinstance(existing_raw, dict) else {}
+        )
+        for col_name, policy in _policy_columns({sheet_name: per_col})[
+            sheet_name
+        ].items():
+            base = existing.get(col_name)
+            merged = dict(base) if isinstance(base, dict) else {}
+            merged.update(policy)
+            existing[col_name] = merged
+        sheet_cfg["columns"] = existing
     return new_cfg
 
 
