@@ -8,7 +8,7 @@ mgiaudit 是一个隐私优先的数据分析 Agent：LLM 只看到脱敏样例�
 
 - **隐私边界**：PII 使用一致性 Token，数值 / 日期仅以脱敏形式供模型预览。
 - **本地计算**：`code` 模式下模型只写 pandas 代码，本地在真实数据上执行，结果精确可还原。
-- **Agent 桌面版**：Rune 原生 GPU 客户端 + 隔离的 OpenCode Agent sidecar，支持多轮会话、MCP 工具与沙盒工作区。
+- **Agent 桌面版**：Rune 原生 GPU 客户端 + 进程内嵌 `@opencode/sdk` 的 OpenCode Agent 宿主（Node sidecar）+ 本地 Python MCP 数据面，支持多轮会话、MCP 工具与沙盒工作区。
 - **多格式**：Excel / CSV、Word、PDF 字段级脱敏；扫描版 PDF 自动 OCR；PDF 红色印章自动整块清除。
 - **可审计**：每次运行生成独立加密 vault，可离线还原 Token / 数值 / 日期。
 
@@ -36,7 +36,7 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 首次运行自动构建 Rune 原生客户端（需 Rust 工具链；Linux / WSL 需 `libxkbcommon0`、`libwayland-client0`）。
 
 - 桌面壳参考 OpenCode Rune 桌面版布局：顶部应用菜单 / 命令面板 / 标签栏，左侧核心功能菜单与会话列表，全屏分组设置页（外观、输入与会话、Agent Harness、LLM API、工作区、日志、关于），保留 mgiaudit 字标与全部脱敏 / 还原功能；默认 OpenCode Dark 主题。
-- 真实 Agent 对话需要 OpenCode v2+ CLI（`opencode`，可用 `MGIAUDIT_OPENCODE_BIN` 指定路径）。
+- 真实 Agent 对话使用官方 `@opencode/sdk` 进程内宿主（`sdk-bridge/`，不再依赖 `opencode` CLI；需要本机 Node.js ≥ 22，首次执行 `cd sdk-bridge && npm install`；可用 `MGIAUDIT_NODE_BIN` 指定 node）。
 - Agent 的文件读写与 bash 走会话级沙盒，`sandbox_bash` 依赖 bubblewrap（`sudo apt install bubblewrap`），缺失时拒绝执行。
 - Windows 原生客户端见 [WINDOWS.md](WINDOWS.md)；桌面功能与设置见 [docs/desktop.md](docs/desktop.md)。
 - 配置目录默认 Windows `%APPDATA%\mgiaudit-desktop`（WSL 后端为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop`），默认工作区 `%USERPROFILE%\Documents\mgiaudit`。

@@ -165,69 +165,118 @@ def test_opencode_version_gate_and_mcp_revision():
     assert "/workspace" in opencode_bridge.AGENT_SYSTEM_PROMPT
 
 
-def test_generated_config_is_accepted_by_opencode_cli(tmp_path):
-    """Contract check against the installed OpenCode CLI (skips when absent)."""
-    binary = os.environ.get("MGIAUDIT_OPENCODE_BIN") or shutil.which("opencode")
-    if not binary or not os.access(binary, os.X_OK):
-        pytest.skip("opencode CLI not installed")
+def test_opencode_sdk_host_runs_session_with_mcp_tools(tmp_path, monkeypatch):
+    """End-to-end contract check against the in-process @opencode/sdk host."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    try:
+        opencode_bridge._require_sdk_bridge()
+        opencode_bridge.find_node_binary()
+    except opencode_bridge.OpenCodeError as exc:
+        pytest.skip(str(exc))
+
+    seen_tools: list[str] = []
+    system_prompts: list[str] = []
+
+    class FakeProvider(BaseHTTPRequestHandler):
+        def log_message(self, *args):  # noqa: D401
+            return
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except ValueError:
+                body = {}
+            tools = body.get("tools") or []
+            names = [
+                str((item.get("function") or {}).get("name") or "")
+                for item in tools
+                if isinstance(item, dict)
+            ]
+            if names and not seen_tools:
+                seen_tools.extend(names)
+            for message in body.get("messages") or []:
+                if isinstance(message, dict) and message.get("role") == "system":
+                    text = str(message.get("content") or "")
+                    if "mgiaudit 本地的隐私安全数据分析助手" in text:
+                        system_prompts.append(text)
+                        break
+            content = "已收到测试请求。" if tools else "标题生成"
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+
+                def event(payload):
+                    self.wfile.write(
+                        ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode()
+                    )
+                    self.wfile.flush()
+
+                event({"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
+                       "model": body.get("model", "demo"), "choices": [{"index": 0,
+                       "delta": {"role": "assistant", "content": content}, "finish_reason": None}]})
+                event({"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
+                       "model": body.get("model", "demo"), "choices": [{"index": 0,
+                       "delta": {}, "finish_reason": "stop"}],
+                       "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            payload = json.dumps(
+                {
+                    "id": "chatcmpl-test",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": body.get("model", "demo"),
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeProvider)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("MGIAUDIT_DESKTOP_HOME", str(tmp_path / "desktop-home"))
     llm = {
-        "base_url": "https://example.test/v1",
+        "base_url": f"http://127.0.0.1:{server.server_address[1]}/v1",
         "model": "demo-model",
         "api_key": "sk-test",
+        "reasoning_effort": "low",
+        "timeout": 30,
     }
-    config, _digest = opencode_bridge.build_config(
-        llm, "http://127.0.0.1:9", python_exe=sys.executable
-    )
-    home = tmp_path / "home"
-    config_dir = tmp_path / "config" / "opencode"
-    work = tmp_path / "work"
-    for path in (
-        home,
-        config_dir,
-        work,
-        tmp_path / "data",
-        tmp_path / "state",
-        tmp_path / "cache",
-    ):
-        path.mkdir(parents=True, exist_ok=True)
-    config_path = config_dir / "opencode.jsonc"
-    config_path.write_text(
-        json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    env = dict(os.environ)
-    env.update(
-        {
-            "HOME": str(home),
-            "XDG_CONFIG_HOME": str(tmp_path / "config"),
-            "XDG_DATA_HOME": str(tmp_path / "data"),
-            "XDG_STATE_HOME": str(tmp_path / "state"),
-            "XDG_CACHE_HOME": str(tmp_path / "cache"),
-            "MGIAUDIT_PROVIDER_KEY": "sk-test",
-        }
-    )
-    proc = subprocess.run(
-        [binary, "debug", "config", "--standalone"],
-        cwd=str(work),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert proc.returncode == 0, proc.stderr[-1200:]
-    docs = json.loads(proc.stdout)
-    doc = next(item for item in docs if str(item.get("path") or "") == str(config_path))
-    info = doc["info"]
-    assert info["default_agent"] == "mgiaudit"
-    agent = info["agents"]["mgiaudit"]
-    assert agent["mode"] == "primary"
-    assert agent["permissions"] == [
-        {"action": "*", "resource": "*", "effect": "deny"},
-        {"action": "mgiaudit_*", "resource": "*", "effect": "allow"},
-    ]
-    assert "mgiaudit_sandbox_bash" in agent["system"]
-    mcp = info["mcp"]["servers"]["mgiaudit"]
-    assert mcp["codemode"] is False
-    assert mcp["protocol"] == "legacy"
+    try:
+        opencode_bridge.shutdown()
+        runtime = opencode_bridge.ensure_server(llm, "http://127.0.0.1:9")
+        assert runtime["version"].startswith("2.")
+        assert runtime["sdk_version"] == opencode_bridge._sdk_version()
+        base, password = opencode_bridge.client(llm, "http://127.0.0.1:9")
+        sid = opencode_bridge.create_session(
+            base, password, directory=str(opencode_bridge.work_dir()), effort="low"
+        )
+        assert opencode_bridge.get_session(base, password, sid)["id"] == sid
+        mid = opencode_bridge.send_prompt(base, password, sid, "你好")
+        opencode_bridge.wait_session(base, password, sid, timeout=30, prompt_message_id=mid)
+        messages = opencode_bridge.fetch_messages(base, password, sid)
+        turn = opencode_bridge.extract_turn(messages, prompt_message_id=mid)
+        assert turn["answer"] == "已收到测试请求。"
+        assert any("mgiaudit_run_code" == name for name in seen_tools)
+        assert "mgiaudit_sandbox_bash" in seen_tools
+        assert system_prompts and "mgiaudit 本地的隐私安全数据分析助手" in system_prompts[0]
+        opencode_bridge.delete_session(base, password, sid)
+        assert opencode_bridge.get_session(base, password, sid) is None
+    finally:
+        opencode_bridge.shutdown()
+        server.shutdown()
+        server.server_close()
 
 
 def test_extract_turn_handles_tools_text_and_errors():

@@ -7966,8 +7966,8 @@ fn about_card(s: &State, o: Pal) -> El {
         .child(about_row(
             tr("Agent 核心", "Agent core"),
             tr(
-                "OpenCode v2 sidecar + 专用 mgiaudit agent + 本地 MCP 工具（数据集 / run_code / 沙盒读写与 bash）",
-                "OpenCode v2 sidecar + dedicated mgiaudit agent + local MCP tools (datasets / run_code / sandbox read-write & bash)",
+                "OpenCode SDK 宿主 + 专用 mgiaudit agent + 本地 MCP 工具（数据集 / run_code / 沙盒读写与 bash）",
+                "OpenCode SDK host + dedicated mgiaudit agent + local MCP tools (datasets / run_code / sandbox read-write & bash)",
             )
             .to_owned(),
             o,

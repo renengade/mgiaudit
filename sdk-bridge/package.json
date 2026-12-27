@@ -1,0 +1,13 @@
+{
+  "name": "mgiaudit-sdk-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "In-process OpenCode SDK host bridged to the mgiaudit Python daemon over stdio JSON lines",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@opencode/sdk": "2.6.7"
+  }
+}

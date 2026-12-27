@@ -1658,7 +1658,7 @@ def _conversation_context(
 def agent_run(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     """Run agent requests on the OpenCode agent core.
 
-    Every real-model request goes through the OpenCode sidecar. The only
+    Every real-model request goes through the embedded OpenCode SDK host. The only
     exception is the explicitly offline ``mock`` fixture used by tests/offline
     demos, which never calls a model and is not a second agent backend.
     """
@@ -2630,7 +2630,7 @@ def _restore_json_tokens(value: Any, mapping: dict[str, str]) -> Any:
 
 
 def mcp_tool_call(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
-    """Dispatch one MCP tool call from the OpenCode sidecar (local loopback)."""
+    """Dispatch one MCP tool call from the OpenCode SDK host (local loopback)."""
     from mgiaudit import agent_datasets, agent_sandbox
 
     name = str(payload.get("name") or "").strip()

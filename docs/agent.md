@@ -1,17 +1,17 @@
 # Agent 架构
 
-桌面版的真实模型请求统一由隔离的 OpenCode Agent 执行；本地 Python 守护进程负责数据、沙盒、会话与结果还原。
+桌面版的真实模型请求统一由进程内嵌的官方 `@opencode/sdk` Agent 宿主执行；本地 Python 守护进程负责数据、沙盒、会话与结果还原。
 
 ## 运行方式
 
-- 守护进程启动 / 复用隔离的 `opencode serve` sidecar（独立 HOME / XDG / 配置 / SQLite / 随机端口与密码，位于 `%APPDATA%\mgiaudit-desktop\opencode\`；WSL 下为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop/opencode/`）。
-- 需要 OpenCode v2+ CLI（`opencode` 或 `MGIAUDIT_OPENCODE_BIN`）；启动时通过 `/api/info` 校验版本。
-- MCP 工具清单或提示词变化会改变配置指纹，自动重启 sidecar。
+- 守护进程启动 / 复用隔离的 OpenCode SDK 宿主：`sdk-bridge/host.mjs` 在独立 Node 子进程内调用 `OpenCode.create()`，通过 stdio JSON-RPC 承载会话、prompt、wait、interrupt 与消息历史；独立 HOME / XDG / SQLite 位于 `%APPDATA%\mgiaudit-desktop\opencode\`（WSL 下为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop/opencode/`）。无 `opencode serve` CLI 子进程、无回环 HTTP 监听端口。
+- 需要 Node.js ≥ 22 与 `sdk-bridge` 依赖（首次 `cd sdk-bridge && npm install`；可用 `MGIAUDIT_NODE_BIN` 指定 node）。
+- MCP 工具清单或提示词变化会改变配置指纹，自动重启 SDK 宿主。
 - 仅保留显式 `mock` 离线夹具（测试 / 演示，不调用模型），没有其他 Agent 后端或切换开关。
 
 ## 专用 Agent 与 MCP 工具
 
-OpenCode 侧使用 primary agent `mgiaudit`：权限先 `*` deny，再只允许 `mgiaudit_*`；不开放原生 read / edit / shell / write / webfetch / websearch / subagent。
+OpenCode 侧使用 primary agent `mgiaudit`（通过 SDK 配置 `agents.mgiaudit`）：权限先 `*` deny，再只允许 `mgiaudit_*`；不开放原生 read / edit / shell / write / webfetch / websearch / subagent。
 
 本地 MCP stdio 服务：`src/mgiaudit/mcp_server.py`（`codemode: false`）。
 

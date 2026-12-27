@@ -1,27 +1,28 @@
-"""OpenCode server sidecar bridge for the mgiaudit agent backend.
+"""OpenCode SDK host bridge for the mgiaudit agent backend.
 
-The desktop daemon launches an isolated ``opencode serve`` process (its own
-HOME/XDG dirs, config, SQLite store and password), configured with a dedicated
-``mgiaudit`` primary agent whose only allowed tools are the mgiaudit MCP tools.
-Requests and responses are proxied through this module so raw files never reach
-the OpenCode agent or the cloud model.
+The desktop daemon runs an embedded ``@opencode/sdk`` host in a small Node
+child process (``sdk-bridge/host.mjs``) and talks to it over line-delimited
+JSON RPC on stdio.  There is no ``opencode serve`` CLI subprocess, no HTTP
+loopback listener and no second agent loop in Python: session creation,
+prompting, waiting, interrupts and message history are the official SDK API.
+
+mgiaudit still owns the local data plane in Python: dataset preparation,
+masking, vault restoration, sandbox tools and the MCP tool server.  OpenCode is
+configured with a dedicated primary agent ``mgiaudit`` whose only allowed tools
+are ``mgiaudit_*``; raw files never reach the model or cloud provider.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,7 +30,13 @@ from mgiaudit.wincompat import popen_session_kwargs, secure_fd
 
 _LOCK = threading.RLock()
 _RUNTIME: dict[str, Any] | None = None
-_PASSWORD_RE = re.compile(r"server password\s+(\S+)")
+
+SDK_BRIDGE_DIR = Path(__file__).resolve().parents[3] / "sdk-bridge"
+SDK_HOST = SDK_BRIDGE_DIR / "host.mjs"
+SDK_VERSION_FALLBACK = "2.6.7"
+
+# mgiaudit agent sessions follow the OpenCode v2 API/config contract.
+MIN_OPENCODE_MAJOR = 2
 
 
 class OpenCodeError(RuntimeError):
@@ -60,11 +67,6 @@ AGENT_SYSTEM_PROMPT = """\
 6. 必须遵守用户消息中提供的 Harness 约束（语言/风格/文件策略/引用依据/工作区规则/技能）。
 """
 
-# mgiaudit integrates with the OpenCode v2 HTTP API and v2 configuration schema.
-# We intentionally do not pin an upper version: upgrades follow `opencode`
-# releases, and older v1 servers are rejected with an actionable error.
-MIN_OPENCODE_MAJOR = 2
-
 
 def parse_opencode_version(value: Any) -> int | None:
     """Return the semantic major version from strings like ``2.6.7``/``v2.6.7``."""
@@ -81,7 +83,7 @@ def version_supported(value: Any, *, min_major: int = MIN_OPENCODE_MAJOR) -> boo
 
 
 def _mcp_revision() -> str:
-    """Fingerprint the local MCP tool catalog so the sidecar restarts when it changes."""
+    """Fingerprint the local MCP tool catalog so the SDK host restarts when it changes."""
     from mgiaudit import __version__, mcp_server
 
     payload = json.dumps(
@@ -106,28 +108,6 @@ def _base_dir() -> Path:
 
 def _project_root() -> Path:
     return Path(__file__).resolve().parents[3]
-
-
-def find_opencode_binary() -> str:
-    candidates: list[str] = []
-    env = os.environ.get("MGIAUDIT_OPENCODE_BIN", "").strip()
-    if env:
-        candidates.append(env)
-    which = shutil.which("opencode")
-    if which:
-        candidates.append(which)
-    home = Path.home()
-    candidates.append(str(home / ".opencode" / "bin" / "opencode"))
-    candidates.append(str(home / ".opencode" / "bin" / "opencode.exe"))
-    candidates.append(str(_project_root() / "opencode"))
-    candidates.append(str(_project_root() / "opencode.exe"))
-    for item in candidates:
-        path = Path(item).expanduser()
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-    raise OpenCodeError(
-        "未找到 opencode 可执行文件。请安装 OpenCode CLI 或设置 MGIAUDIT_OPENCODE_BIN。"
-    )
 
 
 def _model_variants() -> list[dict[str, Any]]:
@@ -253,62 +233,214 @@ def _write_private(path: Path, text: str) -> None:
                 pass
 
 
-def _auth_header(password: str) -> str:
-    token = base64.b64encode(f"opencode:{password}".encode()).decode()
-    return f"Basic {token}"
-
-
-def _request(
-    base: str,
-    password: str,
-    method: str,
-    path: str,
-    body: Any = None,
-    *,
-    timeout: float = 30.0,
-) -> Any:
-    url = base.rstrip("/") + path
-    data = None
-    headers = {"Authorization": _auth_header(password)}
-    if body is not None:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, method=method, headers=headers)
+def _sdk_version() -> str:
     try:
-        with urllib.request.urlopen(
-            request, timeout=max(0.5, float(timeout))
-        ) as response:
-            raw = response.read()
-            if not raw:
-                return None
-            text = raw.decode("utf-8", "replace")
-            return json.loads(text) if text.strip() else None
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:1200]
-        if exc.code == 404:
-            raise OpenCodeSessionMissing(f"OpenCode 404: {detail}") from exc
-        raise OpenCodeError(f"OpenCode HTTP {exc.code}: {detail}") from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise TimeoutError("opencode request timed out") from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise TimeoutError("opencode request timed out") from exc
-        raise OpenCodeError(f"OpenCode 连接失败：{exc.reason}") from exc
+        pkg = json.loads((SDK_BRIDGE_DIR / "package.json").read_text(encoding="utf-8"))
+        raw = str((pkg.get("dependencies") or {}).get("@opencode/sdk") or "")
+        return raw.lstrip("~^") or SDK_VERSION_FALLBACK
+    except (OSError, ValueError):
+        return SDK_VERSION_FALLBACK
 
 
-def _server_info(base: str, password: str) -> dict[str, Any] | None:
+def find_node_binary() -> str:
+    """Locate a Node.js >= 22 runtime for the OpenCode SDK bridge process."""
+    candidates: list[str] = []
+    env = os.environ.get("MGIAUDIT_NODE_BIN", "").strip()
+    if env:
+        candidates.append(env)
+    for name in ("node", "node.exe"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(found)
+    home = Path.home()
+    candidates += [
+        str(home / ".opencode" / "bin" / "node"),
+        str(home / ".local" / "bin" / "node"),
+        str(home / ".bun" / "bin" / "node"),
+    ]
+    for item in candidates:
+        path = Path(item).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    raise OpenCodeError(
+        "未找到 Node.js 运行时（需要 Node >= 22 运行 @opencode/sdk）。"
+        "请安装 Node.js，或通过 MGIAUDIT_NODE_BIN 指定 node 路径。"
+    )
+
+
+def _require_sdk_bridge() -> None:
+    if not SDK_HOST.is_file():
+        raise OpenCodeError(f"缺少 OpenCode SDK bridge：{SDK_HOST}")
+    sdk_pkg = SDK_BRIDGE_DIR / "node_modules" / "@opencode" / "sdk" / "package.json"
+    if not sdk_pkg.is_file():
+        raise OpenCodeError(
+            "尚未安装 @opencode/sdk 依赖。请在 sdk-bridge 目录执行 `npm install` 后重试。"
+        )
+
+
+def _is_session_missing(error: Any) -> bool:
+    if not isinstance(error, dict):
+        return False
+    text = f"{error.get('name', '')} {error.get('tag', '')} {error.get('message', '')}"
+    return "SessionNotFound" in text or "Session not found" in text
+
+
+class _SdkProcess:
+    """One Node child running sdk-bridge/host.mjs, speaking JSON lines."""
+
+    def __init__(
+        self,
+        node_binary: str,
+        env: dict[str, str],
+        cwd: Path,
+        log_path: Path,
+    ) -> None:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(log_path, "ab")  # noqa: SIM115
+        try:
+            os.chmod(log_path, 0o600)
+        except OSError:
+            pass
+        try:
+            self.proc = subprocess.Popen(
+                [node_binary, str(SDK_HOST)],
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=handle,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                **popen_session_kwargs(),
+            )
+        finally:
+            handle.close()
+        self.cond = threading.Condition()
+        self.pending: dict[int, dict[str, Any]] = {}
+        self.abandoned: set[int] = set()
+        self.closed = False
+        self.next_id = 1
+        self.reader = threading.Thread(target=self._read_loop, daemon=True)
+        self.reader.start()
+
+    @property
+    def pid(self) -> int:
+        return int(self.proc.pid)
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None and not self.closed
+
+    def _read_loop(self) -> None:
+        stdout = self.proc.stdout
+        if stdout is None:
+            return
+        try:
+            for line in stdout:
+                text = str(line).strip()
+                if not text:
+                    continue
+                try:
+                    message = json.loads(text)
+                except ValueError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                mid = message.get("id")
+                if mid is None:
+                    continue
+                try:
+                    key = int(mid)
+                except (TypeError, ValueError):
+                    continue
+                with self.cond:
+                    if key in self.abandoned:
+                        self.abandoned.discard(key)
+                    else:
+                        self.pending[key] = message
+                    self.cond.notify_all()
+        finally:
+            with self.cond:
+                self.closed = True
+                self.cond.notify_all()
+
+    def call(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        timeout: float = 30.0,
+    ) -> Any:
+        with self.cond:
+            if self.closed or self.proc.poll() is not None:
+                raise OpenCodeError("OpenCode SDK 宿主进程已退出。")
+            rid = self.next_id
+            self.next_id += 1
+        payload = json.dumps(
+            {"id": rid, "method": method, "params": params or {}}, ensure_ascii=False
+        )
+        try:
+            assert self.proc.stdin is not None
+            self.proc.stdin.write(payload + "\n")
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise OpenCodeError(f"OpenCode SDK 宿主进程写入失败：{exc}") from exc
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self.cond:
+            while rid not in self.pending and not self.closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.abandoned.add(rid)
+                    raise TimeoutError(f"OpenCode SDK {method} timed out")
+                self.cond.wait(timeout=remaining)
+            if rid not in self.pending:
+                raise OpenCodeError("OpenCode SDK 宿主进程已退出。")
+            response = self.pending.pop(rid)
+        if "error" in response:
+            error = response.get("error") or {}
+            message = str(error.get("message") or "OpenCode SDK error")
+            if _is_session_missing(error):
+                raise OpenCodeSessionMissing(message)
+            name = str(error.get("name") or "Error")
+            raise OpenCodeError(f"OpenCode SDK {method} 失败：{name}: {message}")
+        return response.get("result")
+
+    def close(self) -> None:
+        if not self.alive():
+            self._reap()
+            return
+        try:
+            self.call("close", {}, timeout=2.0)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            if self.proc.stdin is not None:
+                self.proc.stdin.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._reap()
+
+    def _reap(self) -> None:
+        self.closed = True
+        try:
+            self.proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.proc.wait(timeout=2.0)
+        except Exception:  # noqa: BLE001
+            try:
+                self.proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _read_state(path: Path) -> dict[str, Any]:
     try:
-        info = _request(base, password, "GET", "/api/info", timeout=2.0)
-    except Exception:  # noqa: BLE001
-        return None
-    if isinstance(info, dict) and info.get("version"):
-        return info
-    return None
-
-
-def _healthy(base: str, password: str) -> bool:
-    info = _server_info(base, password)
-    return bool(info and version_supported(info.get("version")))
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -338,22 +470,8 @@ def _terminate_pid(pid: int) -> None:
             pass
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _read_state(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, Any]:
-    """Return a healthy isolated OpenCode server, starting/restarting as needed."""
+    """Return the live in-process OpenCode SDK host, starting it as needed."""
     global _RUNTIME
     api_key = str(llm_settings.get("api_key") or "").strip()
     if not api_key:
@@ -362,38 +480,27 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
         )
     if not daemon_url:
         raise OpenCodeError("mgiaudit 本地服务地址不可用，无法启动 OpenCode 工具。")
+    _require_sdk_bridge()
     config, config_hash = build_config(llm_settings, daemon_url)
     with _LOCK:
         if (
             _RUNTIME
             and _RUNTIME.get("config_hash") == config_hash
-            and _pid_alive(int(_RUNTIME.get("pid") or 0))
-            and _healthy(
-                str(_RUNTIME.get("base") or ""), str(_RUNTIME.get("password") or "")
-            )
+            and isinstance(_RUNTIME.get("process"), _SdkProcess)
+            and _RUNTIME["process"].alive()
         ):
             return _RUNTIME
+        if _RUNTIME and isinstance(_RUNTIME.get("process"), _SdkProcess):
+            _RUNTIME["process"].close()
+        _RUNTIME = None
+
         base_dir = _base_dir()
         state_path = base_dir / "server.json"
-        old = _RUNTIME or _read_state(state_path)
+        old = _read_state(state_path)
         old_pid = int(old.get("pid") or 0)
-        if old_pid and not _RUNTIME:
-            if old.get("config_hash") == config_hash and _pid_alive(old_pid):
-                base = str(old.get("url") or "")
-                password = str(old.get("password") or "")
-                info = _server_info(base, password) if base and password else None
-                if info and version_supported(info.get("version")):
-                    _RUNTIME = {
-                        "base": base,
-                        "password": password,
-                        "pid": old_pid,
-                        "config_hash": config_hash,
-                        "version": str(info.get("version") or ""),
-                    }
-                    return _RUNTIME
-            _terminate_pid(old_pid)
-        elif old_pid:
-            _terminate_pid(old_pid)
+        if old_pid and old.get("kind") == "opencode-sdk-bridge":
+            if old_pid != os.getpid():
+                _terminate_pid(old_pid)
 
         (base_dir / "config" / "opencode").mkdir(parents=True, exist_ok=True)
         for name in ("home", "data", "state", "cache", "work"):
@@ -414,110 +521,66 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
                 pass
         config_path = base_dir / "config" / "opencode" / "opencode.jsonc"
         _write_private(config_path, json.dumps(config, ensure_ascii=False, indent=2))
-        binary = find_opencode_binary()
-        port = _free_port()
-        log_path = base_dir / "server.log"
+
+        node_binary = find_node_binary()
         env = dict(os.environ)
         env.pop("OPENCODE_SERVER_PASSWORD", None)
         env.pop("OPENCODE_SERVER_URL", None)
         env["HOME"] = str(base_dir / "home")
+        env["USERPROFILE"] = str(base_dir / "home")
         env["XDG_CONFIG_HOME"] = str(base_dir / "config")
         env["XDG_DATA_HOME"] = str(base_dir / "data")
         env["XDG_STATE_HOME"] = str(base_dir / "state")
         env["XDG_CACHE_HOME"] = str(base_dir / "cache")
+        env["APPDATA"] = str(base_dir / "config")
+        env["LOCALAPPDATA"] = str(base_dir / "cache")
         env["MGIAUDIT_PROVIDER_KEY"] = api_key
         env["MGIAUDIT_DAEMON_URL"] = daemon_url
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_handle = open(log_path, "ab")  # noqa: SIM115
+        log_path = base_dir / "sdk-host.log"
+        process = _SdkProcess(node_binary, env, base_dir / "work", log_path)
         try:
-            os.chmod(log_path, 0o600)
-        except OSError:
-            pass
-        try:
-            proc = subprocess.Popen(
-                [
-                    binary,
-                    "serve",
-                    "--hostname",
-                    "127.0.0.1",
-                    "--port",
-                    str(port),
-                ],
-                cwd=str(base_dir / "work"),
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                **popen_session_kwargs(),
+            init = process.call(
+                "init",
+                {
+                    "config": config,
+                    "database_path": str(base_dir / "data" / "opencode.sqlite"),
+                },
+                timeout=60.0,
             )
-        finally:
-            log_handle.close()
-        base = f"http://127.0.0.1:{port}"
-        password = ""
-        server_version = ""
-        unsupported_version = ""
-        deadline = time.time() + 20.0
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                break
-            try:
-                text = log_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                text = ""
-            matches = _PASSWORD_RE.findall(text)
-            if matches:
-                password = matches[-1]
-                info = _server_info(base, password)
-                if info is not None:
-                    version = str(info.get("version") or "")
-                    if version_supported(version):
-                        server_version = version
-                        break
-                    unsupported_version = version or "unknown"
-                    break
-            time.sleep(0.15)
-        if unsupported_version:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-            raise OpenCodeError(
-                f"OpenCode 版本 v{unsupported_version} 不受支持：mgiaudit 基于 OpenCode "
-                f"v{MIN_OPENCODE_MAJOR}+ 的 HTTP/MCP API，请升级 `opencode` 后重试。"
-            )
-        if not password or not _healthy(base, password):
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
+        except Exception as exc:  # noqa: BLE001
+            process.close()
             try:
                 tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
             except OSError:
                 tail = ""
-            tail = _PASSWORD_RE.sub("server password [REDACTED]", tail)
-            raise OpenCodeError(f"OpenCode server 启动失败：{tail.strip()}")
+            raise OpenCodeError(
+                f"OpenCode SDK 宿主启动失败：{exc}" + (f"\n{tail}" if tail else "")
+            ) from exc
+        server_version = str(
+            (init or {}).get("version")
+            or (init or {}).get("sdk_version")
+            or _sdk_version()
+        )
+        if not version_supported(server_version):
+            process.close()
+            raise OpenCodeError(
+                f"OpenCode SDK 版本 v{server_version} 不受支持：mgiaudit 需要 OpenCode v{MIN_OPENCODE_MAJOR}+。"
+            )
         _RUNTIME = {
-            "base": base,
-            "password": password,
-            "pid": int(proc.pid),
+            "process": process,
+            "base": "sdk://mgiaudit",
+            "password": "",
+            "pid": process.pid,
             "config_hash": config_hash,
             "version": server_version,
+            "sdk_version": str((init or {}).get("sdk_version") or _sdk_version()),
         }
         _write_private(
             state_path,
             json.dumps(
                 {
-                    "pid": int(proc.pid),
-                    "url": base,
-                    "password": password,
+                    "kind": "opencode-sdk-bridge",
+                    "pid": process.pid,
                     "config_hash": config_hash,
                     "version": server_version,
                     "started_at": time.time(),
@@ -532,12 +595,11 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
 def shutdown() -> None:
     global _RUNTIME
     with _LOCK:
-        if _RUNTIME and _RUNTIME.get("pid"):
-            _terminate_pid(int(_RUNTIME["pid"]))
+        if _RUNTIME and isinstance(_RUNTIME.get("process"), _SdkProcess):
+            _RUNTIME["process"].close()
         _RUNTIME = None
-        state_path = _base_dir() / "server.json"
         try:
-            state_path.unlink()
+            (_base_dir() / "server.json").unlink()
         except OSError:
             pass
 
@@ -548,14 +610,40 @@ def work_dir() -> Path:
     return path
 
 
+def _runtime_for(base: str) -> tuple[_SdkProcess, dict[str, Any]]:
+    with _LOCK:
+        runtime = _RUNTIME
+        if runtime and isinstance(runtime.get("process"), _SdkProcess):
+            if not base or base == runtime.get("base"):
+                if runtime["process"].alive():
+                    return runtime["process"], runtime
+    raise OpenCodeError("OpenCode SDK 宿主未启动，请配置 API Key 后重试。")
+
+
+def _rpc(
+    base: str, method: str, params: dict[str, Any], *, timeout: float = 30.0
+) -> Any:
+    process, _runtime = _runtime_for(base)
+    return process.call(method, params, timeout=timeout)
+
+
 def delete_if_running(session_id: str) -> None:
     if not session_id:
         return
-    runtime = _RUNTIME or _read_state(_base_dir() / "server.json")
-    base = str(runtime.get("base") or runtime.get("url") or "")
-    password = str(runtime.get("password") or "")
-    if base and password and _healthy(base, password):
-        delete_session(base, password, session_id)
+    try:
+        runtime = _RUNTIME
+        if (
+            runtime
+            and isinstance(runtime.get("process"), _SdkProcess)
+            and runtime["process"].alive()
+        ):
+            delete_session(
+                str(runtime.get("base") or ""),
+                str(runtime.get("password") or ""),
+                session_id,
+            )
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def client(llm_settings: dict[str, Any], daemon_url: str) -> tuple[str, str]:
@@ -573,58 +661,47 @@ def create_session(
     model: dict[str, Any] = {"id": "desktop", "providerID": "mgiaudit"}
     if effort in {"minimal", "low", "medium", "high"}:
         model["variant"] = effort
-    body = {
-        "location": {"directory": directory},
-        "agent": "mgiaudit",
-        "model": model,
-    }
-    data = _request(base, password, "POST", "/api/session", body, timeout=30.0)
-    sid = str(((data or {}).get("data") or {}).get("id") or "")
+    result = _rpc(
+        base,
+        "create_session",
+        {"directory": directory, "agent": "mgiaudit", "model": model},
+        timeout=30.0,
+    )
+    sid = str((result or {}).get("id") or "")
     if not sid:
-        raise OpenCodeError("OpenCode 未返回会话 ID。")
+        raise OpenCodeError("OpenCode SDK 未返回会话 ID。")
     return sid
 
 
 def get_session(base: str, password: str, session_id: str) -> dict[str, Any] | None:
     try:
-        data = _request(
-            base, password, "GET", f"/api/session/{session_id}", timeout=10.0
-        )
+        result = _rpc(base, "get_session", {"session_id": session_id}, timeout=10.0)
     except OpenCodeSessionMissing:
         return None
-    return ((data or {}).get("data") or {}) if isinstance(data, dict) else None
+    session = (result or {}).get("session") if isinstance(result, dict) else None
+    return session if isinstance(session, dict) else None
 
 
 def delete_session(base: str, password: str, session_id: str) -> None:
     try:
-        _request(base, password, "DELETE", f"/api/session/{session_id}", timeout=10.0)
+        _rpc(base, "delete_session", {"session_id": session_id}, timeout=10.0)
     except Exception:  # noqa: BLE001
         pass
 
 
 def send_prompt(base: str, password: str, session_id: str, text: str) -> str:
-    data = _request(
+    result = _rpc(
         base,
-        password,
-        "POST",
-        f"/api/session/{session_id}/prompt",
-        {"text": text},
+        "send_prompt",
+        {"session_id": session_id, "text": text},
         timeout=30.0,
     )
-    payload = (data or {}).get("data") if isinstance(data, dict) else None
-    return str((payload or {}).get("id") or "")
+    return str((result or {}).get("id") or "")
 
 
 def interrupt_session(base: str, password: str, session_id: str) -> None:
     try:
-        _request(
-            base,
-            password,
-            "POST",
-            f"/api/session/{session_id}/interrupt",
-            None,
-            timeout=5.0,
-        )
+        _rpc(base, "interrupt_session", {"session_id": session_id}, timeout=8.0)
     except Exception:  # noqa: BLE001
         pass
 
@@ -662,36 +739,35 @@ def wait_session(
         if remaining <= 0:
             interrupt_session(base, password, session_id)
             raise OpenCodeError("OpenCode agent 执行超时，已停止当前会话。")
+        slice_seconds = min(1.2, remaining)
         try:
-            _request(
+            result = _rpc(
                 base,
-                password,
-                "POST",
-                f"/api/experimental/session/{session_id}/wait",
-                None,
-                timeout=min(1.2, remaining),
+                "wait_session",
+                {"session_id": session_id, "timeout_ms": int(slice_seconds * 1000)},
+                timeout=slice_seconds + 2.0,
             )
-            return
+        except OpenCodeSessionMissing:
+            raise
         except TimeoutError:
             continue
-        except OpenCodeError as exc:
-            # 503 while idle/starting; retry until deadline, 404 is fatal.
-            if "HTTP 404" in str(exc):
-                raise OpenCodeSessionMissing(str(exc)) from exc
+        except OpenCodeError:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.2)
+            continue
+        if isinstance(result, dict) and result.get("idle"):
+            return
 
 
 def fetch_messages(base: str, password: str, session_id: str) -> list[dict[str, Any]]:
-    data = _request(
+    result = _rpc(
         base,
-        password,
-        "GET",
-        f"/api/session/{session_id}/message?limit=200&order=asc",
+        "fetch_messages",
+        {"session_id": session_id, "limit": 200},
         timeout=30.0,
     )
-    items = (data or {}).get("data") if isinstance(data, dict) else None
+    items = (result or {}).get("data") if isinstance(result, dict) else None
     return [item for item in items or [] if isinstance(item, dict)]
 
 

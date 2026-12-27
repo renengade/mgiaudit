@@ -18,6 +18,13 @@
 
 ### Added
 
+- **Agent 核心迁到官方 `@opencode/sdk`**：新增 `sdk-bridge/`（`@opencode/sdk 2.6.7` 进程内宿主），
+  `src/mgiaudit/desktop/opencode_bridge.py` 通过 stdio JSON-RPC 调用官方 SDK 的会话 / prompt / wait /
+  interrupt / message API，不再启动 `opencode serve` CLI 子进程或回环 HTTP 服务；本地 Python 仍负责
+  脱敏数据集、vault 还原、沙盒与 MCP 工具（`mgiaudit_*`）。真实模型请求统一走此宿主，配置或工具指纹
+  变化自动重启；离线 `mock` 仅作为显式测试夹具保留。
+- **安装 `frontend-design` skill**：`.opencode/skills/frontend-design/SKILL.md`（含 LICENSE），
+  可供后续 UI 设计优化任务按需加载。
 - **OpenCode Rune 风格桌面壳**：参考 `opencode-rune/apps/desktop`（`shell/`、`features/settings`）重做桌面端布局与菜单，保留 mgiaudit 字标、配色与全部核心功能：
   - 顶部栏：侧栏开关、应用菜单、命令面板搜索、MGIAUDIT 字标、标签栏（新建对话 / 数据脱敏 / 数据还原 / 文件与下载，设置页追加标签）与 `+` 新建对话、Windows 11 风格窗口按钮。
   - 左侧栏：`MGIADIT AGENT · LOCAL` 头部、核心功能菜单（新建对话 / 数据脱敏 / 数据还原 / 文件与下载）、会话列表与归档管理、底部设置入口。

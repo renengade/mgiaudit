@@ -1,6 +1,6 @@
 # Windows 原生桌面版
 
-发布包提供 `mgiaudit-rune-desktop.exe`（x64）：Rune / OpenCode Rune `session-view` 原生客户端，直接使用 Windows 中文输入法。界面只负责交互；脱敏、vault、OCR、还原与会话仍由 Python 守护进程负责，真实模型对话由隔离的 OpenCode Agent sidecar 执行。
+发布包提供 `mgiaudit-rune-desktop.exe`（x64）：Rune / OpenCode Rune `session-view` 原生客户端，直接使用 Windows 中文输入法。界面只负责交互；脱敏、vault、OCR、还原与会话仍由 Python 守护进程负责，真实模型对话由进程内嵌官方 `@opencode/sdk` 的 OpenCode Agent 宿主执行。
 
 ## 方式 1：连接 WSL 后端（推荐）
 
@@ -46,7 +46,7 @@ python -m venv .venv
 | `MGIAUDIT_PROJECT_ROOT` | Windows 本地项目根目录 |
 | `MGIAUDIT_PYTHON` | Windows 本地 Python 解释器 |
 | `MGIAUDIT_DESKTOP_HOME` | 显式覆盖设置 / daemon 元数据目录（默认 `%APPDATA%\mgiaudit-desktop`） |
-| `MGIAUDIT_OPENCODE_BIN` | OpenCode CLI 路径 |
+| `MGIAUDIT_NODE_BIN` | Node.js（≥22）路径（后端 SDK 宿主使用） |
 
 ## 文件选择
 

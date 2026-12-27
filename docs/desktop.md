@@ -1,6 +1,6 @@
 # 桌面版
 
-Rune 原生 GPU 客户端 + 本地 Python 守护进程 + OpenCode Agent sidecar。启动脚本自动拉起守护进程。
+Rune 原生 GPU 客户端 + 进程内嵌 `@opencode/sdk` 的 OpenCode Agent 宿主 + 本地 Python 守护进程。启动脚本自动拉起守护进程。
 
 ## 界面
 

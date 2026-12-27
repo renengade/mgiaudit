@@ -29,6 +29,6 @@ MGIAUDIT_RUNE_DEBUG=1 ./mgiaudit-rune-desktop        # 使用 debug 构建（含
 | `MGIAUDIT_PICKER_DIR` | 应用内文件选择器初始目录 |
 | `MGIAUDIT_RUNE_FOREGROUND=1` | 前台运行，不后台脱离 |
 | `MGIAUDIT_RUNE_DEBUG=1` | 使用 / 构建 debug 二进制 |
-| `MGIAUDIT_OPENCODE_BIN` | OpenCode CLI 路径（后端使用） |
+| `MGIAUDIT_NODE_BIN` | Node.js（≥22）路径（后端 SDK 宿主使用） |
 
 Windows 原生构建见 [WINDOWS.md](../WINDOWS.md)（GitHub Actions 在 `v*` tag 时构建并发布 `mgiaudit-rune-desktop-windows-x64.zip`）。

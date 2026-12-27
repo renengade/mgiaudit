@@ -12,3 +12,6 @@ data/*.xlsx
 
 # Native Rune desktop
 rune-desktop/target/
+
+# OpenCode SDK bridge deps (npm install in sdk-bridge)
+sdk-bridge/node_modules/
