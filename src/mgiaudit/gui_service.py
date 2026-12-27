@@ -497,6 +497,7 @@ class DocumentArtifact:
     token_count: int
     run_id: str | None = None
     restore_available: bool = False
+    seals_removed: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -891,7 +892,12 @@ def inspect_document(
     base = validate_source_filename(filename)
     kind = source_kind(base)
     try:
-        info = doc_mask.inspect_document(data, kind, include_page_texts=(kind == "pdf"))
+        info = doc_mask.inspect_document(
+            data,
+            kind,
+            include_page_texts=(kind == "pdf"),
+            include_seals=(kind == "pdf"),
+        )
     except RuntimeError as exc:
         raise GuiError(str(exc)) from exc
     except Exception as exc:
@@ -1250,6 +1256,9 @@ def generate_masked_workbook(
             sheet_map,
             content,
         )
+        # Auxiliary policy/schema sheets are no longer written into masked
+        # workbooks; keep them in run metadata for the run-detail UI.
+        meta["policy_rows"] = list(result.get("policies", []) or [])
         _write_private(masked_path, content)
         _write_private(
             meta_path,
@@ -1310,12 +1319,14 @@ def generate_masked_document(
     cfg: dict[str, Any],
     fields: list[dict[str, Any]],
     output_name: str,
+    redact_seals: bool = False,
+    seal_boxes: list[dict[str, Any]] | None = None,
 ) -> DocumentArtifact:
-    """Mask user-specified fields in a Word/PDF upload and save a restorable run.
+    """Mask user-specified fields and optional PDF red seals.
 
     ``token`` fields get consistent ``⟦T:…``/``[T:…]`` tokens written to the
-    local encrypted vault; ``mask`` fields are overwritten with ``▇`` and are
-    not recoverable.  The original upload is never modified.
+    local encrypted vault; ``mask`` fields and detected PDF seals are
+    irreversibly cleared.  The original upload is never modified.
     """
     source_base = validate_source_filename(source_filename)
     output_base = validate_output_name(output_name, source_base)
@@ -1335,12 +1346,15 @@ def generate_masked_document(
             raise GuiError(f"字段重复：{value}。请删除重复项后再生成。")
         seen.add(value)
         clean_fields.append({"value": value, "kind": field_kind})
-    if not clean_fields:
-        raise GuiError("请至少添加一个要脱敏的字段。")
+    seal_requested = kind == "pdf" and (redact_seals or bool(seal_boxes))
+    if not clean_fields and not seal_requested:
+        raise GuiError("请至少添加一个要脱敏的字段（PDF 也可开启自动清除印章）。")
 
     ocr_result: dict[str, Any] | None = None
     ocr_used = False
-    missing_pages = doc_ocr.pdf_pages_requiring_ocr(data) if kind == "pdf" else []
+    missing_pages = (
+        doc_ocr.pdf_pages_requiring_ocr(data) if kind == "pdf" and clean_fields else []
+    )
     if missing_pages:
         if not doc_ocr.ocr_available():
             raise GuiError(
@@ -1378,14 +1392,28 @@ def generate_masked_document(
         salt = secrets.token_hex(32)
         try:
             result = doc_mask.mask_document(
-                data, kind, clean_fields, salt, ocr_result=ocr_result
+                data,
+                kind,
+                clean_fields,
+                salt,
+                ocr_result=ocr_result,
+                redact_seals=bool(redact_seals),
+                seal_boxes=seal_boxes,
             )
         except RuntimeError as exc:
             raise GuiError(str(exc)) from exc
-        if int(result["total"]) <= 0:
+        field_total = int(result["total"])
+        seals_removed = int(result.get("seals_removed") or 0)
+        if field_total <= 0 and seals_removed <= 0:
             raise GuiError(
-                "未在文档中匹配到任何已添加字段（0 处）；请确认字段内容与原文完全一致"
-                "（区分大小写）。若为扫描版 PDF，请核对 OCR 识别出的文字是否准确。"
+                "未在文档中匹配到任何已添加字段，也未检测到可清除的红色印章；"
+                "请确认字段内容与原文完全一致（区分大小写）。若为扫描版 PDF，"
+                "请核对 OCR 识别出的文字是否准确。"
+            )
+        seal_residual = int(result.get("seal_residual") or 0)
+        if seal_residual > 0:
+            raise GuiError(
+                f"检测到 {seal_residual} 页印章区域清除后仍有红色残留，请重试或关闭自动印章检测。"
             )
         residual = [str(v) for v in (result.get("residual") or [])]
         if residual:
@@ -1422,6 +1450,8 @@ def generate_masked_document(
             "vault_file": "vault.enc",
             "masked_size": len(content),
             "fields": [dict(item) for item in clean_fields],
+            "seals_removed": seals_removed,
+            "seal_boxes": list(result.get("seal_boxes") or []),
             "ocr_used": ocr_used,
             "ocr_engine": doc_ocr.OCR_ENGINE_LABEL if ocr_used else None,
         }
@@ -1448,6 +1478,7 @@ def generate_masked_document(
         token_count=len(tokens),
         run_id=run_id,
         restore_available=True,
+        seals_removed=seals_removed,
     )
     record_gui_audit(
         cfg,
@@ -1458,6 +1489,7 @@ def generate_masked_document(
         masked_filename=output_base,
         fields=len(clean_fields),
         replacements=artifact.total_replacements,
+        seals_removed=seals_removed,
         token_count=artifact.token_count,
         ocr_used=ocr_used,
         ocr_engine=doc_ocr.OCR_ENGINE_LABEL if ocr_used else None,

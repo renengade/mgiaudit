@@ -149,9 +149,37 @@
             padding: 8px;
             margin-bottom: 8px;
         }
+        .section-title { font-weight: 600; margin-bottom: 4px; }
         .run-title { font-weight: 600; word-break: break-all; }
         .run-card button { margin-top: 6px; }
         #maskResult .actions, #restoreResult .actions { margin-top: 6px; }
+        .format-tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+        .format-tabs button { flex: 1; padding: 4px 6px; font-size: 12px; }
+        .format-tabs button.active {
+            background: #2563eb;
+            border-color: #2563eb;
+            color: #fff;
+        }
+        .doc-field-row {
+            display: flex;
+            align-items: flex-start;
+            gap: 5px;
+            padding: 4px 0;
+            border-top: 1px solid #f0f0f0;
+            font-size: 12px;
+            word-break: break-all;
+        }
+        .doc-field-row .doc-field-value { flex: 1; }
+        .doc-field-row select {
+            width: 84px;
+            flex: none;
+            padding: 2px;
+            border: 1px solid #d1d5db;
+            border-radius: 4px;
+            font: inherit;
+            background: #fff;
+        }
+        .doc-fields { margin: 8px 0; }
     </style>
 </head>
 <body>
@@ -176,6 +204,12 @@
         </div>
     </details>
 
+    <div id="formatTabs" class="format-tabs">
+        <button id="fmtExcel" type="button">表格</button>
+        <button id="fmtWord" type="button">Word</button>
+        <button id="fmtPdf" type="button">PDF</button>
+    </div>
+
     <div id="message" class="msg" hidden></div>
 
     <section id="maskPanel" hidden>
@@ -191,14 +225,98 @@
     </section>
 
     <section id="restorePanel" hidden>
-        <p class="muted" style="margin-top:0;">选择最近一次脱敏记录，生成还原后的新文件；原脱敏文件不会被修改。</p>
-        <div class="actions">
-            <button id="refreshRuns" type="button">刷新脱敏记录</button>
+        <div class="box">
+            <div class="section-title">还原修改后的工作簿</div>
+            <p class="muted" style="margin:4px 0;">
+                分别选择你修改后的工作簿 C 和它对应的脱敏副本 B（均为 .xlsx）。
+                插件只按你选定的 B 所对应的本地 vault 还原 C，不展示自动推荐记录列表。
+            </p>
+            <div class="actions">
+                <button id="browseProcessedBtn" type="button">浏览选择修改文件 C…</button>
+            </div>
+            <label class="field">修改后的工作簿 C 路径（可核对/修改）
+                <input id="processedPath" type="text" placeholder="C:\...\修改后的文件.xlsx">
+            </label>
+            <div class="actions">
+                <button id="browseMaskedBtn" type="button">浏览选择脱敏副本 B…</button>
+            </div>
+            <label class="field">匹配的脱敏副本 B 路径（可核对/修改）
+                <input id="maskedPath" type="text" placeholder="C:\...\脱敏副本.xlsx">
+            </label>
+            <div class="actions">
+                <button id="restoreProcessedBtn" class="primary" type="button">还原 C 中的脱敏字段</button>
+            </div>
+            <div id="processedInfo" class="muted" style="margin-top:6px;"></div>
         </div>
-        <div id="runsBox" style="margin-top:10px;"></div>
+        <div class="box">
+            <div class="section-title">整档还原某次脱敏副本</div>
+            <p class="muted" style="margin:4px 0;">直接按原脱敏副本还原完整工作簿；原脱敏文件不会被修改。</p>
+            <div class="actions">
+                <button id="refreshRuns" type="button">刷新脱敏记录</button>
+            </div>
+            <div id="runsBox" style="margin-top:10px;"></div>
+        </div>
         <div id="restoreResult" class="result" hidden></div>
     </section>
 
+    <section id="docMaskPanel" hidden>
+        <p class="muted" style="margin-top:0;">
+            选择 Word（.docx）或 PDF（.pdf）文档，读取文本并选择要脱敏的字段；PDF 扫描页会自动 OCR。
+        </p>
+        <div class="actions">
+            <button id="browseDocBtn" type="button">浏览选择文档…</button>
+        </div>
+        <label class="field">文档路径（可核对/修改）
+            <input id="docPath" type="text" placeholder="C:\...\文档.docx 或 文档.pdf">
+        </label>
+        <div class="actions">
+            <button id="docInspectBtn" class="primary" type="button">读取文档</button>
+        </div>
+        <div id="docInfo" class="muted" style="margin-top:6px;"></div>
+        <div id="docFieldsBox" class="doc-fields"></div>
+        <div class="actions">
+            <input id="docCustomField" type="text" placeholder="补充要脱敏的字段原文"
+                   style="flex:1; min-width:90px; padding:4px 6px; border:1px solid #d1d5db; border-radius:4px; font:inherit;">
+            <select id="docCustomKind" style="padding:3px; border:1px solid #d1d5db; border-radius:4px; font:inherit;">
+                <option value="token">Token</option>
+                <option value="mask">▇ 打码</option>
+            </select>
+            <button id="docAddFieldBtn" type="button">添加字段</button>
+        </div>
+        <div class="actions">
+            <button id="docMaskBtn" class="primary" type="button" disabled>生成脱敏文档</button>
+        </div>
+        <div id="docMaskResult" class="result" hidden></div>
+    </section>
+
+    <section id="docRestorePanel" hidden>
+        <div class="box">
+            <div class="section-title">还原修改后的 Word / PDF 文档</div>
+            <p class="muted" style="margin:4px 0;">
+                分别选择修改后的文档 C 和它对应的脱敏副本 B（两者必须同为 .docx 或同为 .pdf）。
+                插件按所选 B 对应的本地 vault 还原 C 中的 Token。
+            </p>
+            <div class="actions">
+                <button id="browseDocModifiedBtn" type="button">浏览选择修改文档 C…</button>
+            </div>
+            <label class="field">修改后的文档 C 路径（可核对/修改）
+                <input id="docModifiedPath" type="text" placeholder="C:\...\修改后的文档.docx">
+            </label>
+            <div class="actions">
+                <button id="browseDocMaskedBtn" type="button">浏览选择脱敏副本 B…</button>
+            </div>
+            <label class="field">匹配的脱敏副本 B 路径（可核对/修改）
+                <input id="docMaskedPath" type="text" placeholder="C:\...\脱敏文档.docx">
+            </label>
+            <div class="actions">
+                <button id="docRestoreBtn" class="primary" type="button">还原文档 C 中的脱敏字段</button>
+            </div>
+            <div id="docRestoreInfo" class="muted" style="margin-top:6px;"></div>
+        </div>
+        <div id="docRestoreResult" class="result" hidden></div>
+    </section>
+
+    <script type="text/javascript" src="connection.js"></script>
     <script type="text/javascript" src="taskpane.js"></script>
 </body>
 </html>

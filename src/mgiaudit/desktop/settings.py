@@ -756,3 +756,34 @@ def clear_daemon_state() -> None:
         daemon_state_path().unlink()
     except OSError:
         pass
+
+
+def sync_wps_connection(info: dict[str, Any]) -> None:
+    """Mirror daemon url/token into an installed WPS add-in if present."""
+    url = str(info.get("url") or "").strip()
+    token = str(info.get("wps_token") or "").strip()
+    if not url or not token:
+        return
+    appdata = _windows_appdata_dir()
+    if appdata is None:
+        return
+    target = (
+        appdata
+        / "kingsoft"
+        / "wps"
+        / "jsaddons"
+        / "mgiaudit_0.1.0"
+        / "ui"
+        / "connection.js"
+    )
+    if not target.parent.is_dir():
+        return
+    line = (
+        "window.MGI_WPS_CONNECTION = "
+        + json.dumps({"url": url, "token": token}, ensure_ascii=False)
+        + ";\n"
+    )
+    try:
+        target.write_text(line, encoding="utf-8")
+    except OSError:
+        pass

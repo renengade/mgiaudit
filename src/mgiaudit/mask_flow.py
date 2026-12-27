@@ -656,7 +656,6 @@ def mask_workbook(
     sheet_vaults: dict[str, dict[str, Any]] = {}
     sheet_salts: dict[str, str] = {}
     policies_rows: list[dict[str, Any]] = []
-    schema_rows: list[dict[str, Any]] = []
     meta: dict[str, Any] = {}
 
     for sheet_name in sheet_names:
@@ -692,17 +691,6 @@ def mask_workbook(
                     "说明": row["说明"],
                 }
             )
-        for _, row in masker.schema_table(original).iterrows():
-            schema_rows.append(
-                {
-                    "工作表": sheet_name,
-                    "列名": row["列名"],
-                    "原始类型": row["原始类型"],
-                    "脱敏方式": row["脱敏方式"],
-                    "语义": row["语义"],
-                    "备注": row["备注"],
-                }
-            )
         meta[sheet_name] = {
             "rows": len(original),
             "cols": len(preview.columns),
@@ -723,8 +711,6 @@ def mask_workbook(
                 sheet_name=written_name,
                 index=False,
             )
-        pd.DataFrame(policies_rows).to_excel(writer, sheet_name="脱敏策略", index=False)
-        pd.DataFrame(schema_rows).to_excel(writer, sheet_name="脱敏后结构", index=False)
 
     saved_vault: Path | None = None
     if vault_path is not None:

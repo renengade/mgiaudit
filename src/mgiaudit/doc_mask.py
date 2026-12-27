@@ -22,8 +22,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import math
 import re
 from typing import Any
+
+import numpy as np
 
 MASK_CHAR = "▇"
 
@@ -400,18 +403,335 @@ def _normalize_pdf_text(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
 
 
+# ---------------------------------------------------------------------------
+# PDF red seal detection / redaction
+# ---------------------------------------------------------------------------
+
+_AUTO_SEAL_DPI = 120
+_SEAL_BLOCK = 4
+_SEAL_KEYWORDS = ("盖章", "签章", "印章", "合同专用章", "公章", "专用章")
+
+
+def _render_red_mask(page: Any, dpi: int) -> np.ndarray | None:
+    try:
+        import pymupdf
+
+        pix = page.get_pixmap(dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, pix.n
+        )
+    except Exception:  # noqa: BLE001 - detection must not break masking
+        return None
+    r = arr[..., 0].astype(np.int16)
+    g = arr[..., 1].astype(np.int16)
+    b = arr[..., 2].astype(np.int16)
+    return (r >= 105) & (r - g >= 28) & (r - b >= 18)
+
+
+def _page_may_contain_red_seal(page: Any, raw_text: str) -> bool:
+    try:
+        if page.get_images(full=True):
+            return True
+        if page.first_annot is not None:
+            return True
+    except Exception:  # noqa: BLE001
+        return True
+    return any(keyword in (raw_text or "") for keyword in _SEAL_KEYWORDS)
+
+
+def _edge_red_strips(red: np.ndarray, page_rect: Any) -> list[Any]:
+    """Clear thin red bleed/slivers touching the page border."""
+    import pymupdf
+
+    height, width = red.shape
+    zoom = _AUTO_SEAL_DPI / 72.0
+    band = max(4, int(round(12.0 * zoom)))
+    gap = max(2, int(round(12.0 * zoom)))
+    max_len = int(round(260.0 * zoom))
+    strips: list[Any] = []
+
+    def add_runs(
+        active_rows: np.ndarray, counts: np.ndarray, vertical: bool, side: int
+    ) -> None:
+        indices = np.flatnonzero(active_rows)
+        if not len(indices):
+            return
+        start = prev = int(indices[0])
+        run_count = int(counts[start])
+        runs: list[tuple[int, int, int]] = []
+        for idx in indices[1:]:
+            pos = int(idx)
+            if pos <= prev + gap:
+                prev = pos
+                run_count += int(counts[pos])
+            else:
+                runs.append((start, prev, run_count))
+                start = prev = pos
+                run_count = int(counts[pos])
+        runs.append((start, prev, run_count))
+        for first, last, count in runs:
+            if count < 2 or last - first + 1 > max_len:
+                continue
+            lo = first / zoom
+            hi = (last + 1) / zoom
+            edge = band / zoom
+            if vertical:
+                x0, x1 = (
+                    (0.0, edge)
+                    if side == 0
+                    else (page_rect.width - edge, page_rect.width)
+                )
+                rect = pymupdf.Rect(x0, lo, x1, hi)
+            else:
+                y0, y1 = (
+                    (0.0, edge)
+                    if side == 0
+                    else (page_rect.height - edge, page_rect.height)
+                )
+                rect = pymupdf.Rect(lo, y0, hi, y1)
+            rect = rect & page_rect
+            if not rect.is_empty:
+                strips.append(rect)
+
+    if band * 2 < width:
+        add_runs(red[:, :band].any(axis=1), red[:, :band].sum(axis=1), True, 0)
+        add_runs(
+            red[:, width - band :].any(axis=1),
+            red[:, width - band :].sum(axis=1),
+            True,
+            1,
+        )
+    if band * 2 < height:
+        add_runs(red[:band, :].any(axis=0), red[:band, :].sum(axis=0), False, 0)
+        add_runs(
+            red[height - band :, :].any(axis=0),
+            red[height - band :, :].sum(axis=0),
+            False,
+            1,
+        )
+    return strips
+
+
+def _detect_red_seals(page: Any) -> list[Any]:
+    """Return PDF-point rectangles around red seals rendered on this page."""
+    import pymupdf
+
+    red = _render_red_mask(page, _AUTO_SEAL_DPI)
+    if red is None or red.size == 0 or not bool(red.any()):
+        return []
+    height, width = red.shape
+    block = _SEAL_BLOCK
+    gh, gw = height // block, width // block
+    if gh <= 0 or gw <= 0:
+        return []
+    grid = (
+        red[: gh * block, : gw * block].reshape(gh, block, gw, block).any(axis=(1, 3))
+    )
+    # Dilate one block so thin/broken seal rings stay connected.
+    dilated = grid.copy()
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            ys = slice(max(0, dy), min(gh, gh + dy))
+            xs = slice(max(0, dx), min(gw, gw + dx))
+            yd = slice(max(0, -dy), min(gh, gh - dy))
+            xd = slice(max(0, -dx), min(gw, gw - dx))
+            dilated[yd, xd] |= grid[ys, xs]
+
+    seen = np.zeros_like(dilated, dtype=bool)
+    components: list[list[int]] = []
+    for y0, x0 in zip(*np.nonzero(dilated)):
+        y0, x0 = int(y0), int(x0)
+        if seen[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        seen[y0, x0] = True
+        min_y = max_y = y0
+        min_x = max_x = x0
+        while stack:
+            y, x = stack.pop()
+            min_y, max_y = min(min_y, y), max(max_y, y)
+            min_x, max_x = min(min_x, x), max(max_x, x)
+            for ny in range(max(0, y - 1), min(gh, y + 2)):
+                for nx in range(max(0, x - 1), min(gw, x + 2)):
+                    if dilated[ny, nx] and not seen[ny, nx]:
+                        seen[ny, nx] = True
+                        stack.append((ny, nx))
+        components.append(
+            [
+                min_x * block,
+                min_y * block,
+                (max_x + 1) * block,
+                (max_y + 1) * block,
+            ]
+        )
+
+    # Merge overlapping/nested component boxes (ring + characters inside it).
+    changed = True
+    while changed:
+        changed = False
+        merged: list[list[int]] = []
+        for box in components:
+            target = None
+            for other in merged:
+                if (
+                    box[0] - 2 <= other[2]
+                    and other[0] - 2 <= box[2]
+                    and box[1] - 2 <= other[3]
+                    and other[1] - 2 <= box[3]
+                ):
+                    target = other
+                    break
+            if target is None:
+                merged.append(list(box))
+            else:
+                target[0] = min(target[0], box[0])
+                target[1] = min(target[1], box[1])
+                target[2] = max(target[2], box[2])
+                target[3] = max(target[3], box[3])
+                changed = True
+        components = merged
+
+    zoom = _AUTO_SEAL_DPI / 72.0
+    seals: list[Any] = []
+    for x0, y0, x1, y1 in components:
+        x0, y0 = max(0, x0), max(0, y0)
+        x1, y1 = min(width, x1), min(height, y1)
+        w, h = x1 - x0, y1 - y0
+        if w <= 0 or h <= 0:
+            continue
+        pdf_w, pdf_h = w / zoom, h / zoom
+        sub = red[y0:y1, x0:x1]
+        count = int(sub.sum())
+        edge_margin = 4 * block
+        touches_edge = (
+            x0 <= edge_margin
+            or y0 <= edge_margin
+            or x1 >= width - edge_margin
+            or y1 >= height - edge_margin
+        )
+        edge_sliver = (
+            touches_edge
+            and count >= 40
+            and min(pdf_w, pdf_h) < 22.0
+            and max(pdf_w, pdf_h) <= 260.0
+        )
+        if not edge_sliver:
+            if min(pdf_w, pdf_h) < 22.0 or max(pdf_w, pdf_h) > 360.0:
+                continue
+            aspect = pdf_w / max(pdf_h, 0.001)
+            if not 0.3 <= aspect <= 3.0:
+                continue
+            density = count / max(1, w * h)
+            if count < 50 or density < 0.005 or density > 0.65:
+                continue
+            ys, xs = np.nonzero(sub)
+            if len(xs) == 0:
+                continue
+            cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+            dx = (xs - cx) / max(w / 2.0, 1.0)
+            dy = (ys - cy) / max(h / 2.0, 1.0)
+            radii = np.sqrt(dx * dx + dy * dy)
+            outer = (radii >= 0.72) & (radii <= 1.18)
+            if not bool(outer.any()) or float(outer.mean()) < 0.30:
+                continue
+            angles = (
+                np.floor(
+                    (np.arctan2(dy[outer], dx[outer]) + math.pi)
+                    / (2.0 * math.pi)
+                    * 36.0
+                ).astype(int)
+                % 36
+            )
+            if len(set(angles.tolist())) / 36.0 < 0.25:
+                continue
+        margin = max(2.0, min(6.0, 0.04 * min(pdf_w, pdf_h)))
+        rect = pymupdf.Rect(
+            x0 / zoom - margin,
+            y0 / zoom - margin,
+            x1 / zoom + margin,
+            y1 / zoom + margin,
+        )
+        rect = rect & page.rect
+        if not rect.is_empty:
+            seals.append(rect)
+    for strip in _edge_red_strips(red, page.rect):
+        if not any(strip.intersects(existing) for existing in seals):
+            seals.append(strip)
+    seals.sort(key=lambda r: (round(r.y0, 1), round(r.x0, 1)))
+    return seals
+
+
+def _manual_seal_rects(seal_boxes: Any) -> dict[int, list[Any]]:
+    """Validate manual ``[{page, bbox:[x0,y0,x1,y1]}]`` PDF-point boxes."""
+    import pymupdf
+
+    result: dict[int, list[Any]] = {}
+    if seal_boxes is None:
+        return result
+    if not isinstance(seal_boxes, (list, tuple)):
+        raise ValueError("手动印章区域必须是数组。")
+    for index, item in enumerate(seal_boxes):
+        if not isinstance(item, dict):
+            raise ValueError(f"手动印章区域[{index}] 格式不正确。")
+        try:
+            page = int(item.get("page"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"手动印章区域[{index}] 缺少有效页码。") from exc
+        if page < 1:
+            raise ValueError(f"手动印章区域[{index}] 页码必须从 1 开始。")
+        bbox = item.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+            raise ValueError(f"手动印章区域[{index}] bbox 必须是 4 个数字。")
+        try:
+            x0, y0, x1, y1 = (float(v) for v in bbox)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"手动印章区域[{index}] bbox 含无效数字。") from exc
+        if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+            raise ValueError(f"手动印章区域[{index}] bbox 含非有限数字。")
+        if x1 <= x0 or y1 <= y0:
+            raise ValueError(f"手动印章区域[{index}] bbox 必须满足 x1>x0 且 y1>y0。")
+        result.setdefault(page, []).append(pymupdf.Rect(x0, y0, x1, y1))
+    return result
+
+
+def _seal_red_pixels(page: Any, rects: list[Any]) -> int:
+    red = _render_red_mask(page, 72)
+    if red is None or red.size == 0:
+        return 0
+    height, width = red.shape
+    total = 0
+    for rect in rects:
+        x0 = max(0, int(math.floor(rect.x0)))
+        y0 = max(0, int(math.floor(rect.y0)))
+        x1 = min(width, int(math.ceil(rect.x1)))
+        y1 = min(height, int(math.ceil(rect.y1)))
+        if x1 > x0 and y1 > y0:
+            total += int(red[y0:y1, x0:x1].sum())
+    return total
+
+
 def _pdf_fontsize(rect: Any, text_length: int) -> float:
     by_height = max(4.0, rect.height * 0.8)
     by_width = rect.width / max(1, text_length) / 0.62
     return round(min(by_height, by_width, 9.0), 1)
 
 
-def _apply_redactions(page: Any, *, erase_images: bool = False) -> None:
+def _apply_redactions(
+    page: Any, *, erase_images: bool = False, remove_graphics: bool = False
+) -> None:
     images = 2 if erase_images else 0
+    kwargs: dict[str, Any] = {"images": images}
+    if remove_graphics:
+        kwargs["graphics"] = 2
     try:
-        page.apply_redactions(images=images)
+        page.apply_redactions(**kwargs)
     except TypeError:  # pragma: no cover - 旧版本参数名不同
-        page.apply_redactions()
+        try:
+            page.apply_redactions(images=images)
+        except TypeError:
+            page.apply_redactions()
 
 
 def _draw_fitted_text(page: Any, rect: Any, text: str) -> None:
@@ -442,16 +762,32 @@ def _draw_fitted_text(page: Any, rect: Any, text: str) -> None:
     )
 
 
-def inspect_pdf(data: bytes, include_page_texts: bool = False) -> dict[str, Any]:
+def inspect_pdf(
+    data: bytes, include_page_texts: bool = False, include_seals: bool = False
+) -> dict[str, Any]:
     doc = _open_pdf(data)
     segments: list[dict[str, Any]] = []
     texts: list[str] = []
     page_texts: list[tuple[int, str]] = []
+    seals: list[dict[str, Any]] = []
     try:
         for page_idx, page in enumerate(doc, 1):
             text = page.get_text("text")
             texts.append(text)
             page_texts.append((page_idx, text))
+            if include_seals and _page_may_contain_red_seal(page, text):
+                for rect in _detect_red_seals(page):
+                    seals.append(
+                        {
+                            "page": page_idx,
+                            "bbox": [
+                                round(float(rect.x0), 2),
+                                round(float(rect.y0), 2),
+                                round(float(rect.x1), 2),
+                                round(float(rect.y1), 2),
+                            ],
+                        }
+                    )
             cleaned = text.strip()
             if cleaned:
                 segments.append(
@@ -471,6 +807,10 @@ def inspect_pdf(data: bytes, include_page_texts: bool = False) -> dict[str, Any]
         "text": full_text,
         "candidates": _auto_candidates(full_text),
     }
+    if include_seals:
+        info["seals"] = seals
+        info["seal_count"] = len(seals)
+        info["seal_pages"] = sorted({int(item["page"]) for item in seals})
     if include_page_texts:
         info["_page_texts"] = page_texts
     return info
@@ -554,11 +894,41 @@ def _ocr_lines_by_page(
     return pages
 
 
+def _place_pdf_field_rect(
+    page: Any,
+    rect: Any,
+    value: str,
+    kind: str,
+    grid: _RectGrid,
+    placed: list[Any],
+    draws: list[tuple[Any, str]],
+    counters: dict[str, int],
+    residual: set[str],
+    replacement_fn: Any,
+) -> None:
+    if grid.intersects(rect):
+        return
+    text = replacement_fn(value, kind)
+    try:
+        page.add_redact_annot(rect, fill=(1, 1, 1))
+    except Exception:  # noqa: BLE001 - 跳过无法标注的位置
+        residual.add(value)
+        return
+    grid.add(rect)
+    placed.append(rect)
+    if text is not None:
+        draws.append((rect, text))
+    counters[value] = counters.get(value, 0) + 1
+
+
 def mask_pdf(
     data: bytes,
     fields: list[dict[str, Any]],
     salt: str,
     ocr_result: dict[str, Any] | None = None,
+    *,
+    redact_seals: bool = False,
+    seal_boxes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     doc = _open_pdf(data)
     tokens: dict[str, dict[str, str]] = {}
@@ -578,11 +948,25 @@ def mask_pdf(
 
     ordered = _ordered_fields(fields)
     ocr_pages = _ocr_lines_by_page(ocr_result)
+    manual_seals = _manual_seal_rects(seal_boxes)
     from mgiaudit import doc_ocr as _doc_ocr
 
     total = 0
+    seals_removed = 0
+    seal_page_rects: dict[int, list[Any]] = {}
+    seal_residual_pages = 0
     residual: set[str] = set()
     try:
+        page_count = len(doc)
+        for page_no, rects in manual_seals.items():
+            if page_no > page_count:
+                raise ValueError(
+                    f"手动印章区域页码超出范围：第 {page_no} 页（共 {page_count} 页）。"
+                )
+            page_rect = doc[page_no - 1].rect
+            for rect in rects:
+                if not rect.intersects(page_rect):
+                    raise ValueError(f"手动印章区域超出第 {page_no} 页页面范围。")
         for page_idx, page in enumerate(doc, 1):
             placed: list[Any] = []
             grid = _RectGrid()
@@ -594,6 +978,29 @@ def mask_pdf(
             has_text = bool(raw_text.strip()) and not _doc_ocr.page_text_is_garbled(
                 raw_text
             )
+            seal_rects: list[Any] = []
+            if redact_seals and _page_may_contain_red_seal(page, raw_text):
+                # shortcut: 自动检测只渲染含图片/注解/盖章关键词的页面，
+                # 无关键词的纯矢量红章需通过 seal_boxes 手动补充。
+                seal_rects.extend(_detect_red_seals(page))
+            for rect in manual_seals.get(page_idx, ()):
+                clipped = rect & page.rect
+                if not clipped.is_empty:
+                    seal_rects.append(clipped)
+            unique_seals: list[Any] = []
+            for rect in seal_rects:
+                if not any(
+                    abs(rect.x0 - other.x0) < 0.5
+                    and abs(rect.y0 - other.y0) < 0.5
+                    and abs(rect.x1 - other.x1) < 0.5
+                    and abs(rect.y1 - other.y1) < 0.5
+                    for other in unique_seals
+                ):
+                    unique_seals.append(rect)
+            seal_rects = unique_seals
+            if seal_rects:
+                seal_page_rects[page_idx] = seal_rects
+
             if has_text:
                 for field in ordered:
                     value = str(field["value"])
@@ -602,26 +1009,20 @@ def mask_pdf(
                     except Exception:  # noqa: BLE001 - 单字段检索失败不影响其它字段
                         rects = []
                     for rect in rects:
-                        if grid.intersects(rect):
-                            continue
-                        text = replacement(value, str(field.get("kind", "token")))
-                        try:
-                            page.add_redact_annot(rect, fill=(1, 1, 1))
-                        except Exception:  # noqa: BLE001 - 跳过无法标注的位置
-                            residual.add(value)
-                            continue
-                        grid.add(rect)
-                        placed.append(rect)
-                        if text is not None:
-                            draws.append((rect, text))
-                        counters[value] = counters.get(value, 0) + 1
-                if placed:
-                    _apply_redactions(page)
-                    for rect, text in draws:
-                        _draw_fitted_text(page, rect, text)
+                        _place_pdf_field_rect(
+                            page,
+                            rect,
+                            value,
+                            str(field.get("kind", "token")),
+                            grid,
+                            placed,
+                            draws,
+                            counters,
+                            residual,
+                            replacement,
+                        )
             else:
-                # Scanned / image-only page: locate fields using OCR line boxes
-                # and redact the underlying image pixels as well.
+                # Scanned / image-only page: locate fields using OCR line boxes.
                 for line in ocr_pages.get(page_idx, []):
                     line_text = str(line.get("text") or "")
                     bbox = line.get("bbox")
@@ -649,24 +1050,42 @@ def mask_pdf(
                                 y1 + 1,
                             )
                         )
-                        if grid.intersects(rect):
-                            continue
-                        text = replacement(value, kind)
-                        try:
-                            page.add_redact_annot(rect, fill=(1, 1, 1))
-                        except Exception:  # noqa: BLE001 - 跳过无法标注的位置
-                            residual.add(value)
-                            continue
-                        grid.add(rect)
-                        placed.append(rect)
-                        if text is not None:
-                            draws.append((rect, text))
-                        counters[value] = counters.get(value, 0) + 1
-                if placed:
-                    _apply_redactions(page, erase_images=True)
-                    for rect, text in draws:
-                        _draw_fitted_text(page, rect, text)
+                        _place_pdf_field_rect(
+                            page,
+                            rect,
+                            value,
+                            kind,
+                            grid,
+                            placed,
+                            draws,
+                            counters,
+                            residual,
+                            replacement,
+                        )
+
+            seal_added = 0
+            for rect in seal_rects:
+                try:
+                    page.add_redact_annot(rect, fill=(1, 1, 1))
+                    seal_added += 1
+                except Exception:  # noqa: BLE001 - 后续像素复核会报告残留
+                    continue
+            if placed or seal_added:
+                _apply_redactions(
+                    page,
+                    erase_images=(not has_text) or seal_added > 0,
+                    remove_graphics=seal_added > 0,
+                )
+                for rect, text in draws:
+                    if any(rect.intersects(seal_rect) for seal_rect in seal_rects):
+                        continue
+                    _draw_fitted_text(page, rect, text)
+            seals_removed += seal_added
             total += len(placed)
+        if seal_page_rects:
+            for page_idx, rects in seal_page_rects.items():
+                if _seal_red_pixels(doc[page_idx - 1], rects) > 20:
+                    seal_residual_pages += 1
         if ordered:
             normalized = _normalize_pdf_text(
                 "\n".join(page.get_text("text") for page in doc)
@@ -676,7 +1095,7 @@ def mask_pdf(
                 needle = _normalize_pdf_text(value)
                 if needle and needle in normalized:
                     residual.add(value)
-        content = doc.tobytes()
+        content = doc.tobytes(garbage=4, deflate=True, deflate_images=True)
     finally:
         doc.close()
     stats = [
@@ -693,6 +1112,21 @@ def mask_pdf(
         "stats": stats,
         "total": sum(item["replacements"] for item in stats),
         "residual": sorted(residual),
+        "seals_removed": seals_removed,
+        "seal_residual": seal_residual_pages,
+        "seal_boxes": [
+            {
+                "page": page_idx,
+                "bbox": [
+                    round(float(rect.x0), 2),
+                    round(float(rect.y0), 2),
+                    round(float(rect.x1), 2),
+                    round(float(rect.y1), 2),
+                ],
+            }
+            for page_idx, rects in sorted(seal_page_rects.items())
+            for rect in rects
+        ],
     }
 
 
@@ -753,12 +1187,19 @@ def restore_pdf(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
 
 
 def inspect_document(
-    data: bytes, file_type: str, include_page_texts: bool = False
+    data: bytes,
+    file_type: str,
+    include_page_texts: bool = False,
+    include_seals: bool = False,
 ) -> dict[str, Any]:
     if file_type == "word":
         return inspect_docx(data)
     if file_type == "pdf":
-        return inspect_pdf(data, include_page_texts=include_page_texts)
+        return inspect_pdf(
+            data,
+            include_page_texts=include_page_texts,
+            include_seals=include_seals,
+        )
     raise RuntimeError(f"暂不支持该文档类型：{file_type}")
 
 
@@ -768,13 +1209,38 @@ def mask_document(
     fields: list[dict[str, Any]],
     salt: str,
     ocr_result: dict[str, Any] | None = None,
+    *,
+    redact_seals: bool = False,
+    seal_boxes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if not data:
         raise RuntimeError("文件内容为空。")
     if file_type == "word":
         return mask_docx(data, fields, salt)
     if file_type == "pdf":
-        return mask_pdf(data, fields, salt, ocr_result=ocr_result)
+        return mask_pdf(
+            data,
+            fields,
+            salt,
+            ocr_result=ocr_result,
+            redact_seals=redact_seals,
+            seal_boxes=seal_boxes,
+        )
+    raise RuntimeError(f"暂不支持该文档类型：{file_type}")
+
+
+def scan_tokens(data: bytes, file_type: str) -> set[str]:
+    """Return distinct masking tokens found in a Word/PDF document."""
+    if file_type == "word":
+        doc = _open_docx(data)
+        return set(DOC_TOKEN_RE.findall(_docx_xml_text(doc)))
+    if file_type == "pdf":
+        doc = _open_pdf(data)
+        try:
+            text = "\n".join(page.get_text("text") for page in doc)
+        finally:
+            doc.close()
+        return set(PDF_TOKEN_RE.findall(text))
     raise RuntimeError(f"暂不支持该文档类型：{file_type}")
 
 

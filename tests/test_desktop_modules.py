@@ -198,6 +198,25 @@ def test_restore_run_and_processed_workbook(desktop_server):
     assert abs(float(processed_rows[1][2]) - 100.0) < 0.01
 
 
+def _seal_pdf_bytes() -> bytes:
+    import pymupdf
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=420, height=300)
+    page.insert_text((20, 30), "供方（盖章）：", fontname="china-s", fontsize=12)
+    page.draw_oval(pymupdf.Rect(120, 60, 260, 200), color=(0.85, 0.1, 0.2), width=4)
+    page.insert_text(
+        (148, 120),
+        "合同专用章",
+        fontname="china-s",
+        fontsize=16,
+        color=(0.85, 0.1, 0.2),
+    )
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
 def test_doc_inspect_mask_and_restore(desktop_server):
     base, _state, workspace, _home = desktop_server
     status, _h, raw = _request(
@@ -266,6 +285,99 @@ def test_doc_inspect_mask_and_restore(desktop_server):
     with zipfile.ZipFile(workspace / restored["saved_path"]) as zf:
         restored_xml = zf.read("word/document.xml").decode("utf-8")
     assert "A公司" in restored_xml and "13800138000" in restored_xml
+
+    # Manual masked-copy resolver + restore-modified-document endpoint used by
+    # the WPS add-in (user selects C and masked copy B).
+    masked_bytes = (workspace / masked["saved_path"]).read_bytes()
+    status, _h, raw = _request(
+        base,
+        "/api/doc/resolve-masked",
+        method="POST",
+        data=masked_bytes,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("合同_masked.docx"),
+        },
+    )
+    resolved = json.loads(raw.decode())
+    assert status == 200, resolved
+    assert resolved["run_id"] == masked["run_id"]
+    assert resolved["file_type"] == "word"
+    assert resolved["token_hits"] >= 2
+
+    status, _h, raw = _request(
+        base,
+        "/api/doc/restore/apply?run_id=" + masked["run_id"],
+        method="POST",
+        data=masked_bytes,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("合同_修改后.docx"),
+        },
+    )
+    modified = json.loads(raw.decode())
+    assert status == 200, modified
+    assert modified["replaced_tokens"] >= 2
+    assert modified["unresolved_tokens"] == 0
+    assert (workspace / modified["saved_path"]).is_file()
+
+
+def test_pdf_seal_inspect_and_mask_only(desktop_server):
+    import pymupdf
+
+    base, _state, workspace, _home = desktop_server
+    data = _seal_pdf_bytes()
+    status, _h, raw = _request(
+        base,
+        "/api/doc/inspect",
+        method="POST",
+        data=data,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("盖章合同.pdf"),
+        },
+    )
+    info = json.loads(raw.decode())
+    assert status == 200, info
+    assert info["file_kind"] == "pdf"
+    assert info["info"]["seal_count"] >= 1
+    assert 1 in info["info"]["seal_pages"]
+
+    status, _h, raw = _request(
+        base,
+        "/api/doc/mask",
+        method="POST",
+        data=json.dumps(
+            {
+                "file_id": info["file_id"],
+                "fields": [],
+                "redact_seals": True,
+                "output_name": "盖章合同_masked.pdf",
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    masked = json.loads(raw.decode())
+    assert status == 200, masked
+    assert masked["total_replacements"] == 0
+    assert masked["seals_removed"] >= 1
+    assert masked["saved_path"] == "盖章合同_masked.pdf"
+    out_path = workspace / masked["saved_path"]
+    assert out_path.is_file()
+    out = pymupdf.open(out_path)
+    try:
+        red = _red_mask_count(out[0])
+        assert red == 0
+        assert "合同专用章" not in out[0].get_text("text")
+    finally:
+        out.close()
+
+
+def _red_mask_count(page) -> int:
+    from mgiaudit.doc_mask import _render_red_mask
+
+    red = _render_red_mask(page, 100)
+    return int(red.sum()) if red is not None else 0
 
 
 def test_policy_audit_and_workspace_settings(desktop_server):

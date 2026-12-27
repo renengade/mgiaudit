@@ -239,6 +239,8 @@ struct State {
     doc_fields: Vec<DocField>,
     doc_new: TextEdit,
     doc_output: TextEdit,
+    doc_redact_seals: bool,
+    doc_manual_seals: TextEdit,
     mask_result: Option<Value>,
     restore_result: Option<Value>,
     processed: Option<Value>,
@@ -362,6 +364,8 @@ impl State {
             doc_fields: Vec::new(),
             doc_new: TextEdit::default(),
             doc_output: TextEdit::default(),
+            doc_redact_seals: true,
+            doc_manual_seals: TextEdit::default(),
             mask_result: None,
             restore_result: None,
             processed: None,
@@ -2060,6 +2064,8 @@ impl State {
         self.doc = None;
         self.doc_fields.clear();
         self.doc_new.replace_text("");
+        self.doc_redact_seals = true;
+        self.doc_manual_seals.replace_text("");
         self.mask_result = None;
         let msg = format!("正在读取文档 {filename}（扫描版 PDF 会自动 OCR）…");
         self.spawn_job(
@@ -2194,6 +2200,19 @@ impl State {
             return;
         };
         let file_id = as_str(&info, "file_id");
+        let is_pdf = info["file_kind"].as_str() == Some("pdf");
+        let redact_seals = is_pdf && self.doc_redact_seals;
+        let manual_seals = if is_pdf {
+            match parse_manual_seal_boxes(self.doc_manual_seals.text.trim()) {
+                Ok(items) => items,
+                Err(message) => {
+                    self.error = Some(message);
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let fields: Vec<Value> = self
             .doc_fields
             .iter()
@@ -2206,12 +2225,18 @@ impl State {
                 }
             })
             .collect();
-        if fields.is_empty() {
-            self.error = Some("请至少添加一个脱敏字段。".into());
+        if fields.is_empty() && !redact_seals && manual_seals.is_empty() {
+            self.error = Some("请至少添加一个脱敏字段，或开启/补充 PDF 印章区域。".into());
             return;
         }
         let output_name = self.doc_output.text.trim().to_owned();
-        let payload = json!({"file_id": file_id, "fields": fields, "output_name": output_name});
+        let payload = json!({
+            "file_id": file_id,
+            "fields": fields,
+            "redact_seals": redact_seals,
+            "seal_boxes": manual_seals,
+            "output_name": output_name,
+        });
         let msg = if output_name.is_empty() {
             "正在生成脱敏文档并写入 vault…".to_owned()
         } else {
@@ -3663,6 +3688,51 @@ fn as_str(value: &Value, key: &str) -> String {
 
 fn as_u64(value: &Value, key: &str) -> u64 {
     value.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn parse_manual_seal_boxes(raw: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for (index, part) in raw
+        .split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .enumerate()
+    {
+        let parts: Vec<&str> = part
+            .split(|ch| ch == ',' || ch == '，')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .collect();
+        if parts.len() != 5 {
+            return Err(format!(
+                "手动印章框第 {} 条格式不正确，应为：页码,x0,y0,x1,y1（用 ; 分隔多条）。",
+                index + 1
+            ));
+        }
+        let nums: Vec<f64> = parts
+            .iter()
+            .map(|item| item.parse::<f64>())
+            .collect::<Result<_, _>>()
+            .map_err(|_| format!("手动印章框第 {} 条包含无效数字。", index + 1))?;
+        if nums.iter().any(|value| !value.is_finite()) {
+            return Err(format!("手动印章框第 {} 条包含非有限数字。", index + 1));
+        }
+        let page = nums[0];
+        if page < 1.0 || page.fract() != 0.0 {
+            return Err(format!("手动印章框第 {} 条页码必须是 >=1 的整数。", index + 1));
+        }
+        if nums[1] >= nums[3] || nums[2] >= nums[4] {
+            return Err(format!(
+                "手动印章框第 {} 条需满足 x1>x0 且 y1>y0。",
+                index + 1
+            ));
+        }
+        out.push(json!({
+            "page": page as u64,
+            "bbox": [nums[1], nums[2], nums[3], nums[4]],
+        }));
+    }
+    Ok(out)
 }
 
 fn kind_label(kind: &str) -> &'static str {
@@ -6278,6 +6348,14 @@ fn mask_result_card(s: &State, o: Pal) -> Option<El> {
                 .color(o.muted),
         );
     }
+    let seals = as_u64(result, "seals_removed");
+    if seals > 0 {
+        card = card.child(
+            text(format!("清除红色印章/残影 {seals} 处"))
+                .font(f_small())
+                .color(o.muted),
+        );
+    }
     Some(card)
 }
 
@@ -6610,6 +6688,115 @@ fn page_mask(s: &State, o: Pal) -> El {
                             .child(text(note).font(f_small()).color(o.muted).wrap()),
                     ),
             );
+        }
+        if file_kind == "pdf" {
+            let seal_count = as_u64(info_obj, "seal_count");
+            let seal_pages = info_obj["seal_pages"]
+                .as_array()
+                .map(|pages: &Vec<Value>| {
+                    pages
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|n| n.to_string())
+                        .collect::<Vec<_>>()
+                        .join("、")
+                })
+                .unwrap_or_default();
+            let seal_summary = if seal_count > 0 {
+                if ui_language_en() {
+                    format!(
+                        "Detected {seal_count} red seal/bleed region(s) on page(s) {seal_pages}; each detected region is cleared as a whole."
+                    )
+                } else {
+                    format!(
+                        "检测到 {seal_count} 处红色印章/残影（第 {seal_pages} 页）；生成时将整块清除。"
+                    )
+                }
+            } else if ui_language_en() {
+                "No obvious red seal detected; you can still mask fields or keep this option on."
+                    .to_owned()
+            } else {
+                "未预检到明显红色印章；仍可保留此开关并添加字段脱敏。".to_owned()
+            };
+            doc_card = doc_card
+                .child(hairline("doc-seal-rule", o.border_weak))
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(icon(&ic::INFO, 14.0).color(o.accent))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(tr(
+                                        "自动清除红色印章 / 签章",
+                                        "Auto-clear red seals",
+                                    ))
+                                    .font(f_label())
+                                    .color(o.text),
+                                )
+                                .child(
+                                    text(seal_summary)
+                                        .font(f_small())
+                                        .color(o.muted)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            ui_button(
+                                "doc-seal-toggle",
+                                if s.doc_redact_seals {
+                                    tr("开", "On")
+                                } else {
+                                    tr("关", "Off")
+                                },
+                                None,
+                                s.doc_redact_seals,
+                                s.busy,
+                                o,
+                            )
+                            .h(30.0)
+                            .px(12.0)
+                            .on_press(|s: &mut State| {
+                                s.doc_redact_seals = !s.doc_redact_seals;
+                            }),
+                        ),
+                )
+                .child(
+                    text(tr(
+                        "命中后整枚擦除（不可逆）；蓝/黑印章等非红章可点下方手动补充：",
+                        "Detected red seals are erased as a whole (irreversible); add blue/black or missed seals manually below:",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .wrap(),
+                )
+                .child(
+                    ui_input(
+                        &s.doc_manual_seals,
+                        "doc-manual-seals",
+                        tr("手动补充印章框", "Manual seal boxes"),
+                        tr(
+                            "可选：页码,x0,y0,x1,y1（PDF pt，多条用 ; 分隔）",
+                            "Optional: page,x0,y0,x1,y1 (PDF points; separate with ;)",
+                        ),
+                        o,
+                        |s: &mut State| &mut s.doc_manual_seals,
+                    ),
+                )
+                .child(
+                    text(tr(
+                        "例：5,100,630,380,750 表示第 5 页左下(100,630)到右上(380,750)整块清除。",
+                        "e.g. 5,100,630,380,750 clears page 5 rect (100,630)-(380,750).",
+                    ))
+                    .font(f_small())
+                    .color(o.faint)
+                    .wrap(),
+                );
         }
         let candidates: Vec<String> = info_obj["candidates"]
             .as_array()

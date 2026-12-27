@@ -154,8 +154,26 @@ def test_wps_cors_token_and_end_to_end_upload(desktop_server):
     assert status == 200
     masked = json.loads(raw)
     assert masked["run_id"]
-    status, _headers, raw = _request(base, masked["download_url"], headers=wps_headers)
-    assert status == 200 and raw[:2] == b"PK"
+    status, _headers, masked_bytes = _request(
+        base, masked["download_url"], headers=wps_headers
+    )
+    assert status == 200 and masked_bytes[:2] == b"PK"
+
+    status, _headers, raw = _request(
+        base,
+        "/api/restore/processed/resolve-masked",
+        method="POST",
+        data=masked_bytes,
+        headers={
+            **wps_headers,
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("WPS样本_masked.xlsx"),
+        },
+    )
+    assert status == 200
+    resolved = json.loads(raw)
+    assert resolved["run_id"] == masked["run_id"]
+    assert resolved["source_filename"] == "WPS样本.xlsx"
 
     status, _headers, raw = _request(
         base,
@@ -286,7 +304,7 @@ def test_mask_generates_masked_workbook_download_and_history(desktop_server):
     assert headers["Content-Type"].startswith(desktop_app.XLSX_MIME)
     assert "filename*=UTF-8''" in headers["Content-Disposition"]
     workbook = openpyxl.load_workbook(io.BytesIO(downloaded), read_only=True)
-    assert workbook.sheetnames == ["明细", "脱敏策略", "脱敏后结构"]
+    assert workbook.sheetnames == ["明细"]
     values = list(workbook["明细"].iter_rows(values_only=True))
     workbook.close()
     assert values[0] == ("姓名", "手机号", "部门", "金额", "日期", "备注")
@@ -419,7 +437,7 @@ def test_mask_supports_selected_sheets_and_custom_output_name(desktop_server):
     assert {row["sheet"] for row in result["policy_rows"]} == {"第二表"}
     status, _headers, downloaded = _request(base, result["download_url"])
     workbook = openpyxl.load_workbook(io.BytesIO(downloaded), read_only=True)
-    assert workbook.sheetnames == ["第二表", "脱敏策略", "脱敏后结构"]
+    assert workbook.sheetnames == ["第二表"]
     workbook.close()
 
 

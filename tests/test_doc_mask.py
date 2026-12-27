@@ -142,6 +142,9 @@ class DocMaskTests(unittest.TestCase):
         self.assertNotIn("ACorp", text)
         self.assertNotIn("13800138000", text)
         self.assertIn("[T:", text)
+        self.assertEqual(
+            doc_mask.scan_tokens(result["content"], "pdf"), set(result["tokens"])
+        )
 
         mapping = {t: v["original"] for t, v in result["tokens"].items()}
         restored = doc_mask.restore_document(result["content"], "pdf", mapping)

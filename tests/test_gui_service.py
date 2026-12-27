@@ -312,7 +312,7 @@ class GuiServiceTests(unittest.TestCase):
         )
 
         wb = openpyxl.load_workbook(io.BytesIO(artifact.content), read_only=True)
-        self.assertEqual(wb.sheetnames, ["明细A", "明细B", "脱敏策略", "脱敏后结构"])
+        self.assertEqual(wb.sheetnames, ["明细A", "明细B"])
         wb.close()
 
         # The preview sample comes from the bytes we hand to the browser.
@@ -364,7 +364,7 @@ class GuiServiceTests(unittest.TestCase):
         artifact = self._generate(["明细B"])
         self.assertEqual(list(artifact.preview_samples), ["明细B"])
         wb = openpyxl.load_workbook(io.BytesIO(artifact.content), read_only=True)
-        self.assertEqual(wb.sheetnames, ["明细B", "脱敏策略", "脱敏后结构"])
+        self.assertEqual(wb.sheetnames, ["明细B"])
         wb.close()
         self.assertEqual(artifact.sheet_rows, {"明细B": 150})
 

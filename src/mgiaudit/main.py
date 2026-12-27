@@ -58,7 +58,6 @@ def _run_mask(
     print(f"\n[ok] 已生成脱敏副本：{result['out']}")
     for sheet_name, (rows, cols) in result["sheets"].items():
         print(f"  - {sheet_name}：{rows} 行 × {cols} 列")
-    print("     另含两个工作表：脱敏策略、脱敏后结构")
     print("说明：原文件未被修改；Token/日期平移为本次随机生成，未保存 vault。")
     return 0
 

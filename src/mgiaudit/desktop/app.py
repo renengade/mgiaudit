@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import io
 import json
 import math
@@ -43,6 +44,7 @@ from typing import Any
 import pandas as pd
 
 from mgiaudit import __version__
+from mgiaudit import doc_mask
 from mgiaudit import gui_service as svc
 from mgiaudit.desktop import approvals as desktop_approvals
 from mgiaudit.desktop import jobs as desktop_jobs
@@ -174,9 +176,11 @@ def _normalise_policy_rows(rows: Any) -> list[dict[str, str]]:
 
 
 def _run_payload(record: svc.RunRecord) -> dict[str, Any]:
+    meta = _read_json_file(_run_dir_checked(record.run_id) / "meta.json")
     return {
         "id": record.run_id,
         "created_at": record.created_at,
+        "file_type": str(meta.get("file_type") or "excel"),
         "source_filename": record.source_filename,
         "masked_filename": record.masked_filename,
         "sheets": list(record.sheets),
@@ -934,6 +938,8 @@ def run_detail(state: DesktopState, run_id: str) -> dict[str, Any]:
         raise svc.GuiError("该任务记录不完整或已损坏。")
     meta = _read_json_file(run_dir / "meta.json")
     previews, policy_rows = _read_saved_workbook(svc.resolve_run_masked_path(run_id))
+    if not policy_rows:
+        policy_rows = _normalise_policy_rows(meta.get("policy_rows"))
     file_type = str(meta.get("file_type") or "excel")
     fields = meta.get("fields") or []
     return {
@@ -1018,8 +1024,18 @@ def doc_mask_upload(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
     output_name = svc.validate_output_name(
         str(payload.get("output_name") or svc.default_output_name(filename)), filename
     )
+    redact_seals = bool(payload.get("redact_seals", False))
+    seal_boxes = payload.get("seal_boxes")
+    if seal_boxes is not None and not isinstance(seal_boxes, list):
+        raise svc.GuiError("手动印章区域 seal_boxes 必须是数组。")
     artifact = svc.generate_masked_document(
-        upload["data"], filename, state.config, fields, output_name
+        upload["data"],
+        filename,
+        state.config,
+        fields,
+        output_name,
+        redact_seals=redact_seals,
+        seal_boxes=seal_boxes,
     )
     saved_name, saved_rel = _write_output(state, artifact.output_name, artifact.content)
     svc.bind_run_output(artifact.run_id, saved_rel, state.layout["root"])
@@ -1035,9 +1051,136 @@ def doc_mask_upload(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
         "file_url": _workspace_file_url(saved_rel, download=True),
         "field_stats": _jsonable(artifact.field_stats),
         "total_replacements": int(artifact.total_replacements),
+        "seals_removed": int(artifact.seals_removed),
         "token_count": int(artifact.token_count),
         "restore_available": bool(artifact.restore_available),
         "run": _run_payload(run_record) if run_record is not None else None,
+    }
+
+
+def _doc_kind_from_name(filename: str) -> str:
+    kind = svc.source_kind(filename)
+    if kind not in {"word", "pdf"}:
+        raise svc.GuiError("请选择 .docx 或 .pdf 文档。")
+    return kind
+
+
+def resolve_masked_doc_file(
+    state: DesktopState, data: bytes, filename: str
+) -> dict[str, Any]:
+    """Identify the saved document vault for a user-selected masked copy B."""
+    del state
+    base = svc.validate_source_filename(filename)
+    kind = _doc_kind_from_name(base)
+    if not data:
+        raise svc.GuiError("所选脱敏副本内容为空。")
+    tokens = doc_mask.scan_tokens(data, kind)
+    if not tokens:
+        raise svc.GuiError(
+            "所选脱敏副本 B 中没有可还原的 Token；请确认选择的是本机生成的脱敏文档。"
+        )
+    digest = hashlib.sha256(data).hexdigest()
+    best: tuple[tuple[int, int, str], dict[str, Any]] | None = None
+    try:
+        entries = list(svc.runs_dir().iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.is_dir() or not svc.RUN_ID_RE.fullmatch(entry.name):
+            continue
+        meta = _read_json_file(entry / "meta.json")
+        if not meta or not (entry / "vault.enc").is_file():
+            continue
+        if str(meta.get("file_type") or "") != kind:
+            continue
+        exact = False
+        try:
+            masked_path = svc.resolve_run_masked_path(entry.name)
+            if masked_path is not None:
+                exact = hashlib.sha256(masked_path.read_bytes()).hexdigest() == digest
+        except Exception:  # noqa: BLE001
+            exact = False
+        try:
+            _meta, vault = svc._load_run_vault(entry.name)
+            token_hits = len(tokens & set(svc.token_map(vault)))
+        except Exception:  # noqa: BLE001
+            token_hits = 0
+        if not exact and token_hits <= 0:
+            continue
+        created = str(meta.get("created_at") or "")
+        rank = (1 if exact else 0, token_hits, created)
+        if best is None or rank > best[0]:
+            best = (
+                rank,
+                {
+                    "run_id": entry.name,
+                    "file_type": kind,
+                    "source_filename": str(meta.get("source_filename") or ""),
+                    "masked_filename": str(meta.get("masked_filename") or ""),
+                    "created_at": created,
+                    "token_hits": token_hits,
+                    "exact": exact,
+                },
+            )
+    if best is None:
+        raise svc.GuiError("所选脱敏副本 B 未找到对应的本机脱敏记录。")
+    return best[1]
+
+
+def restore_doc_upload(
+    state: DesktopState, data: bytes, filename: str, run_id: str
+) -> dict[str, Any]:
+    """Restore tokens in an uploaded modified Word/PDF using a run vault."""
+    base = svc.validate_source_filename(filename)
+    kind = _doc_kind_from_name(base)
+    if not data:
+        raise svc.GuiError("修改后的文档内容为空。")
+    if not run_id or not svc.RUN_ID_RE.fullmatch(run_id):
+        raise svc.GuiError("缺少有效的脱敏记录编号。")
+    meta = _read_json_file(_run_dir_checked(run_id) / "meta.json")
+    run_kind = str(meta.get("file_type") or "")
+    if run_kind and run_kind != kind:
+        raise svc.GuiError("所选脱敏副本与修改文档的格式不一致，请选择同一格式的 Word / PDF。")
+    try:
+        _meta, vault = svc._load_run_vault(run_id)
+    except svc.GuiError:
+        raise
+    mapping = svc.token_map(vault)
+    try:
+        outcome = doc_mask.restore_document(data, kind, mapping)
+    except Exception as exc:  # noqa: BLE001
+        raise svc.GuiError(f"还原文档失败：{exc}") from exc
+    content = outcome["content"]
+    output_name = svc.default_restore_name(base)
+    saved_name, saved_rel = _write_output(state, output_name, content)
+    replaced = int(outcome.get("replaced") or 0)
+    unresolved = int(outcome.get("unresolved") or 0)
+    svc.record_gui_audit(
+        state.config,
+        "gui_restore_processed",
+        run_id=run_id,
+        file_type=kind,
+        input_filename=base,
+        output_name=saved_name,
+        replaced_tokens=replaced,
+        unresolved_tokens=unresolved,
+        changed_cells=replaced,
+        restored_numbers=0,
+        restored_dates=0,
+        ambiguous_columns=0,
+    )
+    return {
+        "kind": "restored",
+        "run_id": run_id,
+        "file_type": kind,
+        "input_filename": base,
+        "source_filename": str(meta.get("source_filename") or ""),
+        "masked_filename": str(meta.get("masked_filename") or ""),
+        "output_name": saved_name,
+        "saved_path": saved_rel,
+        "download_url": _workspace_file_url(saved_rel, download=True),
+        "replaced_tokens": replaced,
+        "unresolved_tokens": unresolved,
     }
 
 
@@ -1118,6 +1261,66 @@ def processed_inspect(
         "runs": runs,
         "output_name": svc.default_restore_name(base),
     }
+
+
+def resolve_masked_file_run(
+    state: DesktopState, data: bytes, filename: str
+) -> dict[str, Any]:
+    """Identify the saved vault for a user-selected masked copy B.
+
+    Unlike auto matching (which ranks every run for display), the WPS plugin
+    asks the user to pick B explicitly; only its run_id is returned.
+    """
+    del state
+    base = _validate_xlsx_name(filename)
+    if not data:
+        raise svc.GuiError("所选脱敏副本内容为空。")
+    tokens = svc.scan_processed_workbook(data, base)
+    digest = hashlib.sha256(data).hexdigest()
+    best: tuple[tuple[int, int, str], dict[str, Any]] | None = None
+    try:
+        entries = list(svc.runs_dir().iterdir())
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.is_dir() or not svc.RUN_ID_RE.fullmatch(entry.name):
+            continue
+        meta = _read_json_file(entry / "meta.json")
+        if not meta or not (entry / "vault.enc").is_file():
+            continue
+        exact = False
+        try:
+            masked_path = svc.resolve_run_masked_path(entry.name)
+            if masked_path is not None:
+                exact = hashlib.sha256(masked_path.read_bytes()).hexdigest() == digest
+        except Exception:  # noqa: BLE001 - missing/moved masked copy is fine
+            exact = False
+        try:
+            _meta, vault = svc._load_run_vault(entry.name)
+            token_hits = len(tokens & set(svc.token_map(vault))) if tokens else 0
+        except Exception:  # noqa: BLE001 - skip corrupt vault
+            token_hits = 0
+        if not exact and token_hits <= 0:
+            continue
+        created = str(meta.get("created_at") or "")
+        rank = (1 if exact else 0, token_hits, created)
+        if best is None or rank > best[0]:
+            best = (
+                rank,
+                {
+                    "run_id": entry.name,
+                    "source_filename": str(meta.get("source_filename") or ""),
+                    "masked_filename": str(meta.get("masked_filename") or ""),
+                    "created_at": created,
+                    "token_hits": token_hits,
+                    "exact": exact,
+                },
+            )
+    if best is None:
+        raise svc.GuiError(
+            "所选脱敏文件 B 未在本机找到对应的脱敏记录；请确认它是由本机 mgiaudit 生成的脱敏副本。"
+        )
+    return best[1]
 
 
 def processed_restore(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2614,7 +2817,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
     def _wps_token_ok(self) -> bool:
         expected = getattr(self.server.desktop_state, "wps_token", "")
         provided = self.headers.get("X-MGI-WPS-Token", "")
-        return bool(expected and provided and secrets.compare_digest(expected, provided))
+        return bool(
+            expected and provided and secrets.compare_digest(expected, provided)
+        )
 
     def _reject_cross_origin(self) -> bool:
         # Native desktop clients send no Origin; WPS add-in pages are file://
@@ -2691,9 +2896,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Vary", "Origin")
-        self.send_header(
-            "Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS"
-        )
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Headers",
             "Content-Type, X-Filename, X-MGI-WPS-Token, X-Job-Id",
@@ -2998,6 +3201,43 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     ),
                 )
                 return
+            if path == "/api/doc/resolve-masked":
+                data = self._read_body(MAX_UPLOAD_BYTES)
+                filename = self.headers.get("X-Filename", "")
+                if not filename:
+                    raise svc.GuiError("缺少文件名。")
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在识别脱敏文档对应的脱敏记录…",
+                        resolve_masked_doc_file,
+                        state,
+                        data,
+                        filename,
+                    ),
+                )
+                return
+            if path == "/api/doc/restore/apply":
+                data = self._read_body(MAX_UPLOAD_BYTES)
+                filename = self.headers.get("X-Filename", "")
+                if not filename:
+                    raise svc.GuiError("缺少文件名。")
+                query = urllib.parse.parse_qs(
+                    urllib.parse.urlsplit(self.path).query
+                )
+                run_id = str((query.get("run_id") or [""])[0])
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在还原修改后的文档…",
+                        restore_doc_upload,
+                        state,
+                        data,
+                        filename,
+                        run_id,
+                    ),
+                )
+                return
             if path == "/api/restore/run":
                 self._json(
                     200,
@@ -3018,6 +3258,22 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/restore/processed/apply":
                 self._json(200, processed_restore(state, self._read_json()))
+                return
+            if path == "/api/restore/processed/resolve-masked":
+                data = self._read_body(MAX_UPLOAD_BYTES)
+                filename = self.headers.get("X-Filename", "")
+                if not filename:
+                    raise svc.GuiError("缺少文件名。")
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在识别脱敏副本对应的脱敏记录…",
+                        resolve_masked_file_run,
+                        state,
+                        data,
+                        filename,
+                    ),
+                )
                 return
             if path == "/api/policy":
                 payload = self._read_json()
@@ -3317,6 +3573,7 @@ def run_serve(config_path: str | None, host: str, port: int) -> int:
     }
     state.daemon_info = daemon_info
     desktop_settings.write_daemon_state(daemon_info)
+    desktop_settings.sync_wps_connection(daemon_info)
     print(f"[mgiaudit desktop] 本地服务：{url}", flush=True)
 
     def _stop(*_args: Any) -> None:

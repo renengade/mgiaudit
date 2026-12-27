@@ -9,7 +9,7 @@ mgiaudit 是一个隐私优先的数据分析 Agent：LLM 只看到脱敏样例�
 - **隐私边界**：PII 使用一致性 Token，数值 / 日期仅以脱敏形式供模型预览。
 - **本地计算**：`code` 模式下模型只写 pandas 代码，本地在真实数据上执行，结果精确可还原。
 - **Agent 桌面版**：Rune 原生 GPU 客户端 + 隔离的 OpenCode Agent sidecar，支持多轮会话、MCP 工具与沙盒工作区。
-- **多格式**：Excel / CSV、Word、PDF 字段级脱敏；扫描版 PDF 自动 OCR。
+- **多格式**：Excel / CSV、Word、PDF 字段级脱敏；扫描版 PDF 自动 OCR；PDF 红色印章自动整块清除。
 - **可审计**：每次运行生成独立加密 vault，可离线还原 Token / 数值 / 日期。
 
 ## 安装
@@ -42,6 +42,42 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 - 配置目录默认 Windows `%APPDATA%\mgiaudit-desktop`（WSL 后端为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop`），默认工作区 `%USERPROFILE%\Documents\mgiaudit`。
 - 后台守护进程：`./mgiaudit-desktop --no-window | --status | --quit`。
 
+### WPS 插件（Windows：表格 / Word / PDF）
+
+WPS 本地加载项，支持在 WPS 表格 / 文字中打开任务窗格，并按 **表格 / Word / PDF** 三个页签脱敏、还原文件；算法、vault 与还原复用本机 mgiaudit 后台服务，支持随 Windows 登录自动启动，无需先手动打开桌面版。
+
+- 表格：脱敏 `.xlsx` / `.xls`；还原修改后的工作簿需手动选择修改文件 C 与对应脱敏副本 B（均为 `.xlsx`）
+- Word：脱敏 `.docx`；支持选择修改后的 `.docx` 与对应脱敏副本 B 还原 Token（`.doc` 需先另存为 `.docx`）
+- PDF：脱敏 `.pdf`（扫描页自动 OCR）；支持选择修改后的 `.pdf` 与对应脱敏副本 B 还原 Token（WPS PDF 不支持加载项，PDF 在插件页签中选择文件处理）
+
+**前置条件**
+
+- Windows 10/11 + WPS Office 表格（支持 WPS 加载项，建议 12.1 及以上）
+- WSL（Ubuntu）中的本项目目录，且已执行 `uv sync` 安装 `.venv` 依赖
+- 若在 Windows 原生项目目录运行，则准备好 Windows `.venv\Scripts\python.exe`
+
+**安装步骤**
+
+1. 保存所有文档并**完全退出 WPS**（包括后台残留的 `et.exe` / `wps.exe`）。
+2. 在 WSL 项目根目录执行安装脚本：
+
+   ```bash
+   cd /path/to/mgiaudit
+   .venv/bin/python scripts/install_wps_addon.py
+   ```
+
+   > 若 `.venv` 不存在，先执行 `uv sync`。Windows 原生环境可用 `.\.venv\Scripts\python.exe scripts\install_wps_addon.py`。
+
+3. 脚本会自动：
+   - 将插件复制到 `%APPDATA%\kingsoft\wps\jsaddons\mgiaudit_0.1.0\`
+   - 生成隐藏启动脚本 `start-backend.vbs` / `start-backend.ps1`（按当前 WSL 发行版与项目路径生成）
+   - 在 `%APPDATA%\kingsoft\wps\jsaddons\publish.xml` 中添加 `mgiaudit`（表格）与 `mgiaudit_wps`（文字）条目（保留其它加载项）
+   - 写入当前用户登录自启项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MGIAuditWpsBackend`，登录后自动拉起本地后台服务（无需管理员权限；不需要时可加 `--no-autostart`）
+4. 重新打开 WPS 表格 / WPS 文字，顶部出现 **`MGI Audit`** 选项卡，包含 **数据脱敏** 与 **数据还原**；任务窗格顶部可切换 **表格 / Word / PDF** 页签。
+5. 首次打开任务窗格若显示未连接，点击“刷新连接”等待登录自启的后台服务就绪；仍失败时查看日志 `%APPDATA%\mgiaudit-desktop\wps-launcher.log`。
+
+Word / PDF / 表格脱敏和还原均为本地文件处理；`.doc` 旧格式不在支持范围。自动启动机制、升级/卸载、排查方法见 [wps-addon/README.md](wps-addon/README.md)。
+
 ## 两种分析模式
 
 | 模式 | 流程 | 适用 |
@@ -56,12 +92,12 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 | `mgiaudit analyze <xlsx>` | 完整分析：脱敏 → LLM 规划/直出 → 本地执行/还原 → 报告（`--llm-mode code\|direct`） |
 | `mgiaudit dry-run <xlsx>` | 只输出策略建议 / 风险提示 / 数据画像 |
 | `mgiaudit inspect <xlsx>` | 只读表头与自动识别策略 |
-| `mgiaudit mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（Word/PDF 请用桌面版） |
+| `mgiaudit mask <xlsx> --policy p.yaml` | 按策略脱敏另存副本（Word/PDF 请用桌面版或 WPS 插件） |
 | `mgiaudit interactive <xlsx>` | 交互逐列选策略，确认后脱敏 |
 | `mgiaudit vault dump\|unmask` | 解密导出 vault / 还原报告 Token |
 | `mgiaudit selftest\|test\|sample` | 离线自检 / 一致性测试 / 生成演示数据 |
 
-支持 `.xlsx` / `.xls` / `.csv` / `.docx` / `.pdf`；`.xls` 自动转为 `.xlsx`，`.doc` 请先另存为 `.docx`。Word / PDF 按字段替换为一致性 Token 或 `▇` 打码；PDF 有文本层的页面直接解析，扫描页才走 OCR（`MGIAUDIT_OCR_PYTHON` 指定 OCR 环境）。
+支持 `.xlsx` / `.xls` / `.csv` / `.docx` / `.pdf`；`.xls` 自动转为 `.xlsx`，`.doc` 请先另存为 `.docx`。Word / PDF 按字段替换为一致性 Token 或 `▇` 打码；PDF 有文本层的页面直接解析，扫描页才走 OCR（`MGIAUDIT_OCR_PYTHON` 指定 OCR 环境）；PDF 红色印章/签章自动整块擦除（不可逆），蓝/黑章可在桌面端手动补充矩形区域。
 
 常用参数：`--sheets "A,B"`、`--question`、`--mock`、`--salt <值>`、`--masked-report`、`--sandbox bwrap|none`、`--show-prompt`。详见 `mgiaudit <命令> --help`。
 
@@ -106,6 +142,7 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 
 - [docs/agent.md](docs/agent.md) — OpenCode Agent 核心、MCP 工具、沙盒与 Harness
 - [docs/desktop.md](docs/desktop.md) — 桌面端功能、交互与设置
+- [wps-addon/README.md](wps-addon/README.md) — WPS 表格插件安装、自动启动与使用说明
 - [rune-desktop/README.md](rune-desktop/README.md) — 原生端构建与环境变量
 - [WINDOWS.md](WINDOWS.md) — Windows 原生客户端
 - [tests/README.md](tests/README.md) — 测试与业务夹具
@@ -124,6 +161,8 @@ mgiaudit test                  # 三类业务数据的脱敏前后一致性测�
 ```text
 mgiaudit/
 ├── rune-desktop/        # Rune 原生桌面（Rust）
+├── wps-addon/           # WPS 表格加载项（ribbon、任务窗格与启动脚本）
+├── scripts/             # 安装脚本（install_wps_addon.py）
 ├── src/mgiaudit/        # Python 包：cli / agent / masker / executor / mcp_server / harness / desktop ...
 ├── rules.py             # 业务规则（用户编辑，LLM 只见签名）
 ├── config.yaml          # 脱敏 / 参数 / 执行配置
