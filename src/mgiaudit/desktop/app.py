@@ -51,7 +51,7 @@ from mgiaudit.desktop import jobs as desktop_jobs
 from mgiaudit.desktop import sessions as desktop_sessions
 from mgiaudit.desktop import settings as desktop_settings
 from mgiaudit.desktop import web as desktop_web
-from mgiaudit.wincompat import popen_session_kwargs, secure_fd
+from mgiaudit.wincompat import popen_session_kwargs
 
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
@@ -2087,17 +2087,15 @@ def _build_agent_llm(
     return client, mode, "api"
 
 
-def _to_xlsx_for_agent(
-    state: DesktopState, path: Path
-) -> tuple[bytes, str, tempfile_path : Path | None]:
-    """Return xlsx bytes + filename + optional temp file for an uploaded dataset."""
+def _to_xlsx_for_agent(state: DesktopState, path: Path) -> tuple[bytes, str]:
+    """Return xlsx bytes and filename for an uploaded dataset."""
     suffix = path.suffix.lower()
     filename = path.name
     if suffix == ".xlsx":
-        return path.read_bytes(), filename, None
+        return path.read_bytes(), filename
     if suffix == ".xls":
         data, new_name = svc.convert_xls_bytes(path.read_bytes(), filename)
-        return data, new_name, None
+        return data, new_name
     if suffix in {".csv", ".txt"}:
         try:
             frame = pd.read_csv(path)
@@ -2107,7 +2105,7 @@ def _to_xlsx_for_agent(
         sheet = "Sheet1"
         with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
             frame.to_excel(writer, sheet_name=sheet, index=False)
-        return buffer.getvalue(), Path(filename).stem + ".xlsx", None
+        return buffer.getvalue(), Path(filename).stem + ".xlsx"
     raise svc.GuiError(
         "Agent 分析支持 .xlsx / .xls / .csv 文件；Word/PDF 请使用文档脱敏。"
     )
@@ -2244,6 +2242,17 @@ def _prepare_doc_attachment_for_agent(
         "receipt": receipt,
         "artifact": artifact,
     }
+
+
+def _doc_attachment_context(doc_entries: list[dict[str, Any]], footer: str) -> str:
+    lines = ["【本次文档附件（已在本地脱敏后提取文本）】"]
+    for item in doc_entries:
+        text = str(item.get("text") or "").strip()
+        if len(text) > 30000:
+            text = text[:30000].rstrip() + "\n…（文档内容过长，已截断）"
+        lines.append(f"### {item['filename']}\n{text or '（未提取到文本内容）'}")
+    lines.append(footer)
+    return "\n\n".join(lines)
 
 
 def _restore_document_text_tokens(
@@ -2599,14 +2608,9 @@ def _agent_run_offline_mock(
             saved = desktop_sessions.save_session(state, current)
         return desktop_sessions.session_detail(saved)
 
-    if not paths:
-        # Pure question answering: no input file is required.
-        cfg = _agent_cfg(state, "code")
-        llm, mode, provider = _build_agent_llm(state, payload)
-        cfg["llm"]["mode"] = mode
-        model_name = str(
-            llm_settings.get("model") or ("MockLLM" if provider == "mock" else "")
-        )
+    def _qa_chat(
+        model_name: str, stage: str, user_content: str
+    ) -> tuple[list[dict[str, str]], dict[str, Any]]:
         selected_messages, history_stats = select_history(
             active_history,
             max_messages=int(harness["history_messages"]),
@@ -2645,14 +2649,27 @@ def _agent_run_offline_mock(
                 :16
             ],
         )
-        desktop_jobs.set_stage("正在生成回答…")
+        desktop_jobs.set_stage(stage)
         desktop_jobs.checkpoint()
-        chat_messages: list[dict[str, str]] = [
-            {"role": "system", "content": system_content}
+        messages = [
+            {"role": "system", "content": system_content},
+            *(
+                {"role": msg["role"], "content": msg["content"]}
+                for msg in selected_messages
+            ),
+            {"role": "user", "content": user_content},
         ]
-        for msg in selected_messages:
-            chat_messages.append({"role": msg["role"], "content": msg["content"]})
-        chat_messages.append({"role": "user", "content": question})
+        return messages, harness_snap
+
+    if not paths:
+        # Pure question answering: no input file is required.
+        cfg = _agent_cfg(state, "code")
+        llm, mode, provider = _build_agent_llm(state, payload)
+        cfg["llm"]["mode"] = mode
+        model_name = str(
+            llm_settings.get("model") or ("MockLLM" if provider == "mock" else "")
+        )
+        chat_messages, harness_snap = _qa_chat(model_name, "正在生成回答…", question)
         try:
             answer = llm.chat(chat_messages)
         except LLMError as exc:
@@ -2729,67 +2746,14 @@ def _agent_run_offline_mock(
         model_name = str(
             llm_settings.get("model") or ("MockLLM" if provider == "mock" else "")
         )
-        selected_messages, history_stats = select_history(
-            active_history,
-            max_messages=int(harness["history_messages"]),
-            max_chars=int(harness["history_char_budget"]),
-            analysis_placeholder=QA_ANALYSIS_PLACEHOLDER,
+        doc_text = _doc_attachment_context(
+            doc_entries,
+            "文档文本中的 Token（如 ⟦T:…⟧ 或 [T:…]）会在展示前于本地还原。",
         )
-        system_parts = [
-            build_qa_system_prompt(
-                harness,
-                workspace_instructions=workspace_instructions,
-                skills=selected_skills,
-            )
-        ]
-        if compacted_text:
-            system_parts.append("压缩前会话摘要（本地生成）：\n" + compacted_text)
-        auto_summary = ""
-        if history_stats.get("truncated") and history_stats.get("used_messages", 0) > 0:
-            auto_summary = summarise_omitted_topics(
-                active_history,
-                selected_count=int(history_stats["used_messages"]),
-            )
-            if auto_summary:
-                system_parts.append(auto_summary)
-        system_content = "\n\n".join(part for part in system_parts if part)
-        context_stats = {
-            **history_stats,
-            "compacted": bool(compacted_text),
-            "summary_included": bool(compacted_text or auto_summary),
-            "skills": skill_ids,
-            "warnings": harness_warnings,
-        }
-        harness_snap = _snapshot(
+        chat_messages, harness_snap = _qa_chat(
             model_name,
-            context=context_stats,
-            prompt_sha256=hashlib.sha256(system_content.encode("utf-8")).hexdigest()[
-                :16
-            ],
-        )
-        desktop_jobs.set_stage("正在根据文档回答…")
-        desktop_jobs.checkpoint()
-        doc_lines = ["【本次文档附件（已在本地脱敏后提取文本）】"]
-        for item in doc_entries:
-            text = str(item.get("text") or "").strip()
-            if len(text) > 30000:
-                text = text[:30000].rstrip() + "\n…（文档内容过长，已截断）"
-            doc_lines.append(
-                f"### {item['filename']}\n{text or '（未提取到文本内容）'}"
-            )
-        doc_lines.append(
-            "文档文本中的 Token（如 ⟦T:…⟧ 或 [T:…]）会在展示前于本地还原。"
-        )
-        chat_messages: list[dict[str, str]] = [
-            {"role": "system", "content": system_content}
-        ]
-        for msg in selected_messages:
-            chat_messages.append({"role": msg["role"], "content": msg["content"]})
-        chat_messages.append(
-            {
-                "role": "user",
-                "content": "\n\n".join(doc_lines) + "\n\n【用户问题】\n" + question,
-            }
+            "正在根据文档回答…",
+            doc_text + "\n\n【用户问题】\n" + question,
         )
         try:
             answer = llm.chat(chat_messages)
@@ -2863,7 +2827,7 @@ def _agent_run_offline_mock(
             "session": detail,
             "harness": harness_snap,
         }
-    xlsx_bytes, filename, _unused = _to_xlsx_for_agent(state, upload)
+    xlsx_bytes, filename = _to_xlsx_for_agent(state, upload)
     cfg = _agent_cfg(state, "code")
     cfg["audit"] = {**(cfg.get("audit") or {}), "enabled": False}
     cfg["harness"] = harness
@@ -3563,7 +3527,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             desktop_jobs.checkpoint()
             continue
         try:
-            xlsx_bytes, filename, _unused = _to_xlsx_for_agent(state, target)
+            xlsx_bytes, filename = _to_xlsx_for_agent(state, target)
         except Exception as exc:  # noqa: BLE001
             raise svc.GuiError(str(exc)) from exc
         selected_infos, selected_states, dataset_cfg = _resolve_attachment_masking(
@@ -3643,19 +3607,13 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         )
         prompt_parts.append("\n".join(lines))
     if doc_attachments:
-        doc_lines = ["【本次文档附件（已在本地脱敏后提取文本）】"]
-        for item in doc_attachments:
-            text = str(item.get("text") or "").strip()
-            if len(text) > 30000:
-                text = text[:30000].rstrip() + "\n…（文档内容过长，已截断）"
-            doc_lines.append(
-                f"### {item['filename']}\n{text or '（未提取到文本内容）'}"
+        prompt_parts.append(
+            _doc_attachment_context(
+                doc_attachments,
+                "文档文本中的 Token（如 ⟦T:…⟧ 或 [T:…]）会在展示前于本地还原；"
+                "请直接依据文档内容回答，勿声称读取了未提供的文件。",
             )
-        doc_lines.append(
-            "文档文本中的 Token（如 ⟦T:…⟧ 或 [T:…]）会在展示前于本地还原；"
-            "请直接依据文档内容回答，勿声称读取了未提供的文件。"
         )
-        prompt_parts.append("\n\n".join(doc_lines))
     if not reused_oc and history:
         summary = compact_session_summary(history, max_items=8, max_chars=1200)
         if summary.get("text"):
@@ -3806,7 +3764,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         for layer in layers
         if isinstance(layer, dict) and layer.get("name")
     ]
-    selected_hist, hist_stats = select_history(
+    _, hist_stats = select_history(
         history,
         max_messages=int(harness["history_messages"]),
         max_chars=int(harness["history_char_budget"]),
@@ -5122,19 +5080,27 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/sessions/delete":
                 payload = self._read_json()
                 sid = str(payload.get("id") or "").strip()
-                existing = desktop_sessions.load_session(state, sid)
+                location = desktop_sessions.session_location(state, sid)
+                existing = desktop_sessions.load_session_any(state, sid)
                 if not desktop_sessions.delete_session(state, sid):
                     raise svc.GuiError("会话不存在或已被删除。")
                 if isinstance(existing, dict):
                     oc_sid = str(existing.get("opencode_session_id") or "").strip()
-                    desktop_sessions.clear_session_artifacts(state, sid)
+                    owner_sessions_dir = (
+                        location.get("sessions_dir") if isinstance(location, dict) else None
+                    )
+                    desktop_sessions.clear_session_artifacts(
+                        state, sid, sessions_dir=owner_sessions_dir
+                    )
                     if oc_sid:
                         from mgiaudit import agent_datasets, agent_sandbox
                         from mgiaudit.desktop import opencode_bridge as bridge
 
                         agent_datasets.clear_session(oc_sid)
                         agent_datasets.delete_session_tokens(
-                            desktop_sessions.session_tokens_path(state, oc_sid)
+                            desktop_sessions.session_tokens_path(
+                                state, oc_sid, sessions_dir=owner_sessions_dir
+                            )
                         )
                         agent_sandbox.clear_session(oc_sid)
                         bridge.delete_if_running(oc_sid)

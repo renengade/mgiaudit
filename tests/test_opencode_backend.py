@@ -379,3 +379,83 @@ def test_extract_turn_handles_tools_text_and_errors():
         assert "upstream failed" in str(exc)
     else:  # pragma: no cover
         raise AssertionError("error turn should raise")
+
+
+def test_extract_turn_keeps_long_trace_with_bash_and_edit_parts():
+    parts = []
+    for index in range(70):
+        if index % 2 == 0:
+            parts.append(
+                {
+                    "type": "reasoning",
+                    "text": f"thought {index}",
+                    "time": {"created": 100, "completed": 120},
+                }
+            )
+        elif index % 4 == 1:
+            parts.append(
+                {
+                    "type": "tool",
+                    "id": f"bash_{index}",
+                    "name": "bash",
+                    "state": {
+                        "status": "completed",
+                        "input": {"command": f"echo {index}"},
+                        "content": [{"type": "text", "text": f"out {index}"}],
+                    },
+                }
+            )
+        else:
+            parts.append(
+                {
+                    "type": "tool",
+                    "id": f"edit_{index}",
+                    "name": "edit",
+                    "state": {
+                        "status": "completed",
+                        "input": {
+                            "filePath": f"src/file-{index}.py",
+                            "oldString": "a = 1",
+                            "newString": "a = 2",
+                        },
+                        "content": [{"type": "text", "text": "Edited"}],
+                    },
+                }
+            )
+    messages = [
+        {"id": "u1", "type": "user", "text": "edit files"},
+        {
+            "id": "a1",
+            "type": "assistant",
+            "content": [*parts, {"type": "text", "text": "done"}],
+        },
+    ]
+    turn = opencode_bridge.extract_turn(messages, prompt_message_id="u1")
+    assert len(turn["trace"]) == 70
+    assert turn["trace"][1]["name"] == "bash"
+    assert turn["trace"][1]["state"]["input"]["command"] == "echo 1"
+    assert turn["trace"][3]["name"] == "edit"
+    assert turn["trace"][3]["state"]["input"]["filePath"] == "src/file-3.py"
+    running_edit = [
+        messages[0],
+        {
+            "id": "a2",
+            "type": "assistant",
+            "content": [
+                {
+                    "type": "tool",
+                    "name": "edit",
+                    "state": {
+                        "status": "running",
+                        "input": {"filePath": "src/edit-target.py"},
+                    },
+                }
+            ],
+        },
+    ]
+    assert (
+        opencode_bridge.describe_activity(
+            running_edit, prompt_message_id="u1"
+        )
+        == "执行工具：edit · src/edit-target.py"
+    )

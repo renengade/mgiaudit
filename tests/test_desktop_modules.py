@@ -1996,6 +1996,159 @@ def test_session_archive_restore_and_permanent_delete(desktop_server):
     assert not session_file.exists()
 
 
+def test_sessions_listed_and_managed_across_workspaces(desktop_server, monkeypatch):
+    from mgiaudit.desktop import sessions as desktop_sessions
+
+    base, _state, workspace, home = desktop_server
+    headers = {"Content-Type": "application/json"}
+
+    status, _h, raw = _request(
+        base, "/api/sessions/new", method="POST", data=b"{}", headers=headers
+    )
+    assert status == 200, raw.decode()
+    first = json.loads(raw.decode())["session"]
+    sid1 = first["id"]
+
+    workspace2 = workspace.parent / "workspace2"
+    status, _h, raw = _request(
+        base,
+        "/api/settings",
+        method="PUT",
+        data=json.dumps({"workspace_dir": str(workspace2)}).encode(),
+        headers=headers,
+    )
+    assert status == 200, raw.decode()
+
+    status, _h, raw = _request(
+        base, "/api/sessions/new", method="POST", data=b"{}", headers=headers
+    )
+    assert status == 200, raw.decode()
+    sid2 = json.loads(raw.decode())["session"]["id"]
+
+    status, _h, raw = _request(base, "/api/sessions")
+    assert status == 200, raw.decode()
+    listed = json.loads(raw.decode())["sessions"]
+    by_id = {item["id"]: item for item in listed}
+    assert set(by_id) == {sid1, sid2}
+    assert by_id[sid1]["workspace_dir"] == str(workspace.resolve())
+    assert by_id[sid2]["workspace_dir"] == str(workspace2.resolve())
+    assert by_id[sid1]["workspace_name"] == workspace.resolve().name
+    assert by_id[sid2]["workspace_name"] == workspace2.resolve().name
+
+    meta1 = desktop_settings.workspace_data_dir(workspace.resolve()) / "workspace.json"
+    meta2 = desktop_settings.workspace_data_dir(workspace2.resolve()) / "workspace.json"
+    assert meta1.is_file() and meta2.is_file()
+    assert json.loads(meta1.read_text(encoding="utf-8"))["root"] == str(workspace.resolve())
+
+    # Index cache: unchanged files are served from session_index.json without
+    # re-reading/parsing every session file.
+    parsed: list[str] = []
+    original_loader = desktop_sessions._load_session_file
+
+    def counting_loader(path, session_id):
+        parsed.append(session_id)
+        return original_loader(path, session_id)
+
+    monkeypatch.setattr(desktop_sessions, "_load_session_file", counting_loader)
+    status, _h, raw = _request(base, "/api/sessions")
+    assert status == 200
+    assert parsed == []
+
+    # A modified session file is reparsed once; its cached summary is refreshed.
+    first_file = (
+        desktop_settings.workspace_data_dir(workspace.resolve())
+        / "sessions"
+        / f"{sid1}.json"
+    )
+    payload = json.loads(first_file.read_text(encoding="utf-8"))
+    payload["title"] = "跨目录会话标题更新"
+    first_file.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    parsed.clear()
+    status, _h, raw = _request(base, "/api/sessions")
+    assert status == 200
+    assert parsed == [sid1]
+    refreshed = {item["id"]: item for item in json.loads(raw.decode())["sessions"]}
+    assert refreshed[sid1]["title"] == "跨目录会话标题更新"
+
+    # Deleting the cache rebuilds from workspace metadata without losing sessions.
+    index_file = home / "session_index.json"
+    assert index_file.is_file()
+    index_file.unlink()
+    parsed.clear()
+    status, _h, raw = _request(base, "/api/sessions")
+    assert status == 200
+    assert {item["id"] for item in json.loads(raw.decode())["sessions"]} == {sid1, sid2}
+    assert set(parsed) == {sid1, sid2}
+
+    # Non-active workspace sessions can be renamed, pinned, archived and deleted
+    # without changing the active workspace.
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/rename",
+        method="POST",
+        data=json.dumps({"id": sid1, "title": "另一目录会话"}).encode(),
+        headers=headers,
+    )
+    assert status == 200, raw.decode()
+    renamed = json.loads(raw.decode())
+    assert renamed["session"]["title"] == "另一目录会话"
+    assert json.loads(first_file.read_text(encoding="utf-8"))["title"] == "另一目录会话"
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/pin",
+        method="POST",
+        data=json.dumps({"id": sid1, "pinned": True}).encode(),
+        headers=headers,
+    )
+    assert status == 200, raw.decode()
+    assert json.loads(raw.decode())["session"]["pinned"] is True
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/archive",
+        method="POST",
+        data=json.dumps({"id": sid1, "archived": True}).encode(),
+        headers=headers,
+    )
+    assert status == 200, raw.decode()
+    assert json.loads(raw.decode())["session"]["archived_at"]
+    status, _h, raw = _request(base, "/api/sessions")
+    archived_summary = next(
+        item for item in json.loads(raw.decode())["sessions"] if item["id"] == sid1
+    )
+    assert archived_summary["archived"] is True
+
+    artifact_dir = (
+        desktop_settings.workspace_data_dir(workspace.resolve())
+        / "sessions"
+        / "artifacts"
+        / sid1
+    )
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "dummy.enc").write_bytes(b"x")
+
+    status, _h, raw = _request(
+        base,
+        "/api/sessions/delete",
+        method="POST",
+        data=json.dumps({"id": sid1}).encode(),
+        headers=headers,
+    )
+    assert status == 200, raw.decode()
+    assert {item["id"] for item in json.loads(raw.decode())["sessions"]} == {sid2}
+    assert not first_file.exists()
+    assert not artifact_dir.exists()
+
+    status, _h, raw = _request(base, "/api/settings")
+    assert status == 200
+    assert json.loads(raw.decode())["settings"]["workspace"]["root"] == str(
+        workspace2.resolve()
+    )
+
+
 def test_export_restore_tokens_for_xlsx_and_text(monkeypatch):
     from openpyxl import Workbook, load_workbook
 

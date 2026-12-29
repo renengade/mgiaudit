@@ -633,13 +633,41 @@ function isArchivedOpen() {
   return localStorage.getItem(ARCHIVED_OPEN_KEY) !== '0';
 }
 
+function activeWorkspaceRoot() {
+  return String(S.settings?.workspace?.root || S.settings?.workspace_dir || '').trim();
+}
+
+function workspacePathsMatch(left, right) {
+  const normalize = (value) => String(value || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+  return normalize(left) === normalize(right);
+}
+
+function sessionWorkspaceLabel(item) {
+  const workspace = String(item?.workspace_dir || '').trim();
+  if (!workspace) return '';
+  const activeWorkspace = activeWorkspaceRoot();
+  if (activeWorkspace && workspacePathsMatch(workspace, activeWorkspace)) return '';
+  return String(
+    item?.workspace_name
+    || workspace.replace(/[\\/]+$/, '').split(/[\\/]/).pop()
+    || workspace,
+  );
+}
+
 function sessionRowHtml(item, archived) {
   const active = item.id === S.currentSessionId;
   const running = !!S.activeRuns[item.id];
   const pinned = !!item.pinned && !archived;
+  const workspaceLabel = sessionWorkspaceLabel(item);
+  const title = String(item.title || '新会话');
+  const tooltip = workspaceLabel ? `${title} · ${item.workspace_dir || workspaceLabel}` : title;
   return `<div class="sb-session ${active ? 'current' : ''} ${archived ? 'archived' : ''} ${pinned ? 'pinned' : ''} ${running ? 'running' : ''}" data-session-id="${esc(item.id)}">
-    <button class="sb-session-main" type="button" data-action="select-session" data-id="${esc(item.id)}" title="${esc(item.title || '新会话')}">
-      ${running ? '<span class="sb-run-dot" aria-label="运行中"></span>' : icon(archived ? 'archive' : pinned ? 'pin' : 'chat')}<span class="sb-session-title">${esc(item.title || '新会话')}</span>
+    <button class="sb-session-main" type="button" data-action="select-session" data-id="${esc(item.id)}" title="${esc(tooltip)}">
+      ${running ? '<span class="sb-run-dot" aria-label="运行中"></span>' : icon(archived ? 'archive' : pinned ? 'pin' : 'chat')}<span class="sb-session-text"><span class="sb-session-title">${esc(title)}</span>${workspaceLabel ? `<span class="sb-session-workspace">${esc(workspaceLabel)}</span>` : ''}</span>
     </button>
     <div class="sb-session-actions">
       <button class="sb-action sb-session-more" type="button" data-action="toggle-session-menu" data-id="${esc(item.id)}" title="会话操作" aria-label="会话操作" aria-haspopup="menu">${icon('more')}</button>
@@ -1242,7 +1270,10 @@ async function applyWorkspaceDirectoryInput(rawValue = null) {
   }
 }
 
-async function changeWorkspaceDir(target) {
+async function switchWorkspaceRoot(
+  target,
+  { resetChat = true, clearDrafts = true } = {},
+) {
   const next = String(target || '').trim();
   if (!next) throw new ApiError('请输入工作区目录。');
   const data = await api('/api/settings', {
@@ -1259,23 +1290,33 @@ async function changeWorkspaceDir(target) {
   S.files.loaded = false;
   S.files.query = '';
   S.files.error = '';
-  S.currentSessionId = null;
-  S.session = { id: null, title: '新会话', messages: [] };
-  S.drafts = {};
-  S.sessionErrors = {};
-  S.sessionStats = null;
-  S.sessionStatsSessionId = '';
-  S.chat.popup = null;
-  S.chat.attachments = [];
-  S.chat.usagePopover = null;
+  if (resetChat) {
+    S.currentSessionId = null;
+    S.session = { id: null, title: '新会话', messages: [] };
+    S.sessionStats = null;
+    S.sessionStatsSessionId = '';
+    S.chat.popup = null;
+    S.chat.attachments = [];
+    S.chat.usagePopover = null;
+  }
+  if (clearDrafts) {
+    S.drafts = {};
+    S.sessionErrors = {};
+  }
   closeCardSelectMenu();
   await loadSessions();
   await loadRuns();
   updateShell();
-  if (S.view === 'chat') renderChat();
-  else renderView();
-  if (S.settingsOpen) renderSettings();
+  if (resetChat) {
+    if (S.view === 'chat') renderChat();
+    else renderView();
+    if (S.settingsOpen) renderSettings();
+  }
   return S.settings?.workspace?.root || S.settings?.workspace_dir || next;
+}
+
+async function changeWorkspaceDir(target) {
+  return switchWorkspaceRoot(target, { resetChat: true, clearDrafts: true });
 }
 
 async function loadFiles() {
@@ -2895,12 +2936,33 @@ function shortToolName(name) {
 
 function toolTraceMeta(name) {
   const short = shortToolName(name);
-  if (short.includes('bash') || short === 'shell') return { key: 'commands', label: 'Shell', noun: '次命令', previewKeys: ['command', 'cmd'] };
-  if (short.includes('run_code')) return { key: 'code', label: 'Run code', noun: '次计算', previewKeys: ['title', 'sheet', 'dataset_id', 'code'] };
-  if (short.includes('export')) return { key: 'exports', label: 'Export', noun: '次导出', previewKeys: ['name', 'path'] };
-  if (short.includes('write') || short.includes('edit')) return { key: 'edits', label: 'Write', noun: '次写入', previewKeys: ['path', 'file'] };
-  if (short.includes('list_datasets') || short.includes('inspect') || short.includes('read') || short.includes('list')) return { key: 'reads', label: 'Read', noun: '次读取', previewKeys: ['dataset_id', 'path', 'sheet'] };
-  return { key: 'tools', label: short || 'Tool', noun: '次工具', previewKeys: ['command', 'path', 'dataset_id', 'query'] };
+  if (short === 'bash' || short.includes('bash') || short === 'shell') {
+    return { key: 'commands', label: 'Bash', noun: '次命令', previewKeys: ['command', 'cmd'] };
+  }
+  if (short.includes('run_code')) {
+    return { key: 'code', label: 'Run code', noun: '次计算', previewKeys: ['title', 'sheet', 'dataset_id', 'code'] };
+  }
+  if (short.includes('export')) {
+    return { key: 'exports', label: 'Export', noun: '次导出', previewKeys: ['name', 'path', 'filePath'] };
+  }
+  if (short.includes('write') || short.includes('edit') || short.includes('patch')) {
+    const isEdit = short.includes('edit') || short.includes('patch');
+    return { key: 'edits', label: isEdit ? 'Edit' : 'Write', noun: '次编辑', previewKeys: ['filePath', 'path', 'file'] };
+  }
+  if (short === 'grep') {
+    return { key: 'reads', label: 'Grep', noun: '次读取', previewKeys: ['pattern', 'query', 'path'] };
+  }
+  if (short === 'glob') {
+    return { key: 'reads', label: 'Glob', noun: '次读取', previewKeys: ['pattern', 'path'] };
+  }
+  if (short.includes('list_datasets') || short.includes('inspect') || short.includes('read') || short.includes('list')) {
+    const label = short.includes('inspect') ? 'Inspect' : (short.includes('list') ? 'List' : 'Read');
+    return { key: 'reads', label, noun: '次读取', previewKeys: ['dataset_id', 'path', 'filePath', 'sheet', 'pattern'] };
+  }
+  if (short === 'webfetch' || short === 'fetch') {
+    return { key: 'tools', label: 'Fetch', noun: '次工具', previewKeys: ['url', 'query'] };
+  }
+  return { key: 'tools', label: short || 'Tool', noun: '次工具', previewKeys: ['command', 'filePath', 'path', 'dataset_id', 'query', 'url'] };
 }
 
 function traceInputHint(item) {
@@ -2909,7 +2971,7 @@ function traceInputHint(item) {
   if (typeof input === 'string') return String(input).replace(/\s+/g, ' ').slice(0, 100);
   if (typeof input !== 'object') return '';
   const meta = toolTraceMeta(item.name);
-  const keys = [...(meta.previewKeys || []), 'command', 'cmd', 'path', 'file', 'dataset_id', 'sheet', 'name', 'query', 'code', 'title'];
+  const keys = [...(meta.previewKeys || []), 'command', 'cmd', 'filePath', 'path', 'file', 'dataset_id', 'sheet', 'name', 'query', 'pattern', 'url', 'code', 'title'];
   for (const key of keys) {
     if (!(key in input)) continue;
     const raw = input[key];
@@ -2932,6 +2994,56 @@ function traceToolOutput(item) {
       .trim();
   }
   return '';
+}
+
+function traceInputText(input) {
+  if (!input) return '';
+  if (typeof input === 'string') return input;
+  try {
+    return JSON.stringify(input, null, 2) || '';
+  } catch {
+    return String(input);
+  }
+}
+
+function traceToolSections(item, meta) {
+  const input = item?.state?.input;
+  const inputObject = input && typeof input === 'object' ? input : null;
+  const short = shortToolName(item.name);
+  const sections = [];
+  const add = (label, text, error = false) => {
+    const value = String(text ?? '');
+    if (!value.trim()) return;
+    sections.push({ label, text: value, error });
+  };
+  if (short === 'bash' || short.includes('bash') || short === 'shell') {
+    const command = inputObject?.command ?? inputObject?.cmd;
+    if (command !== undefined && command !== null) add('命令行', String(command));
+    if (inputObject) {
+      const extra = Object.fromEntries(
+        Object.entries(inputObject).filter(([key]) => key !== 'command' && key !== 'cmd'),
+      );
+      if (Object.keys(extra).length) add('参数', traceInputText(extra));
+    }
+    if (!sections.length && input) add('输入', traceInputText(input));
+  } else if (short.includes('edit') || short.includes('write') || short.includes('patch')) {
+    const path = inputObject?.filePath ?? inputObject?.path ?? inputObject?.file;
+    if (path !== undefined && path !== null) add('文件路径', String(path));
+    const oldText = inputObject?.oldString ?? inputObject?.old_string;
+    if (oldText !== undefined && oldText !== null) add('原内容', String(oldText));
+    const newText = inputObject?.newString ?? inputObject?.new_string;
+    if (newText !== undefined && newText !== null) add('新内容', String(newText));
+    const content = inputObject?.content;
+    if (content !== undefined && content !== null) add('内容', String(content));
+    if (!sections.length && input) add('输入', traceInputText(input));
+  } else if (input) {
+    add('输入', traceInputText(input));
+  }
+  const output = traceToolOutput(item);
+  if (output) add('输出', output);
+  const error = item?.state?.error;
+  if (error) add('错误', typeof error === 'string' ? error : traceInputText(error), true);
+  return sections;
 }
 
 function traceStatusWord(status) {
@@ -2975,16 +3087,11 @@ function renderTraceItem(item) {
   const meta = toolTraceMeta(item.name);
   const status = traceStatusWord(item.state?.status);
   const hint = traceInputHint(item);
-  const output = traceToolOutput(item);
-  const error = item.state?.error || '';
-  const inputText = item.state?.input
-    ? (typeof item.state.input === 'string' ? item.state.input : JSON.stringify(item.state.input, null, 2))
-    : '';
-  const body = [
-    inputText ? `<div class="trace-detail-label">输入</div><pre class="trace-pre">${esc(inputText.slice(0, 4000))}</pre>` : '',
-    output ? `<div class="trace-detail-label">输出</div><pre class="trace-pre">${esc(output.slice(0, 4000))}</pre>` : '',
-    error ? `<div class="trace-detail-label error">错误</div><pre class="trace-pre error">${esc(String(error).slice(0, 2000))}</pre>` : '',
-  ].filter(Boolean).join('');
+  const error = Boolean(item.state?.error);
+  const sections = traceToolSections(item, meta);
+  const body = sections
+    .map((section) => `<div class="trace-detail-label${section.error ? ' error' : ''}">${esc(section.label)}</div><pre class="trace-pre${section.error ? ' error' : ''}">${esc(section.text.slice(0, 4000))}</pre>`)
+    .join('');
   return `<details class="trace-item tool ${status}${error ? ' error' : ''}">
     <summary class="trace-row">
       <span class="trace-tag ${esc(meta.key)}">${esc(meta.label)} ${esc(status)}</span>
@@ -2992,6 +3099,21 @@ function renderTraceItem(item) {
     </summary>
     <div class="trace-detail">${body || '<div class="trace-detail-empty">无附加输出</div>'}</div>
   </details>`;
+}
+
+function traceCountLabel(language, key, noun, count) {
+  if (language !== 'en') return `${count} ${noun}`;
+  const labels = {
+    commands: ['command', 'commands'],
+    edits: ['edit', 'edits'],
+    reads: ['read', 'reads'],
+    code: ['calculation', 'calculations'],
+    exports: ['export', 'exports'],
+    thoughts: ['thought', 'thoughts'],
+    tools: ['tool call', 'tool calls'],
+  };
+  const pair = labels[key] || [noun, noun];
+  return `${count} ${pair[count === 1 ? 0 : 1]}`;
 }
 
 function renderActivityTrace(rawTrace) {
@@ -3008,9 +3130,9 @@ function renderActivityTrace(rawTrace) {
   const counts = new Map();
   const order = [
     ['commands', '次命令'],
-    ['code', '次计算'],
+    ['edits', '次编辑'],
     ['reads', '次读取'],
-    ['edits', '次写入'],
+    ['code', '次计算'],
     ['exports', '次导出'],
     ['thoughts', '段思考'],
     ['tools', '次工具'],
@@ -3019,27 +3141,17 @@ function renderActivityTrace(rawTrace) {
     const key = item.type === 'reasoning' ? 'thoughts' : toolTraceMeta(item.name).key;
     counts.set(key, (counts.get(key) || 0) + 1);
   }
+  const language = currentUiLanguage();
   const countText = order
     .filter(([key]) => counts.get(key))
-    .map(([key, noun]) => `${counts.get(key)} ${noun}`)
-    .join(' · ');
+    .map(([key, noun]) => traceCountLabel(language, key, noun, counts.get(key)))
+    .join(', ');
   const rows = trace.map((item) => renderTraceItem(item)).filter(Boolean).join('');
   if (!rows) return '';
-  const last = [...trace].reverse().find((item) => item.type === 'tool') || trace[trace.length - 1];
-  let preview = '';
-  if (last.type === 'reasoning') {
-    const first = String(last.text || '').split('\n').find((line) => line.trim()) || '';
-    preview = `<span class="activity-preview"><span class="trace-tag thought">思考</span><span class="trace-hint">${esc(first.slice(0, 110))}</span></span>`;
-  } else {
-    const meta = toolTraceMeta(last.name);
-    const hint = traceInputHint(last);
-    preview = `<span class="activity-preview"><span class="trace-tag ${esc(meta.key)}">${esc(meta.label)} ${esc(traceStatusWord(last.state?.status))}</span>${hint ? `<span class="trace-hint">${esc(hint)}</span>` : ''}</span>`;
-  }
   const collapseMode = localStorage.getItem('mgiaudit_work_steps_collapse') || 'after_answer';
   return `<details class="activity-trace" ${collapseMode === 'never' ? 'open' : ''}>
     <summary class="activity-summary">
-      <span class="activity-counts"><span class="trace-plus">+</span> ${esc(countText)}</span>
-      ${preview}
+      <span class="activity-counts"><span class="trace-plus" aria-hidden="true"></span>${esc(countText)}</span>
     </summary>
     <div class="activity-list">${rows}</div>
   </details>`;
@@ -3433,6 +3545,26 @@ async function newSession() {
 async function selectSession(id) {
   saveChatDraft();
   closeMobileSidebar();
+  const item = (S.sessions || []).find((entry) => entry.id === id);
+  const targetWorkspace = String(item?.workspace_dir || '').trim();
+  const currentWorkspace = activeWorkspaceRoot();
+  let switchedWorkspace = false;
+  if (
+    targetWorkspace
+    && currentWorkspace
+    && !workspacePathsMatch(targetWorkspace, currentWorkspace)
+  ) {
+    try {
+      await switchWorkspaceRoot(targetWorkspace, {
+        resetChat: false,
+        clearDrafts: false,
+      });
+      switchedWorkspace = true;
+    } catch (err) {
+      toast(err.message, 'error');
+      return;
+    }
+  }
   try {
     const data = await api(`/api/sessions/${encodeURIComponent(id)}`);
     S.session = data.session;
@@ -3448,6 +3580,17 @@ async function selectSession(id) {
     loadSessionStats(data.session.id);
   } catch (err) {
     toast(err.message, 'error');
+    if (switchedWorkspace) {
+      S.currentSessionId = null;
+      S.session = { id: null, title: '新会话', messages: [] };
+      S.sessionStats = null;
+      S.sessionStatsSessionId = '';
+      S.chat.popup = null;
+      S.chat.attachments = [];
+      S.chat.usagePopover = null;
+      if (S.view === 'chat') renderChat();
+      else renderSidebarSessions();
+    }
   }
 }
 
@@ -5392,6 +5535,7 @@ function renderSettings() {
     `;
   }
 
+  closeCardSelectMenu();
   overlay.innerHTML = `
     <div class="settings-backdrop" data-action="settings-close" aria-hidden="true"></div>
     <div class="settings-shell" role="dialog" aria-modal="true" aria-labelledby="settings-title" tabindex="-1">

@@ -17,7 +17,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
@@ -857,7 +856,7 @@ def _error_text(value: Any) -> str:
 _TRACE_TEXT_LIMIT = 3000
 _TRACE_OUTPUT_LIMIT = 1800
 _TRACE_INPUT_STRING_LIMIT = 800
-_TRACE_MAX_PARTS = 60
+_TRACE_MAX_PARTS = 300
 
 
 def _clip_text(value: Any, limit: int) -> str:
@@ -930,14 +929,16 @@ def _tool_input_hint(name: str, value: Any) -> str:
     keys: list[str]
     if "bash" in lowered or "shell" in lowered:
         keys = ["command", "cmd"]
-    elif "write" in lowered or "read" in lowered or "edit" in lowered:
-        keys = ["path", "file"]
+    elif "write" in lowered or "read" in lowered or "edit" in lowered or "patch" in lowered:
+        keys = ["filePath", "path", "file"]
     elif "run_code" in lowered:
         keys = ["title", "sheet", "dataset_id", "code"]
     elif "inspect" in lowered or "list" in lowered:
-        keys = ["dataset_id", "path", "sheet"]
+        keys = ["dataset_id", "path", "filePath", "sheet", "pattern"]
+    elif "grep" in lowered or "glob" in lowered:
+        keys = ["pattern", "path"]
     else:
-        keys = ["command", "path", "query", "code", "dataset_id", "sheet"]
+        keys = ["command", "filePath", "path", "query", "pattern", "url", "code", "dataset_id", "sheet"]
     for key in keys:
         if key not in value:
             continue

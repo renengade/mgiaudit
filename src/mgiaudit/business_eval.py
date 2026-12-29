@@ -33,7 +33,7 @@ from mgiaudit.agent import analyze, load_params, load_rules, read_excel_smart
 from mgiaudit.business_sample import main as make_business_sample
 from mgiaudit.executor import normalize_result, run_code
 from mgiaudit.llm_client import MockLLM
-from mgiaudit.masker import TOKEN_RE, Masker, load_vault, make_date_delta, save_vault
+from mgiaudit.masker import TOKEN_RE, Masker, load_vault, make_date_delta
 from mgiaudit.agent import share_result
 from mgiaudit.utils import df_to_markdown
 
@@ -540,8 +540,6 @@ def main() -> None:
 
     # Cross-sheet token consistency
     m_orders = frames["订单明细"]["masker"]
-    m_tickets = frames["售后工单"]["masker"]
-    m_members = frames["会员台账"]["masker"]
     df_orders = frames["订单明细"]["raw"]
     df_tickets = frames["售后工单"]["raw"]
     df_members = frames["会员台账"]["raw"]

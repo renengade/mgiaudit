@@ -9,7 +9,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -703,6 +702,35 @@ def _migrate_legacy_workspace(root: Path, data_dir: Path) -> None:
             _prune_empty_dirs(folder)
 
 
+def _write_workspace_meta(data_dir: Path, root: Path) -> None:
+    """Record the workspace root so global session indexes can recover it."""
+    target = data_dir / "workspace.json"
+    payload = json.dumps(
+        {"version": 1, "root": str(root)}, ensure_ascii=False, indent=2
+    )
+    try:
+        if target.is_file() and target.read_text(encoding="utf-8") == payload:
+            return
+    except OSError:
+        pass
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".workspace-", dir=str(data_dir))
+        secure_fd(fd, tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_name, target)
+        tmp_name = ""
+    except OSError:
+        pass
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def workspace_layout(workspace_dir: str | Path) -> dict[str, Path]:
     root = Path(workspace_dir).expanduser().resolve()
     data_dir = workspace_data_dir(root)
@@ -722,6 +750,7 @@ def workspace_layout(workspace_dir: str | Path) -> dict[str, Path]:
             os.chmod(path, 0o700)
         except OSError:
             pass
+    _write_workspace_meta(data_dir, root)
     _migrate_legacy_workspace(root, data_dir)
     return dirs
 

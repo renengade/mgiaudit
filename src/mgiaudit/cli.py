@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
 from mgiaudit import __version__ as VERSION
 from mgiaudit.paths import REPO_ROOT

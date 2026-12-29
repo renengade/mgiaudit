@@ -42,7 +42,6 @@ from mgiaudit.masker import (
     PHONE_HINTS,
     RANK_HINTS,
     RATE_HINTS,
-    TOKEN_RE,
     VALUE_HINTS,
     Masker,
     load_or_create_key,
@@ -1409,20 +1408,6 @@ def analyze(
     if not dry_run and llm is None:
         raise ValueError("非 dry-run 模式需要传入 llm")
     llm_mode = _llm_mode(cfg)
-    harness = normalise_harness(cfg.get("harness"))
-    workspace_instructions, skills = _harness_extras(cfg)
-    plan_harness = "\n\n" + build_file_harness_instructions(
-        harness,
-        "plan",
-        workspace_instructions=workspace_instructions,
-        skills=skills,
-    )
-    interpret_harness = "\n\n" + build_file_harness_instructions(
-        harness,
-        "interpret",
-        workspace_instructions=workspace_instructions,
-        skills=skills,
-    )
 
     source_sha256 = sha256_file(excel_path)
     all_meta = _sheet_meta(excel_path)

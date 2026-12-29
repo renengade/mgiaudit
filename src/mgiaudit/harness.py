@@ -602,7 +602,6 @@ def select_history(
             continue
         selected.insert(0, {"role": role, "content": content})
         used += len(content)
-    selected_ids = {m.get("id") for m in messages if isinstance(m, dict)}
     # omitted_ids only tracked for over-limit/over-budget entries; recompute
     # exact count for stats without relying on id uniqueness.
     stats = {
