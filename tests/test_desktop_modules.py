@@ -504,6 +504,10 @@ def test_policy_audit_and_workspace_settings(desktop_server):
         "queue_enabled": False,
         "restore_failed_draft": False,
         "preview_rows": 9,
+        "show_tools": True,
+        "show_thinking": True,
+        "tools_enabled": True,
+        "thinking_enabled": True,
     }
     assert updated["llm"]["has_api_key"] is True
     assert "api_key" not in updated["llm"]
@@ -838,6 +842,10 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         "queue_enabled": True,
         "restore_failed_draft": True,
         "preview_rows": 6,
+        "show_tools": True,
+        "show_thinking": True,
+        "tools_enabled": True,
+        "thinking_enabled": True,
     }
     assert settings["harness"] == {
         "preset": "balanced",
@@ -899,6 +907,10 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         "queue_enabled": False,
         "restore_failed_draft": False,
         "preview_rows": 10,
+        "show_tools": True,
+        "show_thinking": True,
+        "tools_enabled": True,
+        "thinking_enabled": True,
     }
     assert loaded["llm"]["api_key"] == "sk-secret"
     assert loaded["llm"]["reasoning_effort"] == "high"
@@ -965,6 +977,10 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
         "queue_enabled": True,
         "restore_failed_draft": True,
         "preview_rows": 2,
+        "show_tools": True,
+        "show_thinking": True,
+        "tools_enabled": True,
+        "thinking_enabled": True,
     }
     public = desktop_settings.public_settings(saved)
     assert public["ui"] == {"font_size": 16.0, "font_family": "mono"}
@@ -1244,6 +1260,24 @@ def test_harness_layers_session_override_compact_skills_and_preview(desktop_serv
     assert imported["preset"] == "concise" and imported["style"] == "standard"
 
 
+def test_session_token_store_roundtrip_and_wrong_key(tmp_path):
+    from mgiaudit import agent_datasets
+    from mgiaudit.masker import load_or_create_key
+
+    key = load_or_create_key(tmp_path / "master.key")
+    path = tmp_path / "vault.enc"
+    tokens = {"⟦T:deadbeef⟧": {"type": "person", "original": "张三"}}
+    agent_datasets.save_session_tokens(path, tokens, key)
+    loaded = agent_datasets.load_session_tokens(path, key)
+    assert loaded == tokens
+    assert (
+        agent_datasets.unmask_text_with_tokens("姓名：⟦T:deadbeef⟧", loaded)
+        == "姓名：张三"
+    )
+    wrong = load_or_create_key(tmp_path / "other.key")
+    assert agent_datasets.load_session_tokens(path, wrong) == {}
+
+
 def test_opencode_agent_backend_datasets_and_session_bridge(
     desktop_server, monkeypatch
 ):
@@ -1310,6 +1344,7 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
     prompt_ids: dict[str, str] = {}
     existing: set[str] = set()
     answers: dict[str, str] = {}
+    sdk_history: dict[str, list[dict]] = {}
 
     def fake_client(llm_settings, daemon_url):
         return "http://opencode.fake", "pw"
@@ -1384,17 +1419,29 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
                 }
             )
         content.append({"type": "text", "text": answers[mid]})
-        return [
+        turn_messages = [
             {"id": mid, "type": "user", "text": "..."},
             {"id": "msg_a_" + mid, "type": "assistant", "content": content},
             {"id": "msg_idle_" + mid, "type": "idle", "outcome": "succeeded"},
         ]
+        history = sdk_history.setdefault(sid, [])
+        if not history or history[-1].get("id") != "msg_idle_" + mid:
+            history.extend(turn_messages)
+        return list(history)
 
     deleted: list[str] = []
+    session_options: list[tuple[str, str, bool]] = []
+
+    def fake_apply_session_options(
+        base_url, password, sid, *, effort="", tools_enabled=True
+    ):
+        session_options.append((sid, effort, tools_enabled))
+
     monkeypatch.setattr(bridge, "client", fake_client)
     monkeypatch.setattr(bridge, "work_dir", lambda: workspace)
     monkeypatch.setattr(bridge, "get_session", fake_get_session)
     monkeypatch.setattr(bridge, "create_session", fake_create_session)
+    monkeypatch.setattr(bridge, "apply_session_options", fake_apply_session_options)
     monkeypatch.setattr(bridge, "send_prompt", fake_send_prompt)
     monkeypatch.setattr(bridge, "wait_session", lambda *a, **k: None)
     monkeypatch.setattr(bridge, "fetch_messages", fake_fetch_messages)
@@ -1406,7 +1453,23 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
         "/api/agent/run",
         method="POST",
         data=json.dumps(
-            {"paths": [uploaded["path"]], "question": question},
+            {
+                "paths": [uploaded["path"]],
+                "question": question,
+                "masking": {
+                    uploaded["path"]: {
+                        "selected_sheets": ["Sheet1"],
+                        "states": {
+                            "Sheet1": {
+                                "姓名": {"kind": "token"},
+                                "手机号": {"kind": "token"},
+                                "部门": {"kind": "keep"},
+                                "金额": {"kind": "keep"},
+                            }
+                        },
+                    }
+                },
+            },
             ensure_ascii=False,
         ).encode(),
         headers={"Content-Type": "application/json"},
@@ -1426,6 +1489,22 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
         "合计",
     ]
     assert result["analysis"]["errors"] == []
+    receipt = result["session"]["messages"][0]["files"][0]["masking"]
+    assert receipt["selected_sheets"] == ["Sheet1"]
+    assert receipt["states"]["Sheet1"]["姓名"]["kind"] == "token"
+    assert receipt["states"]["Sheet1"]["部门"]["kind"] == "keep"
+    # The mgiaudit sidecar stores only turn metadata: no restored answer,
+    # message bodies or analysis payload duplicated from OpenCode.
+    sidecar = json.loads(
+        (state.layout["sessions"] / f"{result['session_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    sidecar_text = json.dumps(sidecar, ensure_ascii=False)
+    assert "结论：销售部合计较高" not in sidecar_text
+    assert "result_preview" not in sidecar_text
+    assert sidecar["messages"] == []
+    assert len(sidecar["turns"]) == 1
     # Cloud-facing prompt is scrubbed: no raw phone/name/filename/path.
     first_prompt = prompts[0]
     assert "13800138000" not in first_prompt
@@ -1452,7 +1531,27 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
     assert second["session"]["opencode_session_id"] == "ses_oc_fake_1"
     assert len(second["session"]["messages"]) == 4
     assert created == ["ses_oc_fake_1"]  # reused existing OpenCode session
+    assert session_options == [
+        ("ses_oc_fake_1", "", True),
+        ("ses_oc_fake_1", "", True),
+    ]
     assert "继续总结" in prompts[1]
+    agent_datasets.clear_session("ses_oc_fake_1")
+    status, _h, raw = _request(base, f"/api/sessions/{sid}")
+    detail = json.loads(raw.decode())["session"]
+    assert status == 200
+    assert len(detail["messages"]) == 4
+    assert detail["messages"][-1]["content"] == "继续结论。"
+    assert detail["messages"][1]["analysis"]["result_preview"]["columns"] == [
+        "部门",
+        "记录数",
+        "合计",
+    ]
+    sidecar2 = json.loads(
+        (state.layout["sessions"] / f"{sid}.json").read_text(encoding="utf-8")
+    )
+    assert "继续结论。" not in json.dumps(sidecar2, ensure_ascii=False)
+    assert len(sidecar2["turns"]) == 2
 
     agent_sandbox.write_file("ses_oc_fake_1", "out/report.md", "sandbox output")
     assert agent_sandbox.session_dir("ses_oc_fake_1").exists()
@@ -1946,7 +2045,7 @@ def test_approval_modes_and_model_list_endpoints(desktop_server, monkeypatch):
     from mgiaudit import agent_sandbox
     from mgiaudit.desktop import app as desktop_app_module
 
-    base, _state, _workspace, _home = desktop_server
+    base, state, _workspace, _home = desktop_server
     session_id = "ses_approval_mode_test"
 
     # Default mode is auto; helper-level risk matrix.
@@ -1970,6 +2069,12 @@ def test_approval_modes_and_model_list_endpoints(desktop_server, monkeypatch):
     assert (
         desktop_app_module._tool_needs_approval(
             "sandbox_export", {"overwrite": True}, "full"
+        )
+        is False
+    )
+    assert (
+        desktop_app_module._tool_needs_approval(
+            "sandbox_write", {}, "readonly"
         )
         is False
     )
@@ -2071,6 +2176,28 @@ def test_approval_modes_and_model_list_endpoints(desktop_server, monkeypatch):
         )
         assert written["isError"] is False
         assert (sandbox_ws / "full.txt").read_text(encoding="utf-8") == "auto"
+
+        # Per-session permission overrides the global mode and readonly blocks
+        # side-effecting tools before any approval prompt is created.
+        with state.lock:
+            state.session_approval_modes[session_id] = "readonly"
+        readonly = tool_call(
+            "mgiaudit_sandbox_write", {"path": "readonly.txt", "content": "no"}
+        )
+        assert readonly["isError"] is True
+        assert "仅可查看" in readonly["content"][0]["text"]
+        assert not (sandbox_ws / "readonly.txt").exists()
+        put_settings({"approval_mode": "ask"})
+        with state.lock:
+            state.session_approval_modes[session_id] = "full"
+        allowed = tool_call(
+            "mgiaudit_sandbox_write", {"path": "session-full.txt", "content": "ok"}
+        )
+        assert allowed["isError"] is False
+        assert (sandbox_ws / "session-full.txt").read_text(encoding="utf-8") == "ok"
+        with state.lock:
+            state.session_approval_modes.pop(session_id, None)
+        put_settings({"approval_mode": "full"})
 
         # Model list endpoint: mock mode reports unavailable; configured mode
         # proxies /models using saved base URL and key.

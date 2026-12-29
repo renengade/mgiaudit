@@ -1,5 +1,6 @@
 .venv/
 .ocr-venv/
+.env
 __pycache__/
 *.py[cod]
 .ruff_cache/

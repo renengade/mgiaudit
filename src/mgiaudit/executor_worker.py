@@ -23,6 +23,7 @@ except ImportError:  # Windows
     resource = None  # type: ignore[assignment]
 import statistics
 import sys
+import tempfile
 import traceback
 import types
 from datetime import datetime, timedelta
@@ -170,7 +171,16 @@ def main() -> int:
     real_stdout = os.dup(1)
     # Anything that somehow writes to stdout must not corrupt the pickle frame.
     os.dup2(2, 1)
-    os.chdir("/tmp")
+    scratch = (
+        os.environ.get("TMPDIR")
+        or os.environ.get("TEMP")
+        or os.environ.get("TMP")
+        or tempfile.gettempdir()
+    )
+    try:
+        os.chdir(scratch)
+    except OSError:
+        pass
 
     try:
         payload = pickle.loads(sys.stdin.buffer.read())

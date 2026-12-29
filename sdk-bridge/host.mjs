@@ -35,6 +35,21 @@ function packageVersion() {
 
 const SDK_VERSION = packageVersion();
 let host = null;
+let configuredContextWindow = 0;
+const sessionOptions = new Map();
+
+function normaliseSessionModel(model) {
+  if (!model || typeof model !== "object") return null;
+  return {
+    id: String(model.id || "desktop"),
+    providerID: String(model.providerID || "mgiaudit"),
+    ...(model.variant ? { variant: String(model.variant) } : {}),
+  };
+}
+
+function sameJson(a, b) {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 
 function send(message) {
   process.stdout.write(JSON.stringify(message) + "\n");
@@ -68,6 +83,117 @@ function requireHost() {
   return host;
 }
 
+function numberOrZero(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : 0;
+}
+
+function summariseNativeUsage(session, contextUsage, messages) {
+  let turns = 0;
+  let steps = 0;
+  let modelMs = 0;
+  let toolMs = 0;
+  let ttftSum = 0;
+  let ttftCount = 0;
+  let generatedTokens = 0;
+  let lastAssistantTokens = null;
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (!message || typeof message !== "object") continue;
+    if (message.type === "user") {
+      turns += 1;
+      continue;
+    }
+    if (message.type !== "assistant") continue;
+    steps += 1;
+    lastAssistantTokens = message.tokens || null;
+    const created = numberOrZero(message.time?.created);
+    const completed = numberOrZero(message.time?.completed);
+    const streamed = numberOrZero(message.time?.streamed);
+    const firstToken = numberOrZero(message.time?.firstToken);
+    const modelEnd = streamed > 0 ? streamed : completed;
+    if (created > 0 && modelEnd > created) modelMs += modelEnd - created;
+    if (created > 0 && firstToken >= created) {
+      ttftSum += firstToken - created;
+      ttftCount += 1;
+    }
+    const tokens = message.tokens || {};
+    generatedTokens += numberOrZero(tokens.output) + numberOrZero(tokens.reasoning);
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const part of content) {
+      if (!part || part.type !== "tool") continue;
+      const timing = part.time || {};
+      const start = numberOrZero(timing.ran ?? timing.created);
+      const end = numberOrZero(timing.completed);
+      if (start > 0 && end > start) toolMs += end - start;
+    }
+  }
+  const sessionTokens = session?.tokens || {};
+  const contextCache = contextUsage?.cache?.session || {};
+  const input = numberOrZero(sessionTokens.input ?? contextCache.input);
+  const output = numberOrZero(sessionTokens.output);
+  const reasoning = numberOrZero(sessionTokens.reasoning);
+  const outputTotal = output + reasoning;
+  const cacheRead = numberOrZero(sessionTokens.cache?.read ?? contextCache.cacheRead);
+  const cacheWrite = numberOrZero(sessionTokens.cache?.write ?? contextCache.cacheWrite);
+  const totalTokens = input + outputTotal + cacheRead + cacheWrite;
+  const cacheDenominator = input + cacheRead + cacheWrite;
+  const cacheHitPercent = cacheDenominator > 0 ? (cacheRead / cacheDenominator) * 100 : 0;
+  const lastTokens = lastAssistantTokens || {};
+  const lastInput = numberOrZero(lastTokens.input);
+  const lastCacheRead = numberOrZero(lastTokens.cache?.read);
+  const lastCacheWrite = numberOrZero(lastTokens.cache?.write);
+  const lastDenominator = lastInput + lastCacheRead + lastCacheWrite;
+  const lastCacheHitPercent = lastDenominator > 0 ? (lastCacheRead / lastDenominator) * 100 : 0;
+  const measuredRaw = numberOrZero(contextUsage?.window?.measured);
+  const estimatedTotal = numberOrZero(contextUsage?.estimatedTotal);
+  const measured = measuredRaw > 0 ? measuredRaw : estimatedTotal;
+  const limit = numberOrZero(contextUsage?.window?.limit) || configuredContextWindow;
+  const contextPercent = limit > 0 ? (measured / limit) * 100 : 0;
+  const promptSystem = (Array.isArray(contextUsage?.prompt?.system) ? contextUsage.prompt.system : [])
+    .reduce((sum, part) => sum + numberOrZero(part?.tokens), 0);
+  const promptTools = (Array.isArray(contextUsage?.prompt?.tools) ? contextUsage.prompt.tools : [])
+    .reduce((sum, part) => sum + numberOrZero(part?.tokens), 0);
+  const conversationTokens = Math.max(0, Math.round((estimatedTotal || measured) - promptSystem - promptTools));
+  const tps = modelMs > 0 ? generatedTokens / (modelMs / 1000) : 0;
+  return {
+    session_id: String(session?.id || ""),
+    title: String(session?.title || ""),
+    turns,
+    steps,
+    tokens: {
+      input,
+      output,
+      output_total: outputTotal,
+      reasoning,
+      cache_read: cacheRead,
+      cache_write: cacheWrite,
+      total: totalTokens,
+    },
+    cache_hit_percent: cacheHitPercent,
+    last_request_cache_hit_percent: lastCacheHitPercent,
+    context: {
+      measured,
+      limit,
+      percent: contextPercent,
+      estimated_total: estimatedTotal,
+      compaction_count: numberOrZero(contextUsage?.compactionCount),
+      breakdown: {
+        system: promptSystem,
+        tools: promptTools,
+        conversation: conversationTokens,
+      },
+    },
+    timing: {
+      model_ms: modelMs,
+      tool_ms: toolMs,
+      ttft_ms: ttftCount > 0 ? ttftSum / ttftCount : 0,
+      tps,
+    },
+    cost: numberOrZero(session?.cost),
+    updated_at: numberOrZero(session?.time?.updated),
+  };
+}
+
 async function dispatch(method, params = {}) {
   switch (method) {
     case "init": {
@@ -83,6 +209,10 @@ async function dispatch(method, params = {}) {
         }
         host = null;
       }
+      configuredContextWindow = numberOrZero(
+        config?.providers?.mgiaudit?.models?.desktop?.limit?.context,
+      );
+      sessionOptions.clear();
       host = await OpenCode.create({
         app: { name: "mgiaudit", version: SDK_VERSION },
         database: { path: databasePath },
@@ -112,6 +242,10 @@ async function dispatch(method, params = {}) {
       if (params.model && typeof params.model === "object") input.model = params.model;
       if (params.title) input.title = String(params.title);
       const session = await oc.sessions.create(input);
+      sessionOptions.set(String(session.id), {
+        model: normaliseSessionModel(params.model),
+        permissions: null,
+      });
       return { id: session.id, session };
     }
     case "get_session": {
@@ -126,11 +260,13 @@ async function dispatch(method, params = {}) {
     }
     case "delete_session": {
       const oc = requireHost();
+      const sessionID = String(params.session_id || "");
       try {
-        await oc.sessions.remove({ sessionID: String(params.session_id || "") });
+        await oc.sessions.remove({ sessionID });
       } catch (error) {
         if (!isSessionNotFound(error)) throw error;
       }
+      sessionOptions.delete(sessionID);
       return { ok: true };
     }
     case "send_prompt": {
@@ -148,6 +284,35 @@ async function dispatch(method, params = {}) {
       } catch (error) {
         if (!isSessionNotFound(error)) throw error;
       }
+      return { ok: true };
+    }
+    case "switch_model": {
+      const oc = requireHost();
+      const model = params.model;
+      if (!model || typeof model !== "object") throw new Error("switch_model.model is required");
+      const sessionID = String(params.session_id || "");
+      const nextModel = normaliseSessionModel(model);
+      const record = sessionOptions.get(sessionID) || { permissions: null };
+      if (sameJson(record.model, nextModel)) return { ok: true, skipped: true };
+      await oc.sessions.switchModel({ sessionID, model: nextModel });
+      sessionOptions.set(sessionID, { ...record, model: nextModel });
+      return { ok: true };
+    }
+    case "update_session": {
+      const oc = requireHost();
+      const sessionID = String(params.session_id || "");
+      const input = { sessionID };
+      const record = sessionOptions.get(sessionID) || { model: null, permissions: null };
+      if (Array.isArray(params.permissions) && !sameJson(record.permissions, params.permissions)) {
+        input.permissions = params.permissions;
+      }
+      if (typeof params.title === "string") input.title = params.title;
+      if (Object.keys(input).length === 1) return { ok: true, skipped: true };
+      await oc.sessions.update(input);
+      sessionOptions.set(sessionID, {
+        ...record,
+        ...(Array.isArray(params.permissions) ? { permissions: params.permissions } : {}),
+      });
       return { ok: true };
     }
     case "wait_session": {
@@ -183,6 +348,31 @@ async function dispatch(method, params = {}) {
         order: "asc",
       });
       return { data: Array.isArray(result?.data) ? result.data : [] };
+    }
+    case "session_usage": {
+      const oc = requireHost();
+      const sessionID = String(params.session_id || "");
+      const session = await oc.sessions.get({ sessionID });
+      let contextUsage = null;
+      try {
+        contextUsage = await oc.experimental.session.contextUsage({ sessionID });
+      } catch {
+        contextUsage = null;
+      }
+      const messages = [];
+      let cursor = null;
+      for (let pageIndex = 0; pageIndex < 25; pageIndex += 1) {
+        const input = cursor
+          ? { sessionID, limit: 200, cursor }
+          : { sessionID, limit: 200, order: "asc" };
+        const result = await oc.message.list(input);
+        const page = Array.isArray(result?.data) ? result.data : [];
+        messages.push(...page);
+        const next = result?.cursor?.next;
+        if (!next || next === cursor || !page.length) break;
+        cursor = next;
+      }
+      return summariseNativeUsage(session, contextUsage, messages);
     }
     case "list_agents": {
       const oc = requireHost();

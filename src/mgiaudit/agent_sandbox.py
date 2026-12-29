@@ -46,6 +46,15 @@ _SANDBOX_TOP = "/workspace"
 # Serialise all sandbox tool calls so a sandboxed bash process cannot race an
 # MCP read/write call with symlinks inside the shared workspace directory.
 _LOCK = threading.RLock()
+_RESERVED_WINDOWS_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *{f"COM{i}" for i in range(1, 10)},
+    *{f"LPT{i}" for i in range(1, 10)},
+}
+_INVALID_WINDOWS_CHARS = frozenset('<>:"|?*')
 
 
 def _serialized(func: Any) -> Any:
@@ -72,7 +81,12 @@ def _desktop_home() -> Path:
 
 
 def sandbox_root() -> Path:
-    root = _desktop_home() / "sandbox"
+    override = os.environ.get("MGIAUDIT_SANDBOX_WORKSPACE_DIR", "").strip()
+    root = (
+        Path(override).expanduser()
+        if override
+        else _desktop_home() / "sandbox"
+    )
     root.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(root, 0o700)
@@ -135,6 +149,16 @@ def _normalise_rel(path: str | None) -> str:
             continue
         if part == "..":
             raise SandboxError("路径不允许包含 `..` 或跳出沙盒工作区。")
+        if any(ord(ch) < 32 for ch in part):
+            raise SandboxError("路径包含非法控制字符。")
+        # Windows-unsafe names are rejected on every platform so a workspace
+        # created on Windows stays inside the same validation boundary.
+        if any(ch in _INVALID_WINDOWS_CHARS for ch in part):
+            raise SandboxError("路径包含非法字符。")
+        if part.endswith((" ", ".")):
+            raise SandboxError("路径分段不能以空格或点结尾。")
+        if part.split(".")[0].strip().upper() in _RESERVED_WINDOWS_NAMES:
+            raise SandboxError("路径使用了 Windows 保留设备名。")
         parts.append(part)
     return "/".join(parts)
 
@@ -351,16 +375,6 @@ def write_file(
         "appended": bool(append),
         "workspace": _SANDBOX_TOP,
     }
-
-
-_RESERVED_WINDOWS_NAMES = {
-    "CON",
-    "PRN",
-    "AUX",
-    "NUL",
-    *{f"COM{i}" for i in range(1, 10)},
-    *{f"LPT{i}" for i in range(1, 10)},
-}
 
 
 def _validate_export_name(raw: Any) -> str:
@@ -832,6 +846,39 @@ def _run_sandboxed(
     )
 
 
+def _run_bash_runner(session_id: str, command: str, timeout: float) -> dict[str, Any]:
+    from mgiaudit import sandbox_client
+
+    start = time.monotonic()
+    try:
+        response = sandbox_client.submit(
+            "bash",
+            {"command": command},
+            timeout=timeout,
+            workspace_key=_session_key(session_id),
+        )
+    except TimeoutError as exc:
+        raise SandboxUnavailable(str(exc)) from exc
+    except sandbox_client.SandboxRunnerError as exc:
+        raise SandboxUnavailable(f"容器沙箱不可用：{exc}") from exc
+    if not response.get("ok"):
+        raise SandboxUnavailable(str(response.get("error") or "沙箱执行失败"))
+    duration_ms = int((time.monotonic() - start) * 1000)
+    return {
+        "ok": (not response.get("timed_out"))
+        and (not response.get("truncated"))
+        and int(response.get("returncode") or 0) == 0,
+        "returncode": int(response.get("returncode") or 0),
+        "stdout": str(response.get("stdout") or ""),
+        "stderr": str(response.get("stderr") or ""),
+        "timed_out": bool(response.get("timed_out")),
+        "truncated": bool(response.get("truncated")),
+        "sandbox": "container-runner",
+        "cwd": _SANDBOX_TOP,
+        "duration_ms": duration_ms,
+    }
+
+
 @_serialized
 def run_bash(
     session_id: str,
@@ -839,16 +886,25 @@ def run_bash(
     *,
     timeout: float = DEFAULT_BASH_TIMEOUT,
 ) -> dict[str, Any]:
-    """Execute a bash command inside a bubblewrap sandbox (fail closed)."""
+    """Execute a bash command in bwrap or the configured container runner."""
     text = str(command or "")
     if not text.strip():
         raise SandboxError("command 不能为空。")
+    if os.name == "nt":
+        raise SandboxUnavailable(
+            "Windows 原生环境不提供 shell 沙盒；请使用 sandbox_list / read / write / export 文件工具。"
+            "Agent 生成的代码由 AppContainer 沙盒执行。"
+        )
     try:
         seconds = float(timeout)
     except (TypeError, ValueError):
         seconds = DEFAULT_BASH_TIMEOUT
     seconds = max(1.0, min(MAX_BASH_TIMEOUT, seconds))
     workspace = workspace_dir(session_id)
+    from mgiaudit import sandbox_client
+
+    if sandbox_client.runner_enabled():
+        return _run_bash_runner(session_id, text, seconds)
     binary = bwrap_binary()
     if not binary:
         raise SandboxUnavailable(

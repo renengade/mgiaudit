@@ -28,6 +28,10 @@ DEFAULT_PREFERENCES = {
     "queue_enabled": True,
     "restore_failed_draft": True,
     "preview_rows": 6,
+    "show_tools": True,
+    "show_thinking": True,
+    "tools_enabled": True,
+    "thinking_enabled": True,
 }
 DEFAULT_LLM = {
     "base_url": "https://opencode.ai/inference/go/openai/v1",
@@ -216,7 +220,7 @@ def daemon_log_path() -> Path:
     return desktop_home() / "daemon.log"
 
 
-APPROVAL_MODES = ("ask", "auto", "full")
+APPROVAL_MODES = ("readonly", "ask", "auto", "full")
 
 
 def _normalise_approval_mode(value: Any) -> str:
@@ -229,7 +233,7 @@ def default_settings() -> dict[str, Any]:
         "version": 1,
         "workspace_dir": str(default_workspace()),
         "close_behavior": "background",  # background | quit
-        "approval_mode": "auto",  # ask | auto | full
+        "approval_mode": "auto",  # readonly | ask | auto | full
         "ui": dict(DEFAULT_UI),
         "preferences": dict(DEFAULT_PREFERENCES),
         "harness": normalise_harness(DEFAULT_HARNESS),
@@ -303,6 +307,9 @@ def load_settings() -> dict[str, Any]:
             if key in raw["llm"]:
                 llm[key] = raw["llm"][key]
     settings["llm"] = _normalise_llm(llm)
+    web_workspace = os.environ.get("MGIAUDIT_WEB_WORKSPACE", "").strip()
+    if web_workspace:
+        settings["workspace_dir"] = str(validate_workspace(web_workspace))
     return settings
 
 
@@ -359,6 +366,10 @@ def _normalise_preferences(raw: dict[str, Any]) -> dict[str, Any]:
         "queue_enabled": _bool("queue_enabled"),
         "restore_failed_draft": _bool("restore_failed_draft"),
         "preview_rows": _clamped_int("preview_rows", 2, 20),
+        "show_tools": _bool("show_tools"),
+        "show_thinking": _bool("show_thinking"),
+        "tools_enabled": _bool("tools_enabled"),
+        "thinking_enabled": _bool("thinking_enabled"),
     }
 
 
@@ -380,9 +391,11 @@ def _normalise_llm(raw: dict[str, Any]) -> dict[str, Any]:
     )
     llm["mock"] = bool(raw.get("mock", False))
     effort = str(raw.get("reasoning_effort") or "").strip().lower()
-    if effort in {"default", "none", "off", "auto"}:
+    if effort in {"default", "auto"}:
         effort = ""
-    if effort not in {"", "minimal", "low", "medium", "high"}:
+    elif effort in {"off", "disabled"}:
+        effort = "none"
+    if effort not in {"", "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
         effort = ""
     llm["reasoning_effort"] = effort
     return llm

@@ -30,7 +30,7 @@ def popen_session_kwargs() -> dict[str, Any]:
 
 
 def kill_process_tree(proc: Any, sig: int | None = None) -> None:
-    """Kill a child process (and its POSIX process group) without leaking it."""
+    """Kill a child process (and its process group/tree) without leaking it."""
     if proc is None:
         return
     pid = int(getattr(proc, "pid", 0) or 0)
@@ -39,6 +39,16 @@ def kill_process_tree(proc: Any, sig: int | None = None) -> None:
             os.killpg(pid, signal.SIGKILL if sig is None else sig)
             return
         except OSError:
+            pass
+    if os.name == "nt" and pid:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:  # noqa: BLE001 - fall through to proc.kill
             pass
     try:
         proc.kill()

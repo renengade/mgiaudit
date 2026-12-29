@@ -1,0 +1,95 @@
+services:
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_OCR: ${INSTALL_OCR:-false}
+    image: mgiaudit-web:latest
+    environment:
+      MGIAUDIT_DESKTOP_HOME: /data
+      MGIAUDIT_WEB_MODE: "1"
+      MGIAUDIT_WEB_WORKSPACE: /workspace
+      MGIAUDIT_WEB_AUTH: ${MGIAUDIT_WEB_AUTH:-}
+      MGIAUDIT_WEB_PASSWORD: ${MGIAUDIT_WEB_PASSWORD:-}
+      MGIAUDIT_WEB_TOKEN: ${MGIAUDIT_WEB_TOKEN:-}
+      MGIAUDIT_WEB_PUBLIC_ORIGIN: ${MGIAUDIT_WEB_PUBLIC_ORIGIN:-}
+      MGIAUDIT_WEB_COOKIE_SECURE: ${MGIAUDIT_WEB_COOKIE_SECURE:-}
+      MGIAUDIT_SANDBOX_MODE: runner
+      MGIAUDIT_SANDBOX_JOBS: /sandbox/jobs
+      MGIAUDIT_SANDBOX_WORKSPACE_DIR: /sandbox/workspaces
+      MGIAUDIT_NODE_BIN: /usr/local/bin/node
+      MGIAUDIT_OCR_PYTHON: ${MGIAUDIT_OCR_PYTHON:-}
+    volumes:
+      - mgiaudit-data:/data
+      - mgiaudit-workspace:/workspace
+      - sandbox-jobs:/sandbox/jobs
+      - sandbox-workspaces:/sandbox/workspaces
+    networks:
+      - backend
+      - egress
+    depends_on:
+      sandbox:
+        condition: service_started
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  sandbox:
+    image: mgiaudit-web:latest
+    command: ["python", "-m", "mgiaudit.sandbox_runner"]
+    environment:
+      MGIAUDIT_SANDBOX_JOBS: /sandbox/jobs
+      MGIAUDIT_SANDBOX_WORKSPACE_DIR: /sandbox/workspaces
+    volumes:
+      - sandbox-jobs:/sandbox/jobs
+      - sandbox-workspaces:/sandbox/workspaces
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    user: "10001:10001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${MGIAUDIT_SANDBOX_MEM:-2g}
+    cpus: "${MGIAUDIT_SANDBOX_CPUS:-2}"
+    pids_limit: 128
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+  proxy:
+    image: caddy:2-alpine
+    ports:
+      - "${MGIAUDIT_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      # The internal backend network has no gateway; Docker only publishes
+      # host ports for containers attached to a non-internal network.
+      - backend
+      - egress
+    depends_on:
+      - app
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /config
+      - /data
+
+volumes:
+  mgiaudit-data:
+  mgiaudit-workspace:
+  sandbox-jobs:
+  sandbox-workspaces:
+
+networks:
+  backend:
+    internal: true
+  egress: {}

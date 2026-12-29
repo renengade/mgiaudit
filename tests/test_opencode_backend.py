@@ -26,8 +26,15 @@ def test_build_config_isolates_provider_and_agent_permissions():
     )
     agent = config["agents"]["mgiaudit"]
     assert config["default_agent"] == "mgiaudit"
-    assert config["model"] == "mgiaudit/desktop#high"
-    assert agent["model"] == "mgiaudit/desktop#high"
+    # The host model reference is stable; reasoning effort is switched per
+    # session so changing it never restarts the shared SDK host.
+    assert config["model"] == "mgiaudit/desktop"
+    assert agent["model"] == "mgiaudit/desktop"
+    variants = config["providers"]["mgiaudit"]["models"]["desktop"]["variants"]
+    assert {item["id"] for item in variants} >= {"none", "low", "high", "xhigh"}
+    assert next(item for item in variants if item["id"] == "high")["settings"] == {
+        "reasoningEffort": "high"
+    }
     assert agent["mode"] == "primary"
     assert agent["permissions"][0] == {
         "action": "*",
@@ -57,6 +64,13 @@ def test_build_config_isolates_provider_and_agent_permissions():
         python_exe="/venv/python",
     )
     assert digest != other_digest
+    same_build, same_digest = opencode_bridge.build_config(
+        {**llm, "reasoning_effort": "none"},
+        "http://127.0.0.1:12345",
+        python_exe="/venv/python",
+    )
+    assert same_digest == digest
+    assert same_build["model"] == "mgiaudit/desktop"
     assert (
         other["providers"]["mgiaudit"]["settings"]["baseURL"]
         == "https://example.test/v1"

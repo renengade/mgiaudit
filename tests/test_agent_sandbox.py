@@ -83,6 +83,12 @@ def test_sandbox_rejects_escapes_and_symlinks(sandbox_home, tmp_path):
         "/etc/passwd",
         "a/../../outside.txt",
         "..\\outside.txt",
+        "file:stream.txt",
+        "CON.txt",
+        "dir./note.md",
+        "trail /note.md",
+        "bad?name.txt",
+        "C:\\Windows\\win.ini",
     ):
         with pytest.raises(agent_sandbox.SandboxError):
             agent_sandbox.write_file("ses_escape", bad, "x")

@@ -27,8 +27,10 @@ OpenCode 侧使用 primary agent `mgiaudit`（通过 SDK 配置 `agents.mgiaudit
 
 - 每个 OpenCode 会话独立工作区：`%APPDATA%\mgiaudit-desktop\sandbox\<会话哈希>\workspace\`（WSL 下为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop/sandbox/...`；沙盒内为 `/workspace`）。
 - 读写仅接受 `/workspace` 内相对路径，拒绝绝对路径、`..` 穿越与符号链接逃逸。
-- `sandbox_bash`：bubblewrap `--unshare-net/pid/ipc/uts`、最小可写 tmpfs 根 + 只读绑定系统目录（`/usr /etc /var /opt`）、tmpfs 遮蔽 home / 配置 / 项目 / 凭据目录、仅 `/workspace` 与私有 `/tmp` 可写、`--clearenv`、超时默认 60s（最大 300s）、输出上限；用户级 Python `site-packages`（含 `openpyxl` 等）以只读方式暴露给沙盒系统 Python。
-- 未找到 `bwrap` 时直接拒绝执行（fail closed），不回退宿主 shell。所有沙盒操作串行执行，删除会话时清理工作区。
+- Linux/WSL：`sandbox_bash` 使用 bubblewrap `--unshare-net/pid/ipc/uts`、最小可写 tmpfs 根 + 只读绑定系统目录（`/usr /etc /var /opt`）、tmpfs 遮蔽 home / 配置 / 项目 / 凭据目录、仅 `/workspace` 与私有 `/tmp` 可写、`--clearenv`、超时默认 60s（最大 300s）、输出上限；用户级 Python `site-packages`（含 `openpyxl` 等）以只读方式暴露给沙盒系统 Python。未找到 `bwrap` 时直接拒绝执行（fail closed）。
+- Windows 原生：Agent 生成的代码（`run_code`）在 AppContainer + Job Object 内执行——无网络 capability、仅会话临时目录可写、仅读取 Python 运行时，超时/内存/进程数由 Job Object 约束；AppContainer 不可用时直接拒绝执行（不再回退 `direct`）。`sandbox_bash` 在 Windows 原生保持 fail-closed，文件读写使用跨平台的 `sandbox_list` / `read` / `write` / `export`。
+- Web / Docker：`MGIAUDIT_SANDBOX_MODE=runner` 时，`run_code` 与 `sandbox_bash` 通过共享作业卷交给独立 `sandbox` 容器；该容器无网络、无 `/data` 密钥卷、只读根、非 root，并有内存/CPU/PID 限制，代码与 shell 在短生命周期子进程中执行。详见 [web.md](web.md)。
+- 所有沙盒操作串行执行，删除会话时清理工作区。
 
 ## 审批模式
 
@@ -49,9 +51,12 @@ OpenCode 侧使用 primary agent `mgiaudit`（通过 SDK 配置 `agents.mgiaudit
 
 ## 会话
 
-- mgiaudit 会话保存 `opencode_session_id`，复用 OpenCode 多轮上下文。
+- 对话消息（含正文、工具调用、推理 trace）以 OpenCode SQLite 为唯一来源；mgiaudit 会话 JSON 只保留 `opencode_session_id`、每轮问题/附件/`harness` 快照/产物引用等 SDK 不知道的元数据，不再保存回答正文与 `analysis_payload`。
+- 每个 mgiaudit 会话可独立后台运行；不同会话使用各自的 OpenCode 会话并发执行，互不阻塞。Web 输入框支持 `/` 命令与 `@` 工作区文件引用。
+- 偏好设置中的 `tools_enabled` / `thinking_enabled` 控制实际执行（会话权限 deny 工具、模型 variant 设为 `none`）；`show_tools` / `show_thinking` 控制消息中折叠轨迹的展示。`reasoning_effort` 通过 OpenCode `switchModel` 在每轮提示前生效。
+- 本地还原所需 token 映射保存在会话级加密 vault（工作区主密钥 AES-256-GCM），每轮 `result_preview` 分析结果保存在独立加密 artifact；读取历史时从 OpenCode 拉取原始消息并在本地还原。
 - 取消时调用 OpenCode interrupt；OpenCode 会话失效时自动重建并清理旧数据集 / 沙盒。
-- 删除会话同步清理 OpenCode 会话、数据集与沙盒工作区。
+- 删除会话同步清理 OpenCode 会话、加密 vault/artifact、数据集与沙盒工作区。
 
 ## Harness 与上下文
 

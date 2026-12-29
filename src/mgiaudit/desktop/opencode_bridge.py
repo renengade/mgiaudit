@@ -110,10 +110,13 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
 def _model_variants() -> list[dict[str, Any]]:
     return [
-        {"id": effort, "body": {"reasoning_effort": effort}}
-        for effort in ("minimal", "low", "medium", "high")
+        {"id": effort, "settings": {"reasoningEffort": effort}}
+        for effort in REASONING_EFFORTS
     ]
 
 
@@ -131,18 +134,27 @@ def build_config(
         .rstrip("/")
     )
     model = str(llm_settings.get("model") or "deepseek-v4.1-flash").strip()
-    effort = str(llm_settings.get("reasoning_effort") or "").strip().lower()
-    if effort not in {"minimal", "low", "medium", "high"}:
-        effort = ""
     if not base_url:
         raise OpenCodeError("请先配置 LLM Base URL。")
     if not model:
         raise OpenCodeError("请先配置模型名称。")
-    model_ref = f"mgiaudit/desktop#{effort}" if effort else "mgiaudit/desktop"
+    # Reasoning effort / tools are switched per session, so changing them does
+    # not restart the shared SDK host or interrupt other running sessions.
+    model_ref = "mgiaudit/desktop"
+    try:
+        context_limit = int(
+            llm_settings.get("context_window")
+            or os.environ.get("MGIAUDIT_CONTEXT_WINDOW")
+            or 128000
+        )
+    except (TypeError, ValueError):
+        context_limit = 128000
+    context_limit = max(1, context_limit)
     python = python_exe or os.environ.get("MGIAUDIT_MCP_PYTHON") or _python_exe()
     root = str(_project_root())
     mcp_env = {
         "MGIAUDIT_DAEMON_URL": daemon_url,
+        "MGIAUDIT_MCP_TOKEN": os.environ.get("MGIAUDIT_MCP_TOKEN", ""),
         "MGIAUDIT_MCP_REVISION": _mcp_revision(),
         "PYTHONPATH": root
         + (
@@ -167,6 +179,7 @@ def build_config(
                     "desktop": {
                         "name": model,
                         "modelID": model,
+                        "limit": {"context": context_limit},
                         "variants": _model_variants(),
                     }
                 },
@@ -317,6 +330,7 @@ class _SdkProcess:
         finally:
             handle.close()
         self.cond = threading.Condition()
+        self.write_lock = threading.Lock()
         self.pending: dict[int, dict[str, Any]] = {}
         self.abandoned: set[int] = set()
         self.closed = False
@@ -381,8 +395,9 @@ class _SdkProcess:
         )
         try:
             assert self.proc.stdin is not None
-            self.proc.stdin.write(payload + "\n")
-            self.proc.stdin.flush()
+            with self.write_lock:
+                self.proc.stdin.write(payload + "\n")
+                self.proc.stdin.flush()
         except (BrokenPipeError, OSError, ValueError) as exc:
             raise OpenCodeError(f"OpenCode SDK 宿主进程写入失败：{exc}") from exc
         deadline = time.monotonic() + max(0.05, float(timeout))
@@ -545,7 +560,7 @@ def ensure_server(llm_settings: dict[str, Any], daemon_url: str) -> dict[str, An
                     "config": config,
                     "database_path": str(base_dir / "data" / "opencode.sqlite"),
                 },
-                timeout=60.0,
+                timeout=180.0,
             )
         except Exception as exc:  # noqa: BLE001
             process.close()
@@ -651,6 +666,14 @@ def client(llm_settings: dict[str, Any], daemon_url: str) -> tuple[str, str]:
     return str(runtime["base"]), str(runtime["password"])
 
 
+def _model_ref(effort: str = "") -> dict[str, Any]:
+    effort = str(effort or "").strip().lower()
+    model: dict[str, Any] = {"id": "desktop", "providerID": "mgiaudit"}
+    if effort in REASONING_EFFORTS:
+        model["variant"] = effort
+    return model
+
+
 def create_session(
     base: str,
     password: str,
@@ -658,19 +681,62 @@ def create_session(
     directory: str,
     effort: str = "",
 ) -> str:
-    model: dict[str, Any] = {"id": "desktop", "providerID": "mgiaudit"}
-    if effort in {"minimal", "low", "medium", "high"}:
-        model["variant"] = effort
     result = _rpc(
         base,
         "create_session",
-        {"directory": directory, "agent": "mgiaudit", "model": model},
+        {"directory": directory, "agent": "mgiaudit", "model": _model_ref(effort)},
         timeout=30.0,
     )
     sid = str((result or {}).get("id") or "")
     if not sid:
         raise OpenCodeError("OpenCode SDK 未返回会话 ID。")
     return sid
+
+
+def switch_model(
+    base: str, password: str, session_id: str, *, effort: str = ""
+) -> None:
+    """Switch the OpenCode session's model variant (thinking effort)."""
+    _rpc(
+        base,
+        "switch_model",
+        {"session_id": session_id, "model": _model_ref(effort)},
+        timeout=15.0,
+    )
+
+
+def update_session(
+    base: str,
+    password: str,
+    session_id: str,
+    *,
+    permissions: list[dict[str, str]] | None = None,
+    title: str | None = None,
+) -> None:
+    params: dict[str, Any] = {"session_id": session_id}
+    if permissions is not None:
+        params["permissions"] = permissions
+    if title is not None:
+        params["title"] = title
+    _rpc(base, "update_session", params, timeout=15.0)
+
+
+def apply_session_options(
+    base: str,
+    password: str,
+    session_id: str,
+    *,
+    effort: str = "",
+    tools_enabled: bool = True,
+) -> None:
+    """Apply per-run reasoning effort and tool-call permission before prompting."""
+    switch_model(base, password, session_id, effort=effort)
+    permissions = (
+        []
+        if tools_enabled
+        else [{"action": "*", "resource": "*", "effect": "deny"}]
+    )
+    update_session(base, password, session_id, permissions=permissions)
 
 
 def get_session(base: str, password: str, session_id: str) -> dict[str, Any] | None:
@@ -680,6 +746,12 @@ def get_session(base: str, password: str, session_id: str) -> dict[str, Any] | N
         return None
     session = (result or {}).get("session") if isinstance(result, dict) else None
     return session if isinstance(session, dict) else None
+
+
+def session_usage(base: str, password: str, session_id: str) -> dict[str, Any] | None:
+    """Return native OpenCode session token/context/timing usage."""
+    result = _rpc(base, "session_usage", {"session_id": session_id}, timeout=20.0)
+    return result if isinstance(result, dict) else None
 
 
 def delete_session(base: str, password: str, session_id: str) -> None:
@@ -843,7 +915,12 @@ def _turn_slice(
             if messages[index].get("type") == "user":
                 start = index + 1
                 break
-    return messages[start:]
+    sliced: list[dict[str, Any]] = []
+    for message in messages[start:]:
+        if str(message.get("type") or "") == "user":
+            break
+        sliced.append(message)
+    return sliced
 
 
 def _tool_input_hint(name: str, value: Any) -> str:
@@ -925,6 +1002,21 @@ def extract_turn(
     errors: list[str] = []
     outcome = ""
     now_ms = int(time.time() * 1000)
+    token_counts = {
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+    }
+    model_ms = 0
+    tool_ms = 0
+    ttft_sum = 0
+    ttft_count = 0
+
+    def _as_number(value: Any) -> float:
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
     for message in turn:
         kind = str(message.get("type") or "")
         if kind == "idle":
@@ -935,7 +1027,37 @@ def extract_turn(
         err = message.get("error")
         if err:
             errors.append(_error_text(err))
+        tokens = message.get("tokens") if isinstance(message.get("tokens"), dict) else {}
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        token_counts["input"] += int(_as_number(tokens.get("input")))
+        token_counts["output"] += int(_as_number(tokens.get("output")))
+        token_counts["reasoning"] += int(_as_number(tokens.get("reasoning")))
+        token_counts["cache_read"] += int(_as_number(cache.get("read")))
+        token_counts["cache_write"] += int(_as_number(cache.get("write")))
+        timing_info = message.get("time") if isinstance(message.get("time"), dict) else {}
+        created = _as_number(timing_info.get("created"))
+        completed = _as_number(timing_info.get("completed"))
+        streamed = _as_number(timing_info.get("streamed"))
+        first_token = _as_number(timing_info.get("firstToken"))
+        model_end = streamed if streamed > 0 else completed
+        if created > 0 and model_end > created:
+            model_ms += int(model_end - created)
+        if created > 0 and first_token >= created:
+            ttft_sum += int(first_token - created)
+            ttft_count += 1
         content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict) or part.get("type") != "tool":
+                    continue
+                part_time = part.get("time") if isinstance(part.get("time"), dict) else {}
+                ran = part_time.get("ran")
+                start = _as_number(
+                    ran if isinstance(ran, (int, float)) else part_time.get("created")
+                )
+                end = _as_number(part_time.get("completed"))
+                if start > 0 and end > start:
+                    tool_ms += int(end - start)
         if not isinstance(content, list):
             continue
         for part in content:
@@ -1014,10 +1136,38 @@ def extract_turn(
         if outcome == "failed":
             raise OpenCodeError("OpenCode agent 执行失败，未返回回答。")
         answer = "已完成本地分析，但模型未返回文字回答。"
+    output_total = token_counts["output"] + token_counts["reasoning"]
+    total_tokens = (
+        token_counts["input"]
+        + output_total
+        + token_counts["cache_read"]
+        + token_counts["cache_write"]
+    )
+    cache_denominator = (
+        token_counts["input"] + token_counts["cache_read"] + token_counts["cache_write"]
+    )
+    usage = {
+        **token_counts,
+        "output_total": output_total,
+        "total": total_tokens,
+        "cache_hit_percent": (
+            token_counts["cache_read"] / cache_denominator * 100
+            if cache_denominator > 0
+            else 0.0
+        ),
+    }
+    timing = {
+        "model_ms": model_ms,
+        "tool_ms": tool_ms,
+        "ttft_ms": (ttft_sum / ttft_count) if ttft_count > 0 else 0.0,
+        "tps": (output_total / (model_ms / 1000)) if model_ms > 0 else 0.0,
+    }
     return {
         "answer": answer,
         "tools": tools,
         "trace": trace,
         "errors": errors,
         "outcome": outcome,
+        "usage": usage if total_tokens > 0 else None,
+        "timing": timing if (model_ms > 0 or tool_ms > 0 or total_tokens > 0) else None,
     }

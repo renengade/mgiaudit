@@ -190,9 +190,11 @@ def test_wps_cors_token_and_end_to_end_upload(desktop_server):
     assert status == 200 and raw[:2] == b"PK"
 
 
-def test_bootstrap_api_and_removed_web_assets(desktop_server):
+def test_bootstrap_api_and_web_assets(desktop_server):
     base, _state, workspace = desktop_server
-    for path in ("/", "/assets/app.css", "/assets/app.js", "/favicon.ico"):
+    status, _headers, body = _request(base, "/")
+    assert status == 200 and b"<title>MGI Audit" in body
+    for path in ("/assets/app.css", "/assets/app.js", "/favicon.ico"):
         status, _headers, _body = _request(base, path)
         assert status == 404
 
@@ -529,3 +531,44 @@ def test_job_pause_resume_cancel_and_control_api(desktop_server):
     assert outcome.get("result") == "cancelled"
     status, _headers, raw = _request(base, "/api/health")
     assert status == 200 and json.loads(raw.decode("utf-8")).get("jobs") is True
+
+
+def test_native_windows_folder_picker_protocol(monkeypatch):
+    from mgiaudit.desktop import app as desktop_app
+
+    class Proc:
+        def __init__(self, returncode=0, stdout=b""):
+            self.returncode = returncode
+            self.stdout = stdout
+
+    monkeypatch.setattr(desktop_app, "_windows_powershell", lambda: "powershell.exe")
+    selected = "C:\\Users\\测试\\Documents\\mgiaudit"
+    monkeypatch.setattr(
+        desktop_app.subprocess,
+        "run",
+        lambda *args, **kwargs: Proc(stdout=selected.encode("utf-8")),
+    )
+    result = desktop_app._pick_windows_directory("")
+    assert result["native"] is True
+    assert result["cancelled"] is False
+    assert result["path"] == selected
+
+    monkeypatch.setattr(
+        desktop_app.subprocess,
+        "run",
+        lambda *args, **kwargs: Proc(stdout=b""),
+    )
+    cancelled = desktop_app._pick_windows_directory("")
+    assert cancelled["native"] is True and cancelled["cancelled"] is True
+
+    monkeypatch.setattr(
+        desktop_app.subprocess,
+        "run",
+        lambda *args, **kwargs: Proc(returncode=1),
+    )
+    failed = desktop_app._pick_windows_directory("")
+    assert failed["native"] is False and failed["available"] is False
+
+    monkeypatch.setenv("MGIAUDIT_DISABLE_NATIVE_FOLDER_PICKER", "1")
+    fallback = desktop_app.pick_workspace_directory(None)
+    assert fallback["native"] is False and fallback["available"] is False

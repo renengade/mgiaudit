@@ -9,6 +9,7 @@ cloud model.
 from __future__ import annotations
 
 import io
+import re
 import secrets
 import threading
 import time
@@ -411,7 +412,11 @@ def scrub_text(dataset_ids: list[str], text: str) -> str:
     return value
 
 
-def restore_text(dataset_ids: list[str], text: str) -> str:
+def restore_text(
+    dataset_ids: list[str],
+    text: str,
+    token_map: dict[str, Any] | None = None,
+) -> str:
     value = str(text or "")
     seen: set[int] = set()
     with _LOCK:
@@ -427,7 +432,68 @@ def restore_text(dataset_ids: list[str], text: str) -> str:
                 value = masker.unmask_text(value)
             except Exception:  # noqa: BLE001
                 continue
+    if token_map:
+        value = unmask_text_with_tokens(value, token_map)
     return value
+
+
+def unmask_text_with_tokens(text: str, token_map: dict[str, Any]) -> str:
+    """Restore session tokens using a persisted token map."""
+    if not text or not token_map:
+        return str(text or "")
+    from mgiaudit.masker import TOKEN_RE
+
+    def repl(match: re.Match[str]) -> str:
+        info = token_map.get(match.group(0))
+        if isinstance(info, dict):
+            original = info.get("original")
+            return str(original) if original is not None else match.group(0)
+        return str(info) if info is not None else match.group(0)
+
+    return TOKEN_RE.sub(repl, str(text))
+
+
+def collect_session_tokens(dataset_ids: list[str]) -> dict[str, Any]:
+    """Collect token -> original mappings for one session's in-memory datasets."""
+    tokens: dict[str, Any] = {}
+    with _LOCK:
+        datasets = [_STORE[did] for did in dataset_ids if did in _STORE]
+    for dataset in datasets:
+        for state in dataset["sheets"].values():
+            masker = state["masker"]
+            for token, info in getattr(masker, "tokens", {}).items():
+                tokens.setdefault(token, {"type": info.get("type", ""), "original": info.get("original", "")})
+    return tokens
+
+
+def save_session_tokens(path: str | Path, tokens: dict[str, Any], key: bytes) -> None:
+    """Persist a session token map encrypted with the workspace master key."""
+    if not tokens:
+        return
+    from mgiaudit.masker import save_vault
+
+    save_vault({"version": 1, "tokens": tokens}, path, key)
+
+
+def load_session_tokens(path: str | Path, key: bytes) -> dict[str, Any]:
+    from mgiaudit.masker import load_vault
+
+    target = Path(path)
+    if not target.is_file():
+        return {}
+    try:
+        vault = load_vault(target, key)
+    except Exception:  # noqa: BLE001 - missing/corrupt vault degrades gracefully
+        return {}
+    tokens = vault.get("tokens") if isinstance(vault, dict) else None
+    return tokens if isinstance(tokens, dict) else {}
+
+
+def delete_session_tokens(path: str | Path) -> None:
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
 
 
 def build_analysis_payload(

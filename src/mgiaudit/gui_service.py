@@ -810,6 +810,12 @@ def load_app_config(path: str | Path | None = None) -> dict[str, Any]:
         raise GuiError(f"配置文件读取失败：{exc}") from exc
     if not isinstance(cfg, dict):
         raise GuiError("配置文件顶层必须是 YAML 映射。")
+    sandbox_override = os.environ.get("MGIAUDIT_SANDBOX_MODE", "").strip().lower()
+    if sandbox_override:
+        execution = cfg.setdefault("execution", {})
+        if not isinstance(execution, dict):
+            raise GuiError("配置文件 execution 配置必须是 YAML 映射。")
+        execution["sandbox"] = sandbox_override
     rules_cfg = cfg.get("rules") or {}
     module = rules_cfg.get("module")
     if module and not Path(module).is_absolute():
@@ -1322,7 +1328,7 @@ def generate_masked_document(
     redact_seals: bool = False,
     seal_boxes: list[dict[str, Any]] | None = None,
 ) -> DocumentArtifact:
-    """Mask user-specified fields and optional PDF red seals.
+    """Mask user-specified fields and optional PDF seals.
 
     ``token`` fields get consistent ``⟦T:…``/``[T:…]`` tokens written to the
     local encrypted vault; ``mask`` fields and detected PDF seals are
@@ -1406,14 +1412,14 @@ def generate_masked_document(
         seals_removed = int(result.get("seals_removed") or 0)
         if field_total <= 0 and seals_removed <= 0:
             raise GuiError(
-                "未在文档中匹配到任何已添加字段，也未检测到可清除的红色印章；"
+                "未在文档中匹配到任何已添加字段，也未检测到可清除的印章；"
                 "请确认字段内容与原文完全一致（区分大小写）。若为扫描版 PDF，"
                 "请核对 OCR 识别出的文字是否准确。"
             )
         seal_residual = int(result.get("seal_residual") or 0)
         if seal_residual > 0:
             raise GuiError(
-                f"检测到 {seal_residual} 页印章区域清除后仍有红色残留，请重试或关闭自动印章检测。"
+                f"检测到 {seal_residual} 页印章区域清除后仍有残留，请重试或关闭自动印章检测。"
             )
         residual = [str(v) for v in (result.get("residual") or [])]
         if residual:

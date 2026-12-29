@@ -8,7 +8,7 @@ mgiaudit 是一个隐私优先的数据分析 Agent：LLM 只看到脱敏样例�
 
 - **隐私边界**：PII 使用一致性 Token，数值 / 日期仅以脱敏形式供模型预览。
 - **本地计算**：`code` 模式下模型只写 pandas 代码，本地在真实数据上执行，结果精确可还原。
-- **Agent 桌面版**：Rune 原生 GPU 客户端 + 进程内嵌 `@opencode/sdk` 的 OpenCode Agent 宿主（Node sidecar）+ 本地 Python MCP 数据面，支持多轮会话、MCP 工具与沙盒工作区。
+- **Agent 桌面版 / Web 版**：浏览器 Web 工作台（Docker Compose 部署，无需安装客户端）+ 进程内嵌 `@opencode/sdk` 的 OpenCode Agent 宿主（Node sidecar）+ 本地 Python MCP 数据面，支持多轮会话、MCP 工具与沙盒工作区。
 - **多格式**：Excel / CSV、Word、PDF 字段级脱敏；扫描版 PDF 自动 OCR；PDF 红色印章自动整块清除。
 - **可审计**：每次运行生成独立加密 vault，可离线还原 Token / 数值 / 日期。
 
@@ -35,20 +35,129 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 
 首次运行自动构建 Rune 原生客户端（需 Rust 工具链；Linux / WSL 需 `libxkbcommon0`、`libwayland-client0`）。
 
-- 桌面壳参考 OpenCode Rune 桌面版布局：顶部应用菜单 / 命令面板 / 标签栏，左侧核心功能菜单与会话列表，全屏分组设置页（外观、输入与会话、Agent Harness、LLM API、工作区、日志、关于），保留 mgiaudit 字标与全部脱敏 / 还原功能；默认 OpenCode Dark 主题。
+- 桌面壳参考 OpenCode Rune 桌面版布局：顶部应用菜单 / 命令面板 / 标签栏，左侧核心功能菜单与会话列表，圆角弹层设置（外观、输入与会话、Agent Harness、LLM API、工作区、脱敏策略、审计、关于），保留 mgiaudit 字标与全部脱敏 / 还原功能；默认 OpenCode Dark 主题。
 - 真实 Agent 对话使用官方 `@opencode/sdk` 进程内宿主（`sdk-bridge/`，不再依赖 `opencode` CLI；需要本机 Node.js ≥ 22，首次执行 `cd sdk-bridge && npm install`；可用 `MGIAUDIT_NODE_BIN` 指定 node）。
 - Agent 的文件读写与 bash 走会话级沙盒，`sandbox_bash` 依赖 bubblewrap（`sudo apt install bubblewrap`），缺失时拒绝执行。
 - Windows 原生客户端见 [WINDOWS.md](WINDOWS.md)；桌面功能与设置见 [docs/desktop.md](docs/desktop.md)。
 - 配置目录默认 Windows `%APPDATA%\mgiaudit-desktop`（WSL 后端为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop`），默认工作区 `%USERPROFILE%\Documents\mgiaudit`。
 - 后台守护进程：`./mgiaudit-desktop --no-window | --status | --quit`。
 
+### Web 版（Docker Compose，Windows 终端部署）
+
+无需安装 Python、Node 或 Rune 桌面端，Windows 只需要 **Docker Desktop**（Linux 容器模式）。最终部署在 Windows 终端（PowerShell / CMD）完成；WSL 仅用于开发与测试，不需要进入 WSL 操作部署。
+
+#### Windows PowerShell 部署流程
+
+1. 安装并启动 Docker Desktop（Windows 10/11 x64，启用 Linux 容器 / WSL 2 引擎即可，无需打开 WSL 终端）。确认 Docker 与 Compose 可用：
+
+   ```powershell
+   docker version
+   docker compose version
+   ```
+
+2. 将项目放到 Windows 目录并进入项目根目录（确保 `Dockerfile`、`docker-compose.yml` 在当前目录）：
+
+   ```powershell
+   cd D:\mgiaudit   # 替换为实际项目目录，例如 git clone 后的目录
+   ```
+
+3. 创建 `.env` 并确认端口，个人本机使用默认值即可：
+
+   ```powershell
+   Copy-Item .env.example .env
+   notepad .env
+   ```
+
+   常用配置（可按需修改后保存）：
+
+   ```dotenv
+   MGIAUDIT_HTTP_PORT=8080      # 浏览器访问端口，被占用时改成 18080 等
+   INSTALL_OCR=false            # 需要扫描版 PDF OCR 时改为 true（镜像更大、构建更久）
+   ```
+
+4. 构建镜像并后台启动三个容器：
+
+   ```powershell
+   docker compose up -d --build
+   ```
+
+   首次构建会下载 `python` / `node` / `caddy` 基础镜像并安装依赖，保持 Docker Desktop 运行直到完成。
+
+5. 查看状态并打开工作台：
+
+   ```powershell
+   docker compose ps
+   docker compose logs -f app sandbox   # 查看日志，Ctrl+C 退出日志跟踪
+   curl.exe -s http://127.0.0.1:8080/api/health
+   Start-Process http://127.0.0.1:8080
+   ```
+
+   浏览器访问 `http://127.0.0.1:8080`。局域网其他电脑访问 `http://<本机 IPv4>:8080`（`ipconfig` 查看 IPv4）；如需跨机器访问，在管理员 PowerShell 放行端口：
+
+   ```powershell
+   New-NetFirewallRule -DisplayName "MGI Audit 8080" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8080
+   ```
+
+   仅在公司可信内网放行；公网/多人使用请加 HTTPS 反向代理与 SSO，见下方安全说明。
+
+6. 数据持久化（不要随意删除卷）：
+
+   - `mgiaudit-data`：配置、密钥、会话、审计、OpenCode SQLite。
+   - `mgiaudit-workspace`：上传文件、脱敏副本、还原产物。
+   - `docker compose down` 只停止容器并保留卷；`docker compose down -v` 会**删除数据卷**，仅用于彻底重置。
+   - Windows 侧日常文件可通过 Web 工作台「文件」页上传/下载；也可以用 `docker compose exec app ls -la /workspace` 查看容器内路径。
+
+7. 日常启停与升级：
+
+   ```powershell
+   docker compose stop              # 停止
+   docker compose start             # 启动
+   docker compose restart app       # 重启应用容器
+   docker compose logs --tail=200 app sandbox
+   git pull                         # 获取新版本后
+   docker compose up -d --build     # 重新构建并热替换
+   ```
+
+8. 启用 OCR（可选）：
+
+   ```powershell
+   $env:INSTALL_OCR = "true"
+   docker compose build
+   docker compose up -d
+   ```
+
+   更推荐把 `INSTALL_OCR=true` 直接写入项目根目录 `.env`，之后每次 `docker compose up -d --build` 都会生效。OCR 镜像会安装 `rapidocr` + `onnxruntime`，构建时间和体积会增加。
+
+9. 常见问题：
+
+   - `docker` 无法识别或连接失败：先启动 Docker Desktop，等待右下角鲸鱼图标就绪；不要切到 “Windows containers”，本项目使用 Linux 容器。
+   - `port is already allocated`：用 `netstat -ano | findstr :8080` 查找占用进程，或修改 `.env` 的 `MGIAUDIT_HTTP_PORT=18080` 后重新 `docker compose up -d`。
+   - 页面打不开：先看 `docker compose ps` 是否三个服务均为 Up，再看 `docker compose logs --tail=200 app proxy sandbox` 与 `/api/health`。
+   - 代理/跨机访问：设置 `MGIAUDIT_WEB_PUBLIC_ORIGIN`；HTTPS 场景设置 `MGIAUDIT_WEB_COOKIE_SECURE=1`，并参见 [docs/web.md](docs/web.md)。
+   - 资源限制：可在 `.env` 调整 `MGIAUDIT_SANDBOX_MEM`（默认 `2g`）与 `MGIAUDIT_SANDBOX_CPUS`（默认 `2`）。
+
+- 三容器拓扑：`app`（Python 守护进程 + Node SDK）/ `sandbox`（无网络代码与 shell 执行器）/ `proxy`（Caddy）。
+- 数据卷：`mgiaudit-data`（配置、密钥、会话、审计、OpenCode SQLite）、`mgiaudit-workspace`（业务文件）、`sandbox-jobs` / `sandbox-workspaces`（受限沙盒通信）。
+- 单实例按单用户边界部署；多人使用请每人独立 stack + 反向代理 SSO，或在多用户重构后共享。
+- 默认个人模式直接打开无登录页；不要把未加认证的端口暴露到公网。共享/生产部署必须在前置代理终止 HTTPS 并加认证 / SSO，详见 [docs/web.md](docs/web.md)。
+
+#### Linux / macOS（或 WSL 开发环境）
+
+WSL / Linux 仅用于开发与测试；如果要在这些环境临时启动同一套 compose：
+
+```bash
+cp .env.example .env
+docker compose up -d --build
+# 打开 http://<服务器地址>:8080
+```
+
 ### WPS 插件（Windows：表格 / Word / PDF）
 
 WPS 本地加载项，支持在 WPS 表格 / 文字中打开任务窗格，并按 **表格 / Word / PDF** 三个页签脱敏、还原文件；算法、vault 与还原复用本机 mgiaudit 后台服务，支持随 Windows 登录自动启动，无需先手动打开桌面版。
 
-- 表格：脱敏 `.xlsx` / `.xls`；还原修改后的工作簿需手动选择修改文件 C 与对应脱敏副本 B（均为 `.xlsx`）
-- Word：脱敏 `.docx`；支持选择修改后的 `.docx` 与对应脱敏副本 B 还原 Token（`.doc` 需先另存为 `.docx`）
-- PDF：脱敏 `.pdf`（扫描页自动 OCR）；支持选择修改后的 `.pdf` 与对应脱敏副本 B 还原 Token（WPS PDF 不支持加载项，PDF 在插件页签中选择文件处理）
+- 表格：脱敏 `.xlsx` / `.xls`；还原修改后的工作簿需手动选择修改后的文件与对应脱敏副本（均为 `.xlsx`）
+- Word：脱敏 `.docx`；支持选择修改后的 `.docx` 与对应脱敏副本还原 Token（`.doc` 需先另存为 `.docx`）
+- PDF：脱敏 `.pdf`（扫描页自动 OCR）；支持选择修改后的 `.pdf` 与对应脱敏副本还原 Token（WPS PDF 不支持加载项，PDF 在插件页签中选择文件处理）
 
 **前置条件**
 
@@ -135,11 +244,12 @@ Word / PDF / 表格脱敏和还原均为本地文件处理；`.doc` 旧格式不
 - `direct` 模式例外：会发送全部脱敏行数据，行级组合与 Token 频次可见性显著增加。
 - Token 泄漏相等关系与频次；仿射/比例/日期平移非密码学安全。每次运行随机 salt，`--salt` / `MASK_SALT` 可固定。
 - 报告默认还原原值（0600），外发请用 `--masked-report`；vault（AES-256-GCM）+ 密钥可还原一切，请妥善保管。
-- LLM 生成代码在独立子进程 + bubblewrap 沙箱执行（无网络、隐藏敏感目录），`strict_literals` 为第二道防线；生产建议叠加容器 / seccomp。
+- LLM 生成代码在独立沙箱执行：Linux/WSL 用 bubblewrap（无网络、隐藏敏感目录），Windows 原生用 AppContainer + Job Object（无网络 capability、仅临时目录可写，不可用时 fail-closed）；`strict_literals` 为第二道防线；生产建议叠加容器 / seccomp。
 - 单元格与列名可能含提示注入，已用随机 `<DATA_xxx>` 标签包裹，但无法 100% 防御。
 
 ## 文档
 
+- [docs/web.md](docs/web.md) — Web 工作台、Docker Compose 部署、认证与容器沙盒
 - [docs/agent.md](docs/agent.md) — OpenCode Agent 核心、MCP 工具、沙盒与 Harness
 - [docs/desktop.md](docs/desktop.md) — 桌面端功能、交互与设置
 - [wps-addon/README.md](wps-addon/README.md) — WPS 表格插件安装、自动启动与使用说明
@@ -161,9 +271,12 @@ mgiaudit test                  # 三类业务数据的脱敏前后一致性测�
 ```text
 mgiaudit/
 ├── rune-desktop/        # Rune 原生桌面（Rust）
+├── deploy/              # Web 部署代理配置（Caddyfile）
+├── Dockerfile           # Web 部署镜像
+├── docker-compose.yml   # app + sandbox + proxy 编排
 ├── wps-addon/           # WPS 表格加载项（ribbon、任务窗格与启动脚本）
 ├── scripts/             # 安装脚本（install_wps_addon.py）
-├── src/mgiaudit/        # Python 包：cli / agent / masker / executor / mcp_server / harness / desktop ...
+├── src/mgiaudit/        # Python 包：cli / agent / masker / executor / mcp_server / harness / desktop（含 web/ SPA）...
 ├── rules.py             # 业务规则（用户编辑，LLM 只见签名）
 ├── config.yaml          # 脱敏 / 参数 / 执行配置
 ├── docs/                # Agent 与桌面端详细文档

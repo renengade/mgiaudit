@@ -21,7 +21,7 @@
 
    WSL2 默认启用 localhost 转发；无法连接时检查端口转发 / 防火墙。
 
-3. 后端环境需安装 OpenCode v2+ CLI，以及 bubblewrap（`sudo apt install bubblewrap`）以支持 `sandbox_bash`；缺失时沙盒命令会 fail-closed 拒绝执行。
+3. 需要 Node.js ≥ 22 与 `sdk-bridge` 依赖（首次 `cd sdk-bridge && npm install`）。WSL 后端安装 bubblewrap（`sudo apt install bubblewrap`）以支持 `sandbox_bash`；缺失时沙盒命令会 fail-closed 拒绝执行。
 
 ## 方式 2：Windows 本地 Python 后端
 
@@ -31,7 +31,10 @@ python -m venv .venv
 .\mgiaudit-rune-desktop.exe
 ```
 
-客户端会自动查找当前目录 / 可执行文件上层的 `pyproject.toml` 与 `.venv\Scripts\python.exe`，启动 `mgiaudit.desktop --no-window`。Windows 本地无 `bwrap` 时 `sandbox_bash` 拒绝执行，读写仍限制在会话沙盒工作区。
+客户端会自动查找当前目录 / 可执行文件上层的 `pyproject.toml` 与 `.venv\Scripts\python.exe`，启动 `mgiaudit.desktop --no-window`。
+
+- Windows 原生 `run_code` 使用 **AppContainer + Job Object**（无网络 capability、仅临时目录可写、内存/进程数/超时受限）；AppContainer 不可用时拒绝执行，不回退宿主进程。
+- Windows 原生不提供 `sandbox_bash`（fail-closed）；文件读写仍使用跨平台的 `sandbox_list/read/write/export`，路径校验拒绝 `..`、ADS（`:`）、保留设备名、非法字符与符号链接逃逸。
 
 ## 默认目录（Windows 优先）
 

@@ -34,16 +34,16 @@ import os
 import pickle
 import re
 import shutil
-import signal
 import subprocess
 import sys
-
-from mgiaudit.wincompat import kill_process_tree, popen_session_kwargs
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+
+from mgiaudit import sandbox_client
+from mgiaudit.wincompat import kill_process_tree, popen_session_kwargs
 
 RESULT_MAGIC = b"DMKRES1\n"
 
@@ -766,8 +766,21 @@ def run_code(
     hide += [Path(p) for p in (hide_paths or [])]
 
     mode = sandbox.lower().strip()
-    if mode not in {"auto", "bwrap", "none"}:
-        raise ValueError("sandbox 只能是 auto / bwrap / none")
+    if mode not in {"auto", "bwrap", "appcontainer", "runner", "none"}:
+        raise ValueError(
+            "sandbox 只能是 auto / bwrap / appcontainer / runner / none"
+        )
+    if mode == "auto" and sandbox_client.runner_enabled():
+        mode = "runner"
+    if mode == "runner":
+        return _run_code_runner(raw, warnings=warnings, timeout=timeout)
+
+    if os.name == "nt":
+        return _run_code_windows(
+            worker, raw, warnings, mode=mode, timeout=timeout, max_memory_mb=max_memory_mb
+        )
+    if mode == "appcontainer":
+        raise CodeRejected("appcontainer 沙箱仅在 Windows 原生环境可用")
 
     attempts: list[tuple[str, list[str] | None]] = []
     if mode in {"auto", "bwrap"}:
@@ -820,6 +833,148 @@ def run_code(
             raise CodeRejected(last_error)
 
     raise CodeRejected("沙箱执行失败：" + (last_error or "未知错误"))
+
+
+def _run_code_runner(
+    raw: bytes, *, warnings: list[str], timeout: float
+) -> tuple[Any, list[str], str]:
+    try:
+        response = sandbox_client.submit(
+            "code", raw, timeout=timeout, wait_grace=20.0
+        )
+    except TimeoutError as exc:
+        raise CodeRejected(str(exc)) from exc
+    except sandbox_client.SandboxRunnerError as exc:
+        raise CodeRejected(f"容器沙箱不可用：{exc}") from exc
+    if not response.get("ok"):
+        raise CodeRejected(str(response.get("error") or "容器沙箱执行失败"))
+    return _worker_response(
+        response.get("out") if isinstance(response.get("out"), bytes) else b"",
+        response.get("err") if isinstance(response.get("err"), bytes) else b"",
+        int(response.get("returncode") or 0),
+        warnings,
+        label="[sandbox] container runner",
+        timed_out=bool(response.get("timed_out")),
+    )
+
+
+def _worker_response(
+    out: bytes,
+    err: bytes,
+    returncode: int,
+    warnings: list[str],
+    *,
+    label: str,
+    timed_out: bool = False,
+    truncated: bool = False,
+) -> tuple[Any, list[str], str]:
+    if truncated:
+        raise CodeRejected("沙箱输出超过上限，已终止执行")
+    if out.startswith(RESULT_MAGIC):
+        response = _decode_response(out)
+        if response.get("ok"):
+            logs = response.get("logs") or ""
+            logs = label + ("\n" + logs if logs else "")
+            return response.get("result"), warnings, logs
+        raise CodeRejected(response.get("error") or "沙箱执行失败")
+    if timed_out or returncode < 0 or returncode in {124, 137, 152}:
+        raise CodeRejected(
+            "执行超过时限或被系统终止（沙箱超时或资源限制，"
+            f"退出码 {returncode}）"
+        )
+    detail = (err or b"").decode("utf-8", "replace").strip()[:2000]
+    raise CodeRejected(f"{label} 进程退出码 {returncode}: {detail or '无输出'}")
+
+
+def _run_code_windows(
+    worker: Path,
+    raw: bytes,
+    warnings: list[str],
+    *,
+    mode: str,
+    timeout: float,
+    max_memory_mb: int,
+) -> tuple[Any, list[str], str]:
+    if mode == "bwrap":
+        raise CodeRejected(
+            "bwrap 沙箱仅支持 Linux/WSL；Windows 原生请使用 sandbox: auto 或 appcontainer"
+        )
+    if mode == "none":
+        try:
+            out, err, returncode = _run_process(
+                [sys.executable, "-I", str(worker)], raw, timeout
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise CodeRejected(f"沙箱启动失败：{type(exc).__name__}: {exc}") from exc
+        return _worker_response(
+            out,
+            err,
+            returncode,
+            warnings,
+            label="[sandbox] direct（未隔离，仅调试）",
+        )
+
+    import tempfile
+
+    from mgiaudit import win_appcontainer
+
+    workdir = Path(tempfile.mkdtemp(prefix="mgiaudit-exec-"))
+    try:
+        worker_copy = workdir / "executor_worker.py"
+        shutil.copyfile(worker, worker_copy)
+        python = Path(sys.executable)
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        env = {
+            "SystemRoot": system_root,
+            "WINDIR": system_root,
+            "PATH": (
+                f"{python.parent};{system_root}\\System32;{system_root}"
+            ),
+            "TEMP": str(workdir),
+            "TMP": str(workdir),
+            "TMPDIR": str(workdir),
+            "HOME": str(workdir),
+            "USERPROFILE": str(workdir),
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "MPLBACKEND": "Agg",
+            "TZ": "UTC",
+        }
+        read_paths = [python, Path(sys.prefix)]
+        base_prefix = Path(sys.base_prefix)
+        if base_prefix != Path(sys.prefix):
+            read_paths.append(base_prefix)
+        out, err, returncode, timed_out, truncated = win_appcontainer.run_worker(
+            [str(python), "-I", str(worker_copy)],
+            payload=raw,
+            cwd=workdir,
+            read_paths=read_paths,
+            env=env,
+            timeout=timeout,
+            max_memory_mb=max_memory_mb,
+        )
+    except win_appcontainer.AppContainerUnavailable as exc:
+        raise CodeRejected(
+            f"Windows AppContainer 沙箱不可用，已拒绝在宿主环境执行代码：{exc}"
+        ) from exc
+    except win_appcontainer.AppContainerError as exc:
+        raise CodeRejected(
+            f"Windows AppContainer 沙箱启动失败，已拒绝在宿主环境执行代码：{exc}"
+        ) from exc
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    return _worker_response(
+        out,
+        err,
+        returncode,
+        warnings,
+        label="[sandbox] appcontainer",
+        timed_out=timed_out,
+        truncated=truncated,
+    )
 
 
 def normalize_result(result: Any) -> pd.DataFrame:

@@ -404,15 +404,22 @@ def _normalize_pdf_text(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# PDF red seal detection / redaction
+# PDF seal detection / redaction
 # ---------------------------------------------------------------------------
 
 _AUTO_SEAL_DPI = 120
-_SEAL_BLOCK = 4
+_SEAL_BLOCK = 2
 _SEAL_KEYWORDS = ("盖章", "签章", "印章", "合同专用章", "公章", "专用章")
 
 
-def _render_red_mask(page: Any, dpi: int) -> np.ndarray | None:
+def _render_color_masks(
+    page: Any, dpi: int
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return ``(ink_mask, red_mask)`` for the rendered PDF page.
+
+    ``dark`` catches black/gray/scanned seals; ``red``/``blue`` catch colored
+    ink whose brightest channel may exceed the dark threshold.
+    """
     try:
         import pymupdf
 
@@ -425,18 +432,39 @@ def _render_red_mask(page: Any, dpi: int) -> np.ndarray | None:
     r = arr[..., 0].astype(np.int16)
     g = arr[..., 1].astype(np.int16)
     b = arr[..., 2].astype(np.int16)
-    return (r >= 105) & (r - g >= 28) & (r - b >= 18)
+    red = (r >= 80) & (r - g >= 18) & (r - b >= 10)
+    blue = (b >= 80) & (b - r >= 18) & (b - g >= 10)
+    dark = np.maximum(np.maximum(r, g), b) < 215
+    return red | blue | dark, red
 
 
-def _page_may_contain_red_seal(page: Any, raw_text: str) -> bool:
+def _render_red_mask(page: Any, dpi: int) -> np.ndarray | None:
+    masks = _render_color_masks(page, dpi)
+    return None if masks is None else masks[1]
+
+
+def _render_ink_mask(page: Any, dpi: int) -> np.ndarray | None:
+    masks = _render_color_masks(page, dpi)
+    return None if masks is None else masks[0]
+
+
+def _page_may_contain_seal(page: Any, raw_text: str) -> bool:
+    if any(keyword in (raw_text or "") for keyword in _SEAL_KEYWORDS):
+        return True
     try:
         if page.get_images(full=True):
             return True
         if page.first_annot is not None:
             return True
+        if page.get_drawings():
+            return True
     except Exception:  # noqa: BLE001
         return True
-    return any(keyword in (raw_text or "") for keyword in _SEAL_KEYWORDS)
+    return False
+
+
+def _page_may_contain_red_seal(page: Any, raw_text: str) -> bool:
+    return _page_may_contain_seal(page, raw_text)
 
 
 def _edge_red_strips(red: np.ndarray, page_rect: Any) -> list[Any]:
@@ -512,148 +540,131 @@ def _edge_red_strips(red: np.ndarray, page_rect: Any) -> list[Any]:
     return strips
 
 
-def _detect_red_seals(page: Any) -> list[Any]:
-    """Return PDF-point rectangles around red seals rendered on this page."""
-    import pymupdf
+def _seal_boxes_from_mask(
+    mask: np.ndarray, zoom: float
+) -> list[tuple[float, float, float, float]]:
+    """Return seal rectangles in ``pixels / zoom`` coordinates.
 
-    red = _render_red_mask(page, _AUTO_SEAL_DPI)
-    if red is None or red.size == 0 or not bool(red.any()):
+    Seal outer rings form a large round component (even when inner text makes
+    a smaller closed text ring, or page text/signatures overlap the seal).
+    Dense text, tables and QR codes are rejected by aspect, density and ring
+    coverage checks.
+
+    shortcut: 仅识别圆形/椭圆环形印章；矩形章、实心章或无连续外环的严重残缺章需手动框选。
+    """
+    if mask is None or mask.size == 0 or not bool(mask.any()):
         return []
-    height, width = red.shape
+    height, width = mask.shape
     block = _SEAL_BLOCK
     gh, gw = height // block, width // block
     if gh <= 0 or gw <= 0:
         return []
-    grid = (
-        red[: gh * block, : gw * block].reshape(gh, block, gw, block).any(axis=(1, 3))
-    )
-    # Dilate one block so thin/broken seal rings stay connected.
-    dilated = grid.copy()
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dx == 0 and dy == 0:
-                continue
-            ys = slice(max(0, dy), min(gh, gh + dy))
-            xs = slice(max(0, dx), min(gw, gw + dx))
-            yd = slice(max(0, -dy), min(gh, gh - dy))
-            xd = slice(max(0, -dx), min(gw, gw - dx))
-            dilated[yd, xd] |= grid[ys, xs]
-
-    seen = np.zeros_like(dilated, dtype=bool)
-    components: list[list[int]] = []
-    for y0, x0 in zip(*np.nonzero(dilated)):
+    grid = mask[: gh * block, : gw * block].reshape(
+        gh, block, gw, block
+    ).any(axis=(1, 3))
+    seen = np.zeros_like(grid, dtype=bool)
+    components: list[tuple[int, int, int, int, int, list[tuple[int, int]]]] = []
+    for y0, x0 in zip(*np.nonzero(grid)):
         y0, x0 = int(y0), int(x0)
         if seen[y0, x0]:
             continue
-        stack = [(y0, x0)]
         seen[y0, x0] = True
+        stack = [(y0, x0)]
         min_y = max_y = y0
         min_x = max_x = x0
+        count = 0
+        cells: list[tuple[int, int]] = []
         while stack:
             y, x = stack.pop()
+            count += 1
+            cells.append((y, x))
             min_y, max_y = min(min_y, y), max(max_y, y)
             min_x, max_x = min(min_x, x), max(max_x, x)
             for ny in range(max(0, y - 1), min(gh, y + 2)):
                 for nx in range(max(0, x - 1), min(gw, x + 2)):
-                    if dilated[ny, nx] and not seen[ny, nx]:
+                    if grid[ny, nx] and not seen[ny, nx]:
                         seen[ny, nx] = True
                         stack.append((ny, nx))
-        components.append(
-            [
-                min_x * block,
-                min_y * block,
-                (max_x + 1) * block,
-                (max_y + 1) * block,
-            ]
-        )
+        components.append((count, min_x, min_y, max_x, max_y, cells))
+    components.sort(key=lambda item: -item[0])
 
-    # Merge overlapping/nested component boxes (ring + characters inside it).
-    changed = True
-    while changed:
-        changed = False
-        merged: list[list[int]] = []
-        for box in components:
-            target = None
-            for other in merged:
-                if (
-                    box[0] - 2 <= other[2]
-                    and other[0] - 2 <= box[2]
-                    and box[1] - 2 <= other[3]
-                    and other[1] - 2 <= box[3]
-                ):
-                    target = other
+    angles = np.linspace(0.0, 2.0 * math.pi, 144, endpoint=False)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
+    factors = (0.82, 0.86, 0.90, 0.94, 0.98, 1.02, 1.06, 1.10)
+    boxes: list[tuple[float, float, float, float]] = []
+    for count, min_x, min_y, max_x, max_y, cells in components:
+        grid_w = max_x - min_x + 1
+        grid_h = max_y - min_y + 1
+        pdf_w = grid_w * block / zoom
+        pdf_h = grid_h * block / zoom
+        if min(pdf_w, pdf_h) < 30.0 or max(pdf_w, pdf_h) > 360.0:
+            continue
+        aspect = pdf_w / max(pdf_h, 0.001)
+        if not 0.6 <= aspect <= 1.67:
+            continue
+        density = count / max(1, grid_w * grid_h)
+        if density < 0.02 or density > 0.45:
+            continue
+        cx = (min_x + max_x) / 2.0
+        cy = (min_y + max_y) / 2.0
+        half_w, half_h = grid_w / 2.0, grid_h / 2.0
+        cell_set = set(cells)
+        hits = 0
+        for cos_v, sin_v in zip(cos_a, sin_a):
+            for factor in factors:
+                gx = int(round(cx + cos_v * half_w * factor))
+                gy = int(round(cy + sin_v * half_h * factor))
+                if (gy, gx) in cell_set:
+                    hits += 1
                     break
-            if target is None:
-                merged.append(list(box))
-            else:
-                target[0] = min(target[0], box[0])
-                target[1] = min(target[1], box[1])
-                target[2] = max(target[2], box[2])
-                target[3] = max(target[3], box[3])
-                changed = True
-        components = merged
+        if hits / len(angles) < 0.85:
+            continue
+        corner_w = max(1, int(round(grid_w * 0.15)))
+        corner_h = max(1, int(round(grid_h * 0.15)))
+        corner_ink = sum(
+            1
+            for gy, gx in cells
+            if (gx - min_x < corner_w or gx - min_x >= grid_w - corner_w)
+            and (gy - min_y < corner_h or gy - min_y >= grid_h - corner_h)
+        )
+        if corner_ink / max(count, 1) > 0.18:
+            continue
+        x0 = min_x * block / zoom
+        y0 = min_y * block / zoom
+        x1 = (max_x + 1) * block / zoom
+        y1 = (max_y + 1) * block / zoom
+        margin = max(3.0, min(6.0, 0.04 * min(pdf_w, pdf_h)))
+        box = (
+            x0 - margin,
+            y0 - margin,
+            x1 + margin,
+            y1 + margin,
+        )
+        if any(
+            box[0] < other[2]
+            and box[2] > other[0]
+            and box[1] < other[3]
+            and box[3] > other[1]
+            for other in boxes
+        ):
+            continue
+        boxes.append(box)
+    return boxes
 
+
+def _detect_seals(page: Any) -> list[Any]:
+    """Return PDF-point rectangles around red/black/blue/scanned seals on a page."""
+    import pymupdf
+
+    masks = _render_color_masks(page, _AUTO_SEAL_DPI)
+    if masks is None:
+        return []
+    ink, red = masks
     zoom = _AUTO_SEAL_DPI / 72.0
     seals: list[Any] = []
-    for x0, y0, x1, y1 in components:
-        x0, y0 = max(0, x0), max(0, y0)
-        x1, y1 = min(width, x1), min(height, y1)
-        w, h = x1 - x0, y1 - y0
-        if w <= 0 or h <= 0:
-            continue
-        pdf_w, pdf_h = w / zoom, h / zoom
-        sub = red[y0:y1, x0:x1]
-        count = int(sub.sum())
-        edge_margin = 4 * block
-        touches_edge = (
-            x0 <= edge_margin
-            or y0 <= edge_margin
-            or x1 >= width - edge_margin
-            or y1 >= height - edge_margin
-        )
-        edge_sliver = (
-            touches_edge
-            and count >= 40
-            and min(pdf_w, pdf_h) < 22.0
-            and max(pdf_w, pdf_h) <= 260.0
-        )
-        if not edge_sliver:
-            if min(pdf_w, pdf_h) < 22.0 or max(pdf_w, pdf_h) > 360.0:
-                continue
-            aspect = pdf_w / max(pdf_h, 0.001)
-            if not 0.3 <= aspect <= 3.0:
-                continue
-            density = count / max(1, w * h)
-            if count < 50 or density < 0.005 or density > 0.65:
-                continue
-            ys, xs = np.nonzero(sub)
-            if len(xs) == 0:
-                continue
-            cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
-            dx = (xs - cx) / max(w / 2.0, 1.0)
-            dy = (ys - cy) / max(h / 2.0, 1.0)
-            radii = np.sqrt(dx * dx + dy * dy)
-            outer = (radii >= 0.72) & (radii <= 1.18)
-            if not bool(outer.any()) or float(outer.mean()) < 0.30:
-                continue
-            angles = (
-                np.floor(
-                    (np.arctan2(dy[outer], dx[outer]) + math.pi)
-                    / (2.0 * math.pi)
-                    * 36.0
-                ).astype(int)
-                % 36
-            )
-            if len(set(angles.tolist())) / 36.0 < 0.25:
-                continue
-        margin = max(2.0, min(6.0, 0.04 * min(pdf_w, pdf_h)))
-        rect = pymupdf.Rect(
-            x0 / zoom - margin,
-            y0 / zoom - margin,
-            x1 / zoom + margin,
-            y1 / zoom + margin,
-        )
-        rect = rect & page.rect
+    for x0, y0, x1, y1 in _seal_boxes_from_mask(ink, zoom):
+        rect = pymupdf.Rect(x0, y0, x1, y1) & page.rect
         if not rect.is_empty:
             seals.append(rect)
     for strip in _edge_red_strips(red, page.rect):
@@ -661,6 +672,10 @@ def _detect_red_seals(page: Any) -> list[Any]:
             seals.append(strip)
     seals.sort(key=lambda r: (round(r.y0, 1), round(r.x0, 1)))
     return seals
+
+
+def _detect_red_seals(page: Any) -> list[Any]:
+    return _detect_seals(page)
 
 
 def _manual_seal_rects(seal_boxes: Any) -> dict[int, list[Any]]:
@@ -696,11 +711,10 @@ def _manual_seal_rects(seal_boxes: Any) -> dict[int, list[Any]]:
     return result
 
 
-def _seal_red_pixels(page: Any, rects: list[Any]) -> int:
-    red = _render_red_mask(page, 72)
-    if red is None or red.size == 0:
+def _seal_mask_pixels(mask: np.ndarray | None, rects: list[Any]) -> int:
+    if mask is None or mask.size == 0:
         return 0
-    height, width = red.shape
+    height, width = mask.shape
     total = 0
     for rect in rects:
         x0 = max(0, int(math.floor(rect.x0)))
@@ -708,8 +722,16 @@ def _seal_red_pixels(page: Any, rects: list[Any]) -> int:
         x1 = min(width, int(math.ceil(rect.x1)))
         y1 = min(height, int(math.ceil(rect.y1)))
         if x1 > x0 and y1 > y0:
-            total += int(red[y0:y1, x0:x1].sum())
+            total += int(mask[y0:y1, x0:x1].sum())
     return total
+
+
+def _seal_red_pixels(page: Any, rects: list[Any]) -> int:
+    return _seal_mask_pixels(_render_red_mask(page, 72), rects)
+
+
+def _seal_ink_pixels(page: Any, rects: list[Any]) -> int:
+    return _seal_mask_pixels(_render_ink_mask(page, 72), rects)
 
 
 def _pdf_fontsize(rect: Any, text_length: int) -> float:
@@ -775,8 +797,8 @@ def inspect_pdf(
             text = page.get_text("text")
             texts.append(text)
             page_texts.append((page_idx, text))
-            if include_seals and _page_may_contain_red_seal(page, text):
-                for rect in _detect_red_seals(page):
+            if include_seals and _page_may_contain_seal(page, text):
+                for rect in _detect_seals(page):
                     seals.append(
                         {
                             "page": page_idx,
@@ -979,10 +1001,10 @@ def mask_pdf(
                 raw_text
             )
             seal_rects: list[Any] = []
-            if redact_seals and _page_may_contain_red_seal(page, raw_text):
-                # shortcut: 自动检测只渲染含图片/注解/盖章关键词的页面，
-                # 无关键词的纯矢量红章需通过 seal_boxes 手动补充。
-                seal_rects.extend(_detect_red_seals(page))
+            if redact_seals and _page_may_contain_seal(page, raw_text):
+                # 自动检测红/黑/蓝/灰印章（含扫描版）；无法识别的印章区域
+                # 仍可通过 seal_boxes 手动补充。
+                seal_rects.extend(_detect_seals(page))
             for rect in manual_seals.get(page_idx, ()):
                 clipped = rect & page.rect
                 if not clipped.is_empty:
@@ -1084,7 +1106,7 @@ def mask_pdf(
             total += len(placed)
         if seal_page_rects:
             for page_idx, rects in seal_page_rects.items():
-                if _seal_red_pixels(doc[page_idx - 1], rects) > 20:
+                if _seal_ink_pixels(doc[page_idx - 1], rects) > 20:
                     seal_residual_pages += 1
         if ordered:
             normalized = _normalize_pdf_text(

@@ -26,7 +26,7 @@ Rune 原生 GPU 客户端 + 进程内嵌 `@opencode/sdk` 的 OpenCode Agent 宿�
 
 - **本地工作区**：文件夹选择器修改（仅浏览 Windows 目录，支持直接输入 `C:\Users\...`）；默认工作区 `%USERPROFILE%\Documents\mgiaudit`（WSL 映射为 `/mnt/c/Users/<用户>/Documents/mgiaudit`）。
 - **配置目录**：`%APPDATA%\mgiaudit-desktop\`（WSL 下写到 Windows 侧 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop/`），旧版 `~/.config/mgiaudit-desktop/settings.json` 在新路径无配置时自动迁移。
-- **LLM API 连接**：Base URL / 模型 / API Key / 思考强度（默认 / 最低 / 低 / 中 / 高 → `reasoning_effort`）；默认 OpenCode Go 预设，内置 DeepSeek / GLM / Kimi / Qwen；先“测试连接”再保存。
+- **LLM API 连接**：Base URL / 模型 / API Key / 思考强度（默认 / 关闭思考 / 最低 / 低 / 中 / 高 / 极高 → `reasoning_effort`）；默认 OpenCode Go 预设，内置 DeepSeek / GLM / Kimi / Qwen；先“测试连接”再保存。
 - **外观**：中文 / English、OpenCode Dark（默认，中性暗色 OpenCode Rune 风格 + mgiaudit 绿强调）/ Light（浅色）/ Everforest Dark、界面缩放 80%–150%、字号 11–20 pt、Inter / IBM Plex Mono。
 - **输入与会话**：发送键（Enter / Ctrl+Enter）、自动增高上限、历史召回、排队、失败恢复草稿、结果预览行数。
 - **Agent Harness**：预设与字段见 [agent.md](agent.md)。

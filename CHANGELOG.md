@@ -4,8 +4,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Web 会话用量与统计**：聊天输入框下方新增会话统计、Token 用量与上下文占用三个圆角卡片弹层，数据来自 OpenCode SDK 原生 session/contextUsage/message API；每条助手回复底部显示该次回复的 Token 用量与时间；设置 → 工作台与工具支持修改工作区目录，`/workspace <目录>` 与顶部工作区标签同步支持切换。
+- **Web 工作台与 Docker Compose 轻量部署**：新增浏览器 SPA（`src/mgiaudit/desktop/web/`，由守护进程同源提供）、密码/Bearer 登录与同源 CSRF 校验、`/api/auth/*` 端点；Web 模式下禁用 `/api/shutdown` 与 `/api/workspace/reveal`，工作区默认由 `MGIAUDIT_WEB_WORKSPACE` 指定并可在设置页修改。新增 `sandbox` 独立容器 runner（无网络、无密钥、只读根、资源限制），通过共享作业卷执行 LLM 代码与 shell。新增 `Dockerfile`、`docker-compose.yml`、`deploy/Caddyfile`、`.env.example` 与 [docs/web.md](docs/web.md)。
+- **MCP 内部回调令牌**：OpenCode SDK 子进程通过 `X-MGI-MCP-Token` 回调守护进程 `/api/mcp/tool`，Web 登录认证启用时 Agent 工具仍可正常工作，且该令牌不能访问其他 API。
+- **Web 工作台视觉重做**：参考 Codex / Antigravity 的现代 AI 工作台风格，默认深色、中性石墨表面、单一强调色、无衬线排版与圆角面板；侧边栏只保留「脱敏」「还原」两个核心工具菜单，同时以 Agent 会话为主界面：新建会话、会话列表（归档/恢复/删除）、欢迎页与对话页切换、附件/工作区文件、流式等待态、停止按钮、复制回答、结果表与工具轨迹。首页保留 Rune 桌面版 78×14 像素粒子字标（`web/wordmark.js` Canvas 实现：3D 像素块、指针倾斜/悬停下沉、点击拖拽打散、落地堆叠与自动归位、D 字母眨眼彩蛋），去掉了营销提示徽章和说明文案，支持深/浅主题与移动端适配。
+- **Web Agent 实机功能补齐**：真实模型输出按 Markdown 渲染（标题、列表、粗体、行内代码、代码块、表格）；从 `sandbox_export` 工具轨迹提取导出文件并在回答内直接提供下载；设置中不再单独暴露 Harness 导航，Agent 响应偏好折叠进「偏好设置 → 高级选项」，并接入发送快捷键（Enter / Ctrl+Enter）与输入框最大行数偏好。本机 WSL 预览补充 `sdk-bridge` 依赖安装后真实 OpenCode SDK/模型链路可用，实测生成并下载还原后的 Excel 文件。
+
+### Changed
+
+- **Agent 会话以 OpenCode SDK 为消息真相**：桌面会话 JSON 只保存 `opencode_session_id`、每轮问题/附件/Harness 快照与产物引用，不再重复保存回答正文、工具 trace 与 `analysis_payload`；读取历史时从 OpenCode SQLite 拉取原始消息，并用会话级加密 token vault 与加密 artifact 在本地还原结果。删除会话同步清理 vault / artifact / 数据集 / 沙盒。
+- **Windows 原生代码执行沙盒**：`run_code` 在 Windows 原生改用 AppContainer + Job Object（无网络 capability、仅临时目录可写、内存/超时/进程数受限），AppContainer 不可用时 fail-closed，不再回退 `direct`；新增 `appcontainer` sandbox 模式。`sandbox_bash` 在 Windows 原生保持 fail-closed；沙盒路径校验新增 ADS、保留设备名、非法字符与尾随点/空格拒绝；`kill_process_tree` 在 Windows 使用 `taskkill /T /F`。
+
 ### Fixed
 
+- **Web 输入框 `@` / `/` 联想菜单**：`@` 即使工作区暂无文件也会弹出菜单并给出提示，读取失败时显示错误；打开 `@` 时强制刷新工作区文件列表，上传/删除/重命名/切换工作区后自动失效缓存；`/` 与 `@` 菜单上下键切换时保持高亮项滚动可见。
 - **选择工作区文件夹时未显示文件**：文件夹选择器不再过滤非目录项，当前目录下的 `.xlsx` / `.md` / `.txt` 等所有可见文件会与子文件夹一起展示（目录优先排序，文件呈灰显不可点击，仅用于查看目录内容；点击子目录进入，点击“选择此文件夹”确认）；非文件夹选择器仍按各自扩展名过滤。
 - **脱敏 / 还原完成卡片路径溢出**：完成卡片中的文件名与保存路径改为图标右侧纵向两行并各自截断（`col().grow(1.0).min_w(0.0)` + `truncate()`），长文件名/长路径不再撑出卡片边框。
 - **移除操作提示横幅**：桌面端不再在页面顶部显示 `s.notice` 成功/信息提示条（如切换“直接分析/先脱敏 · 再回答”、保存设置、保存工作区、脱敏/还原完成等操作提示），仅保留错误提示；操作结果通过页面状态与列表直接体现。

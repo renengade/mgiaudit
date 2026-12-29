@@ -234,11 +234,15 @@ def _daemon_call(
         {"name": name, "arguments": arguments or {}, "session_id": session_id or ""},
         ensure_ascii=False,
     ).encode("utf-8")
+    token = os.environ.get("MGIAUDIT_MCP_TOKEN", "").strip()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-MGI-MCP-Token"] = token
     request = urllib.request.Request(
         DAEMON_URL + "/api/mcp/tool",
         data=body,
         method="POST",
-        headers={"Content-Type": "application/json"},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(request, timeout=180) as response:
