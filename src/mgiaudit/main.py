@@ -246,14 +246,18 @@ def main(argv: list[str] | None = None) -> int:
             tmp.write_bytes(converted)
             # 输出文件名仍按原 .xls 文件名推导，而不是临时文件名。
             if args.out is None:
-                args.out = str(
-                    mask_input.with_name(f"{mask_input.stem}_masked.xlsx")
-                )
+                args.out = str(mask_input.with_name(f"{mask_input.stem}_masked.xlsx"))
             print(
                 "[ok] 已将 .xls 转换为 .xlsx 处理（公式与部分格式不会保留）；"
                 "输出为 .xlsx。"
             )
-            mask_input = tmp
+            try:
+                return _run_mask(tmp, cfg, None, args)
+            finally:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return _run_mask(mask_input, cfg, None, args)
 
     non_excel = excel_path.suffix.lower() in {".xls", ".doc", ".docx", ".pdf"}

@@ -38,7 +38,7 @@ MGIAUDIT_WEB_PASSWORD=<建议使用 openssl rand -base64 24 生成>
 
 1. **必须终止 HTTPS**：默认 Caddy 配置监听容器内 `:8080` 明文 HTTP，方便放在公司 TLS 反向代理后面或做内网 PoC。生产请在 Caddy 或企业网关配置证书，并通过 `MGIAUDIT_WEB_COOKIE_SECURE=1`（或 `X-Forwarded-Proto: https`）启用 Secure Cookie。
 2. **单实例是单用户边界**：当前守护进程的 `settings`、工作区、会话和审批为单实例状态。需要多人使用时，推荐每个用户一个独立 stack（独立 volumes 与密码，由 SSO/反代路由），不要在同一个容器里共享一个工作区。要做共享多租户需把状态按用户隔离后再部署。
-3. **访问控制**：默认按个人使用场景直接打开（无登录页）。共享/公网部署可设置 `MGIAUDIT_WEB_AUTH=1` 并同时配置 `MGIAUDIT_WEB_PASSWORD` 或 `MGIAUDIT_WEB_TOKEN`（保留 `/api/auth/login` 接口与签名 Cookie；前端不再展示登录页，推荐直接由 Caddy 前叠加 oauth2-proxy、Authelia 或网关 SSO 控制入口）。
+3. **访问控制**：默认按个人使用场景直接打开（无登录页）。共享/公网部署可设置 `MGIAUDIT_WEB_AUTH=1` 并同时配置 `MGIAUDIT_WEB_PASSWORD` 或 `MGIAUDIT_WEB_TOKEN`（保留 `/api/auth/login` 接口、登录页与签名 Cookie；也可由 Caddy 前叠加 oauth2-proxy、Authelia 或网关 SSO 控制入口）。若启用认证但未配置密码/Token，服务会拒绝访问而不是放行。
 4. **公网/跨域代理**：若浏览器访问的域名与容器内 Host 不一致，设置 `MGIAUDIT_WEB_PUBLIC_ORIGIN=https://audit.example.com`。
 5. **LLM 出口**：`app` 容器需要访问所配置的 LLM Base URL。已加入名为 `egress` 的网络用于出站；建议在宿主机防火墙只允许该容器访问模型域名，不要放开其他出站。`sandbox` 容器完全无网络。
 6. **不要挂载 Docker socket 到 app 容器**。当前 compose 不使用 Docker socket，只通过受限作业卷与 sandbox 通信。
@@ -81,6 +81,7 @@ docker compose logs -f app sandbox
 | `MGIAUDIT_WEB_AUTH` | 设为 `1` 时启用可选密码/Token 认证（个人模式默认关闭） |
 | `MGIAUDIT_WEB_PASSWORD` | 启用认证时使用的密码 |
 | `MGIAUDIT_WEB_TOKEN` | 启用认证时使用的 API Bearer Token，同时可作为登录口令 |
+| `MGIAUDIT_WEB_ALLOWED_HOSTS` | 额外允许的 Host 列表（逗号分隔）；防止 DNS rebinding |
 | `MGIAUDIT_WEB_PUBLIC_ORIGIN` | 浏览器实际访问的完整 Origin，例如 `https://audit.example.com` |
 | `MGIAUDIT_WEB_COOKIE_SECURE` | `1` 强制 Secure Cookie；反向代理传入 `X-Forwarded-Proto: https` 也会自动启用 |
 | `MGIAUDIT_WEB_AUTH_DISABLED` | `1` 关闭应用登录（仅在上游 SSO/隔离网络保护时使用） |

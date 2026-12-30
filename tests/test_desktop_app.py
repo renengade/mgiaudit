@@ -533,6 +533,67 @@ def test_job_pause_resume_cancel_and_control_api(desktop_server):
     assert status == 200 and json.loads(raw.decode("utf-8")).get("jobs") is True
 
 
+def test_upload_cache_respects_total_byte_cap(desktop_server, monkeypatch):
+    _base, state, _workspace = desktop_server
+    monkeypatch.setattr(desktop_app, "MAX_UPLOAD_CACHE_BYTES", 10)
+    with state.lock:
+        state.uploads.clear()
+        state.upload_order.clear()
+        state.upload_bytes = 0
+    desktop_app._remember_upload(state, "a", {"data": b"123456"})
+    desktop_app._remember_upload(state, "b", {"data": b"abcdef"})
+    assert "a" not in state.uploads
+    assert "b" in state.uploads
+    assert state.upload_bytes == 6
+    with state.lock:
+        state.uploads.clear()
+        state.upload_order.clear()
+        state.upload_bytes = 0
+
+
+def test_workspace_upload_same_name_concurrently_keeps_both(desktop_server):
+    _base, state, workspace = desktop_server
+    results: list[str] = []
+    errors: list[Exception] = []
+    barrier = threading.Barrier(2)
+
+    def upload(data: bytes) -> None:
+        try:
+            barrier.wait(timeout=5)
+            results.append(desktop_app._import_workspace_file(state, data, "same.txt"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=upload, args=(b"first",)),
+        threading.Thread(target=upload, args=(b"second",)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert len(set(results)) == 2
+    contents = {(workspace / name).read_bytes() for name in results}
+    assert contents == {b"first", b"second"}
+
+
+def test_cancel_is_honored_inside_mask_workbook(desktop_server, tmp_path):
+    from mgiaudit import mask_flow
+    from mgiaudit.desktop import jobs as desktop_jobs
+
+    _base, _state, _workspace = desktop_server
+    source = tmp_path / "sheet.xlsx"
+    source.write_bytes(_xlsx_bytes())
+    out = tmp_path / "out.xlsx"
+    cfg = {"masking": {"columns": {}}}
+    with pytest.raises(desktop_jobs.JobCancelled):
+        with desktop_jobs.job_scope("cancel-checkpoint-test", "test") as job:
+            job.cancel()
+            mask_flow.mask_workbook(source, cfg, None, out)
+    assert not out.exists()
+
+
 def test_native_windows_folder_picker_protocol(monkeypatch):
     from mgiaudit.desktop import app as desktop_app
 

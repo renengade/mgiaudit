@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import inspect
+import io
 import json
 import os
 import re
@@ -320,6 +321,22 @@ def read_excel_smart(path: str | Path, sheet: int | str = 0) -> pd.DataFrame:
 
     df = df.dropna(how="all")
     return _dedupe_columns(df)
+
+
+def read_xlsx_bytes_frames(data: bytes) -> dict[str, pd.DataFrame]:
+    """Read every sheet of an .xlsx once using the same rules as read_excel_smart."""
+    book = pd.ExcelFile(io.BytesIO(data), engine="openpyxl")
+    frames: dict[str, pd.DataFrame] = {}
+    try:
+        for sheet_name in book.sheet_names:
+            head = pd.read_excel(book, sheet_name=sheet_name, nrows=0)
+            dtype = {c: str for c in _identifier_columns(list(head.columns))}
+            df = pd.read_excel(book, sheet_name=sheet_name, dtype=dtype)
+            df = df.dropna(how="all")
+            frames[sheet_name] = _dedupe_columns(df)
+    finally:
+        book.close()
+    return frames
 
 
 def sha256_file(path: str | Path) -> str:
@@ -1407,6 +1424,17 @@ def analyze(
         raise ValueError("--write-back 仅支持 Excel 文件")
     if not dry_run and llm is None:
         raise ValueError("非 dry-run 模式需要传入 llm")
+    source_real = excel_path.resolve()
+    output_paths = {
+        "--out": Path(out_path).resolve(),
+        "--vault": Path(vault_path).resolve(),
+        "--key-file": Path(key_path).resolve(),
+    }
+    for label, target in output_paths.items():
+        if target == source_real:
+            raise ValueError(f"{label} 不能覆盖输入文件：{excel_path}")
+    if len(set(output_paths.values())) != len(output_paths):
+        raise ValueError("--out、--vault 与 --key-file 不能指向同一个文件")
     llm_mode = _llm_mode(cfg)
 
     source_sha256 = sha256_file(excel_path)

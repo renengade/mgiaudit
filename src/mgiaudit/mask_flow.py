@@ -30,6 +30,7 @@ from mgiaudit.masker import (
     make_date_delta,
     save_vault,
 )
+from mgiaudit.utils import checkpoint
 
 VALID_KINDS = (
     "keep",
@@ -126,6 +127,8 @@ def inspect_headers(
     sheets: Any = None,
     include_hidden: bool = False,
     include_samples: bool = False,
+    *,
+    frames: dict[str, pd.DataFrame] | None = None,
 ) -> list[dict[str, Any]]:
     """Read selected sheets and return their headers plus suggested policies.
 
@@ -135,8 +138,33 @@ def inspect_headers(
     original values, so callers must keep them local.
     """
     result: list[dict[str, Any]] = []
-    for sheet_name in resolve_sheets(excel_path, sheets, include_hidden=include_hidden):
-        df = read_excel_smart(excel_path, sheet_name)
+    if frames is not None:
+        all_names = list(frames)
+        spec = sheets
+        if spec is None or str(spec).strip().lower() in {"", "all", "*"}:
+            sheet_names = all_names
+        else:
+            sheet_names = []
+            for part in str(spec).split(","):
+                token = part.strip()
+                if not token:
+                    continue
+                if token in all_names:
+                    sheet_names.append(token)
+                elif token.isdigit() and 0 <= int(token) < len(all_names):
+                    sheet_names.append(all_names[int(token)])
+                else:
+                    raise ValueError(
+                        f"找不到工作表：{token}（可选：{', '.join(all_names)}）"
+                    )
+    else:
+        sheet_names = resolve_sheets(excel_path, sheets, include_hidden=include_hidden)
+    for sheet_name in sheet_names:
+        df = (
+            frames[sheet_name]
+            if frames is not None
+            else read_excel_smart(excel_path, sheet_name)
+        )
         masker = Masker(cfg, sheet_name=sheet_name)
         policies = masker.classify(df)
         col_stats = masker._col_stats
@@ -622,6 +650,8 @@ def mask_workbook(
     include_hidden: bool = False,
     vault_path: str | Path | None = None,
     key_path: str | Path | None = None,
+    *,
+    frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Apply the chosen policies and write the masked workbook.
 
@@ -659,7 +689,12 @@ def mask_workbook(
     meta: dict[str, Any] = {}
 
     for sheet_name in sheet_names:
-        df = read_excel_smart(src, sheet_name)
+        checkpoint()
+        df = (
+            frames[sheet_name]
+            if frames is not None and sheet_name in frames
+            else read_excel_smart(src, sheet_name)
+        )
         if cross_sheet:
             sheet_salt = salt
             registry = shared_registry
@@ -704,6 +739,7 @@ def mask_workbook(
 
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         for sheet_name in sheet_names:
+            checkpoint()
             written_name = _unique_sheet_name(sheet_name, used, reserved)
             sheet_map[written_name] = sheet_name
             previews[sheet_name].to_excel(

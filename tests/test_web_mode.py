@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import threading
@@ -195,7 +196,11 @@ def test_web_static_assets_and_auth_gate(web_server):
 
     # Logout clears the cookie and subsequent access is rejected.
     status, headers, _raw = _request(
-        base, "/api/auth/logout", method="POST", data=b"{}", headers={"Content-Type": "application/json"}
+        base,
+        "/api/auth/logout",
+        method="POST",
+        data=b"{}",
+        headers={"Content-Type": "application/json"},
     )
     assert status == 200
     assert "Max-Age=0" in headers.get("Set-Cookie", "")
@@ -305,7 +310,9 @@ def test_web_mode_defaults_to_personal_no_login(tmp_path, monkeypatch):
         assert json.loads(raw)["auth_required"] is False
         status, _headers, _raw = _request(base, "/api/bootstrap")
         assert status == 200
-        status, _headers, raw = _request(base, "/api/sessions/new", method="POST", data=b"{}")
+        status, _headers, raw = _request(
+            base, "/api/sessions/new", method="POST", data=b"{}"
+        )
         assert status == 200
         assert json.loads(raw)["session"]["id"].startswith("ses_")
     finally:
@@ -640,6 +647,87 @@ def test_web_agent_pdf_attachment_masks_selected_fields(web_server):
     finally:
         doc.close()
     assert "13800138000" not in text
+
+
+def test_web_auth_requested_without_credentials_fails_closed(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    workspace = tmp_path / "workspace"
+    (home / "settings.json").write_text(
+        json.dumps({"workspace_dir": str(workspace), "llm": {"mock": True}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MGIAUDIT_DESKTOP_HOME", str(home))
+    monkeypatch.setenv("MGIAUDIT_WEB_MODE", "1")
+    monkeypatch.setenv("MGIAUDIT_WEB_WORKSPACE", str(workspace))
+    monkeypatch.setenv("MGIAUDIT_WEB_AUTH", "1")
+    monkeypatch.delenv("MGIAUDIT_WEB_PASSWORD", raising=False)
+    monkeypatch.delenv("MGIAUDIT_WEB_TOKEN", raising=False)
+    monkeypatch.delenv("MGIAUDIT_WEB_AUTH_DISABLED", raising=False)
+    server, _state = desktop_app.create_server("127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        status, _headers, raw = _request(base, "/api/auth/status")
+        assert status == 200
+        payload = json.loads(raw.decode())
+        assert payload["auth_required"] is True
+        assert payload["authenticated"] is False
+        status, _headers, _raw = _request(base, "/api/bootstrap")
+        assert status == 401
+        status, _headers, _raw = _request(
+            base,
+            "/api/auth/login",
+            method="POST",
+            data=json.dumps({"password": "anything"}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        assert status == 401
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_host_header_validation_blocks_dns_rebinding(web_server):
+    from mgiaudit.desktop.web import host_allowed
+
+    assert host_allowed("localhost:8080", web_mode=False)
+    assert host_allowed("127.0.0.1:8080", web_mode=False)
+    assert not host_allowed("evil.example:8080", web_mode=False)
+    assert not host_allowed("evil.example:8080", web_mode=True)
+    assert host_allowed("192.168.1.5:8080", web_mode=True)
+    assert host_allowed(
+        "evil.example:8443",
+        web_mode=True,
+        public_origin="https://evil.example",
+    )
+    assert host_allowed(
+        "panel.internal:8080",
+        web_mode=True,
+        allowed_hosts="panel.internal",
+    )
+
+    base, _state, _workspace = web_server
+    parsed = urllib.parse.urlsplit(base)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    try:
+        conn.request("GET", "/api/health", headers={"Host": "evil.example:8080"})
+        response = conn.getresponse()
+        response.read()
+        assert response.status == 403
+    finally:
+        conn.close()
+
+
+def test_web_frontend_exposes_password_login_screen():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    text = (root / "src/mgiaudit/desktop/web/app.js").read_text(encoding="utf-8")
+    assert "/api/auth/login" in text
+    assert "showLoginScreen" in text
 
 
 def test_web_mode_allows_dev_without_password(tmp_path, monkeypatch):

@@ -2038,7 +2038,9 @@ def test_sessions_listed_and_managed_across_workspaces(desktop_server, monkeypat
     meta1 = desktop_settings.workspace_data_dir(workspace.resolve()) / "workspace.json"
     meta2 = desktop_settings.workspace_data_dir(workspace2.resolve()) / "workspace.json"
     assert meta1.is_file() and meta2.is_file()
-    assert json.loads(meta1.read_text(encoding="utf-8"))["root"] == str(workspace.resolve())
+    assert json.loads(meta1.read_text(encoding="utf-8"))["root"] == str(
+        workspace.resolve()
+    )
 
     # Index cache: unchanged files are served from session_index.json without
     # re-reading/parsing every session file.
@@ -2226,9 +2228,7 @@ def test_approval_modes_and_model_list_endpoints(desktop_server, monkeypatch):
         is False
     )
     assert (
-        desktop_app_module._tool_needs_approval(
-            "sandbox_write", {}, "readonly"
-        )
+        desktop_app_module._tool_needs_approval("sandbox_write", {}, "readonly")
         is False
     )
 
@@ -2465,3 +2465,63 @@ def test_mcp_sandbox_export_is_controlled_and_audited(desktop_server):
         )
     finally:
         agent_sandbox.clear_session(session_id)
+
+
+def test_tools_disabled_does_not_send_image_attachments(desktop_server, monkeypatch):
+    from mgiaudit.desktop import opencode_bridge as bridge
+
+    base, state, workspace, _home = desktop_server
+    state.daemon_info = {"url": base}
+    state.settings["llm"].update({"mock": False, "model": "demo"})
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "pic.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    sent: list[dict] = []
+
+    monkeypatch.setattr(bridge, "client", lambda *a, **k: ("sdk://fake", "pw"))
+    monkeypatch.setattr(
+        bridge, "get_session", lambda *a, **k: {"id": "ses_img", "title": "图片"}
+    )
+    monkeypatch.setattr(bridge, "create_session", lambda *a, **k: "ses_img")
+    monkeypatch.setattr(bridge, "apply_session_options", lambda *a, **k: None)
+
+    def fake_send(base_url, password, sid, text, **kwargs):
+        sent.append({"text": text, "files": kwargs.get("files") or []})
+        return "msg_u1"
+
+    monkeypatch.setattr(bridge, "send_prompt", fake_send)
+    monkeypatch.setattr(bridge, "wait_session", lambda *a, **k: None)
+    monkeypatch.setattr(
+        bridge,
+        "fetch_messages",
+        lambda *a, **k: [
+            {"id": "msg_u1", "type": "user", "text": "..."},
+            {
+                "id": "msg_a1",
+                "type": "assistant",
+                "content": [{"type": "text", "text": "done"}],
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        bridge,
+        "extract_turn",
+        lambda messages, prompt_message_id="": {
+            "answer": "done",
+            "tools": [],
+            "trace": [],
+        },
+    )
+    monkeypatch.setattr(bridge, "interrupt_session", lambda *a, **k: None)
+    monkeypatch.setattr(bridge, "delete_if_running", lambda *a, **k: None)
+
+    result = desktop_app.agent_run(
+        state,
+        {
+            "paths": ["pic.png"],
+            "question": "看一下这张图",
+            "tools_enabled": False,
+        },
+    )
+    assert result["kind"] == "qa"
+    assert sent and sent[0]["files"] == []
+    assert "pic.png" in sent[0]["text"]

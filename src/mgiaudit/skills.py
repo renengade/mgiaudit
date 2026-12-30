@@ -88,17 +88,6 @@ BUILTIN_SKILLS: dict[str, dict[str, Any]] = {
 }
 
 
-def _default_meta(skill_id: str) -> dict[str, Any]:
-    return {
-        "id": skill_id,
-        "name": skill_id,
-        "description": "",
-        "triggers": [],
-        "source": "builtin",
-        "path": "",
-    }
-
-
 def _builtin_meta(skill_id: str) -> dict[str, Any]:
     item = BUILTIN_SKILLS[skill_id]
     return {

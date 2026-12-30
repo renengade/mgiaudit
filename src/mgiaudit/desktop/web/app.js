@@ -898,8 +898,67 @@ const AGENT_AUTOSAVE_IDS = new Set([
 /* Auth + shell                                                        */
 /* ------------------------------------------------------------------ */
 
+function showLoginScreen() {
+  const shell = $('#app-shell');
+  if (shell) shell.hidden = true;
+  let screen = document.getElementById('auth-screen');
+  if (!screen) {
+    screen = document.createElement('div');
+    screen.id = 'auth-screen';
+    screen.className = 'auth-screen';
+    document.body.appendChild(screen);
+  }
+  screen.hidden = false;
+  screen.innerHTML = `
+    <form class="auth-card" id="auth-login-form" autocomplete="off">
+      <div class="auth-brand"><img src="/brand-logo.png" alt="MGI"><span>MGI Audit</span></div>
+      <h1>访问认证</h1>
+      <p class="hint">请输入访问密码登录。</p>
+      <label class="field">
+        <span>密码 / Token</span>
+        <input id="auth-password" type="password" autocomplete="current-password" required>
+      </label>
+      <p class="form-error" id="auth-error" hidden></p>
+      <button class="btn btn-primary btn-block" id="auth-submit" type="submit">登录</button>
+    </form>`;
+  const form = screen.querySelector('#auth-login-form');
+  const input = screen.querySelector('#auth-password');
+  const error = screen.querySelector('#auth-error');
+  const submit = screen.querySelector('#auth-submit');
+  input?.focus();
+  form?.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const password = String(input?.value || '');
+    if (!password) {
+      if (error) {
+        error.textContent = '请输入密码。';
+        error.hidden = false;
+      }
+      return;
+    }
+    if (submit) submit.disabled = true;
+    try {
+      await api('/api/auth/login', { method: 'POST', json: { password } });
+      screen.remove();
+      if (shell) shell.hidden = false;
+      await enterApp();
+    } catch (err) {
+      if (error) {
+        error.textContent = err.message || '登录失败。';
+        error.hidden = false;
+      }
+      if (submit) submit.disabled = false;
+    }
+  });
+}
+
 async function bootApp() {
   try {
+    const auth = await api('/api/auth/status');
+    if (auth?.auth_required && !auth?.authenticated) {
+      showLoginScreen();
+      return;
+    }
     await enterApp();
   } catch (err) {
     toast(err.message || '加载失败。', 'error');

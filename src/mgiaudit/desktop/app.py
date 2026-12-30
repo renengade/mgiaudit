@@ -57,6 +57,7 @@ from mgiaudit.wincompat import popen_session_kwargs
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_UPLOADS_KEPT = 24
+MAX_UPLOAD_CACHE_BYTES = 512 * 1024 * 1024
 MAX_WORKSPACE_INSPECT_CACHE = 32
 AUX_SHEETS = {"脱敏策略", "脱敏后结构"}
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -252,11 +253,24 @@ def _read_saved_workbook(
 
 def _write_private(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _unique_path(directory: Path, filename: str) -> Path:
@@ -299,6 +313,7 @@ class DesktopState:
     layout: dict[str, Path] = field(default_factory=dict)
     uploads: dict[str, dict[str, Any]] = field(default_factory=dict)
     upload_order: list[str] = field(default_factory=list)
+    upload_bytes: int = 0
     workspace_inspect_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     daemon_info: dict[str, Any] = field(default_factory=dict)
@@ -358,7 +373,10 @@ def _settings_payload(state: DesktopState) -> dict[str, Any]:
     data["skills"] = list_skills(root)
     data["daemon"] = dict(state.daemon_info)
     data["web_mode"] = bool(state.web_mode)
-    data["auth_required"] = bool(state.web_auth is not None and state.web_auth.enabled)
+    data["auth_required"] = bool(
+        state.web_auth is not None
+        and (getattr(state.web_auth, "required", False) or state.web_auth.enabled)
+    )
     return data
 
 
@@ -490,13 +508,25 @@ def bootstrap_payload(state: DesktopState) -> dict[str, Any]:
     }
 
 
+def _upload_entry_bytes(entry: dict[str, Any]) -> int:
+    data = entry.get("data")
+    return len(data) if isinstance(data, (bytes, bytearray)) else 0
+
+
 def _remember_upload(state: DesktopState, file_id: str, entry: dict[str, Any]) -> None:
+    size = _upload_entry_bytes(entry)
     with state.lock:
         state.uploads[file_id] = entry
         state.upload_order.append(file_id)
-        while len(state.upload_order) > MAX_UPLOADS_KEPT:
+        state.upload_bytes += size
+        while len(state.upload_order) > MAX_UPLOADS_KEPT or (
+            state.upload_bytes > MAX_UPLOAD_CACHE_BYTES and len(state.upload_order) > 1
+        ):
             old = state.upload_order.pop(0)
-            state.uploads.pop(old, None)
+            old_entry = state.uploads.pop(old, None)
+            if old_entry is not None:
+                state.upload_bytes -= _upload_entry_bytes(old_entry)
+        state.upload_bytes = max(0, state.upload_bytes)
 
 
 def _import_workspace_file(state: DesktopState, data: bytes, filename: str) -> str:
@@ -508,37 +538,40 @@ def _import_workspace_file(state: DesktopState, data: bytes, filename: str) -> s
     """
     root = state.layout["root"].resolve()
     base = Path(str(filename).replace("\\", "/").rsplit("/", 1)[-1] or "file").name
-    exact = root / base
-    if exact.is_file():
+    with state.lock:
+        exact = root / base
+        if exact.is_file():
+            try:
+                if exact.stat().st_size == len(data) and exact.read_bytes() == data:
+                    return base
+            except OSError:
+                pass
         try:
-            if exact.stat().st_size == len(data) and exact.read_bytes() == data:
-                return base
+            for item in root.iterdir():
+                if not item.is_file() or item.name.startswith("."):
+                    continue
+                try:
+                    if item.stat().st_size != len(data):
+                        continue
+                    if item.read_bytes() == data:
+                        return item.name
+                except OSError:
+                    continue
         except OSError:
             pass
-    try:
-        for item in root.iterdir():
-            if not item.is_file() or item.name.startswith("."):
-                continue
-            try:
-                if item.stat().st_size != len(data):
-                    continue
-                if item.read_bytes() == data:
-                    return item.name
-            except OSError:
-                continue
-    except OSError:
-        pass
-    target = _unique_path(root, base)
-    _write_private(target, data)
-    return target.relative_to(root).as_posix()
+        target = _unique_path(root, base)
+        _write_private(target, data)
+        return target.relative_to(root).as_posix()
 
 
 def _write_output(state: DesktopState, filename: str, data: bytes) -> tuple[str, str]:
     """Save a generated result directly in the workspace root (single copy)."""
-    target = _unique_path(state.layout["root"], filename)
-    _write_private(target, data)
-    rel = target.relative_to(state.layout["root"]).as_posix()
-    return target.name, rel
+    with state.lock:
+        root = state.layout["root"]
+        target = _unique_path(root, filename)
+        _write_private(target, data)
+        rel = target.relative_to(root).as_posix()
+        return target.name, rel
 
 
 def _workspace_file_url(rel: str, download: bool = False) -> str:
@@ -1230,7 +1263,8 @@ def _preview_workspace_file(path: Path) -> dict[str, Any]:
         ".yml",
     }:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")[:4000]
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read(4000)
         except OSError as exc:
             return {**base, "kind": "text", "text": f"无法读取：{exc}"}
         return {**base, "kind": "text", "text": text}
@@ -2017,6 +2051,7 @@ def update_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
         with state.lock:
             state.uploads.clear()
             state.upload_order.clear()
+            state.upload_bytes = 0
     state.settings = saved
     return _settings_payload(state)
 
@@ -2407,6 +2442,7 @@ def _resolve_attachment_masking(
     base_cfg: dict[str, Any],
     *,
     require_explicit: bool,
+    frames: dict[str, Any] | None = None,
 ) -> tuple[
     list[dict[str, Any]],
     dict[str, dict[str, dict[str, Any]]],
@@ -2421,7 +2457,11 @@ def _resolve_attachment_masking(
     from mgiaudit.mask_flow import cfg_with_policies
 
     infos = svc.inspect_workbook(
-        xlsx_bytes, filename, state.config, include_samples=False
+        xlsx_bytes,
+        filename,
+        state.config,
+        include_samples=False,
+        frames=frames,
     )
     if raw_config is None:
         if require_explicit:
@@ -2588,6 +2628,23 @@ def _agent_run_offline_mock(
             first_rel = rel
         file_entries.append({"path": rel, "name": target.name})
 
+    question_masker: Any = None
+
+    def _scrub_local(text: str) -> str:
+        nonlocal question_masker
+        cleaned, question_masker = _scrub_agent_text(state, [], text, question_masker)
+        return cleaned
+
+    def _sanitized_history() -> list[dict[str, Any]]:
+        cleaned: list[dict[str, Any]] = []
+        for message in active_history:
+            if not isinstance(message, dict):
+                continue
+            item = dict(message)
+            item["content"] = _scrub_local(str(message.get("content") or ""))
+            cleaned.append(item)
+        return cleaned
+
     compacted_text = ""
     active_history = history
     compacted = session.get("compacted_summary")
@@ -2669,8 +2726,9 @@ def _agent_run_offline_mock(
     def _qa_chat(
         model_name: str, stage: str, user_content: str
     ) -> tuple[list[dict[str, str]], dict[str, Any]]:
+        safe_history = _sanitized_history()
         selected_messages, history_stats = select_history(
-            active_history,
+            safe_history,
             max_messages=int(harness["history_messages"]),
             max_chars=int(harness["history_char_budget"]),
             analysis_placeholder=QA_ANALYSIS_PLACEHOLDER,
@@ -2683,11 +2741,13 @@ def _agent_run_offline_mock(
             )
         ]
         if compacted_text:
-            system_parts.append("压缩前会话摘要（本地生成）：\n" + compacted_text)
+            system_parts.append(
+                "压缩前会话摘要（本地生成）：\n" + _scrub_local(compacted_text)
+            )
         auto_summary = ""
         if history_stats.get("truncated") and history_stats.get("used_messages", 0) > 0:
             auto_summary = summarise_omitted_topics(
-                active_history,
+                safe_history,
                 selected_count=int(history_stats["used_messages"]),
             )
             if auto_summary:
@@ -2727,7 +2787,10 @@ def _agent_run_offline_mock(
         model_name = str(
             llm_settings.get("model") or ("MockLLM" if provider == "mock" else "")
         )
-        chat_messages, harness_snap = _qa_chat(model_name, "正在生成回答…", question)
+        safe_question = _scrub_local(question)
+        chat_messages, harness_snap = _qa_chat(
+            model_name, "正在生成回答…", safe_question
+        )
         try:
             answer = llm.chat(chat_messages)
         except LLMError as exc:
@@ -2736,6 +2799,8 @@ def _agent_run_offline_mock(
             raise svc.GuiError(f"回答失败：{exc}") from exc
         desktop_jobs.checkpoint()
         answer = str(answer or "").strip()
+        if question_masker is not None:
+            answer = question_masker.unmask_text(answer)
         if not answer:
             raise svc.GuiError("模型未返回回答内容。")
         qa_meta = {
@@ -2810,10 +2875,11 @@ def _agent_run_offline_mock(
             doc_entries,
             "文档文本中的 Token（如 ⟦T:…⟧ 或 [T:…]）会在展示前于本地还原。",
         )
+        safe_question = _scrub_local(question)
         chat_messages, harness_snap = _qa_chat(
             model_name,
             "正在根据文档回答…",
-            doc_text + "\n\n【用户问题】\n" + question,
+            doc_text + "\n\n【用户问题】\n" + safe_question,
         )
         try:
             answer = llm.chat(chat_messages)
@@ -2823,6 +2889,8 @@ def _agent_run_offline_mock(
             raise svc.GuiError(f"回答失败：{exc}") from exc
         desktop_jobs.checkpoint()
         answer = _restore_document_text_tokens(str(answer or "").strip())
+        if question_masker is not None:
+            answer = question_masker.unmask_text(answer)
         if not answer:
             raise svc.GuiError("模型未返回回答内容。")
         masked_payload: dict[str, Any] | None = None
@@ -2936,10 +3004,10 @@ def _agent_run_offline_mock(
     cfg["llm"]["mode"] = mode
     model_name = str(llm_settings.get("model") or "MockLLM")
     context, history_stats = _conversation_context(
-        active_history,
+        _sanitized_history(),
         limit=int(harness["history_messages"]),
         char_budget=int(harness["history_char_budget"]),
-        compacted_text=compacted_text,
+        compacted_text=_scrub_local(compacted_text) if compacted_text else "",
     )
     context_stats = {
         **history_stats,
@@ -3097,7 +3165,44 @@ def _load_session_token_map(
     return agent_datasets.load_session_tokens(path, key)
 
 
-def _persist_session_tokens(state: DesktopState, opencode_session_id: str) -> None:
+def _masker_tokens(masker: Any) -> dict[str, dict[str, str]]:
+    tokens = getattr(masker, "tokens", None) if masker is not None else None
+    if not isinstance(tokens, dict):
+        return {}
+    return {
+        str(token): {
+            "type": str(info.get("type", "")),
+            "original": str(info.get("original", "")),
+        }
+        for token, info in tokens.items()
+        if isinstance(info, dict) and info.get("original") is not None
+    }
+
+
+def _scrub_agent_text(
+    state: DesktopState,
+    dataset_ids: list[str],
+    text: str,
+    masker: Any = None,
+) -> tuple[str, Any]:
+    """Scrub user/history text locally; without datasets use a fresh Masker."""
+    from mgiaudit import agent_datasets
+    from mgiaudit.masker import Masker
+
+    value = str(text or "")
+    if dataset_ids:
+        return agent_datasets.scrub_text(dataset_ids, value), masker
+    if masker is None:
+        masker = Masker(state.config)
+    return masker.scrub_text(value), masker
+
+
+def _persist_session_tokens(
+    state: DesktopState,
+    opencode_session_id: str,
+    *,
+    extra_tokens: dict[str, dict[str, str]] | None = None,
+) -> None:
     if not opencode_session_id:
         return
     from mgiaudit import agent_datasets
@@ -3105,6 +3210,8 @@ def _persist_session_tokens(state: DesktopState, opencode_session_id: str) -> No
 
     dataset_ids = agent_datasets.dataset_ids_for_session(opencode_session_id)
     tokens = agent_datasets.collect_session_tokens(dataset_ids)
+    if extra_tokens:
+        tokens.update(extra_tokens)
     if not tokens:
         return
     path = desktop_sessions.session_tokens_path(state, opencode_session_id)
@@ -3556,13 +3663,12 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             str,
             list[dict[str, Any]],
             dict[str, dict[str, dict[str, Any]]],
+            dict[str, Any],
         ]
         | None
     ) = None
-    if uploads and (tools_enabled or any(_is_image_attachment(t) for t in uploads)):
-        desktop_jobs.set_stage(
-            "正在准备本地脱敏数据集…" if tools_enabled else "正在准备图片附件…"
-        )
+    if uploads and tools_enabled:
+        desktop_jobs.set_stage("正在准备本地脱敏数据集…")
         desktop_jobs.checkpoint()
     for index, target in enumerate(uploads):
         rel = (
@@ -3570,11 +3676,11 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             if index < len(file_entries)
             else target.name
         )
+        if not tools_enabled:
+            continue
         if _is_image_attachment(target):
             image_attachments.append(_image_data_attachment(target))
             desktop_jobs.checkpoint()
-            continue
-        if not tools_enabled:
             continue
         raw_masking = _attachment_masking_entry(masking_map, rel, target)
         if _is_doc_attachment(target):
@@ -3593,7 +3699,10 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             desktop_jobs.checkpoint()
             continue
         try:
+            from mgiaudit.agent import read_xlsx_bytes_frames
+
             xlsx_bytes, filename = _to_xlsx_for_agent(state, target)
+            frames = read_xlsx_bytes_frames(xlsx_bytes)
         except Exception as exc:  # noqa: BLE001
             raise svc.GuiError(str(exc)) from exc
         selected_infos, selected_states, dataset_cfg = _resolve_attachment_masking(
@@ -3603,6 +3712,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             raw_masking,
             cfg,
             require_explicit=bool(state.web_mode),
+            frames=frames,
         )
         if index < len(file_entries):
             file_entries[index]["masking"] = {
@@ -3615,6 +3725,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
                 filename,
                 selected_infos,
                 selected_states,
+                frames,
             )
         try:
             datasets.append(
@@ -3624,20 +3735,28 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
                     xlsx_bytes=xlsx_bytes,
                     cfg=dataset_cfg,
                     sheet_spec=[str(info["sheet"]) for info in selected_infos],
+                    frames=frames,
                 )
             )
         except Exception as exc:  # noqa: BLE001
             raise svc.GuiError(f"本地脱敏数据集准备失败：{exc}") from exc
         desktop_jobs.checkpoint()
     dataset_ids = [str(dataset["id"]) for dataset in datasets]
-    _persist_session_tokens(state, oc_sid)
     if session.get("turns") and oc_sid:
         try:
             history = list(_build_session_detail(state, session).get("messages") or [])
         except Exception:  # noqa: BLE001 - fall back to legacy local history
             pass
 
-    safe_question = agent_datasets.scrub_text(dataset_ids, question)
+    safe_question, question_masker = _scrub_agent_text(state, dataset_ids, question)
+    history_summary = ""
+    if not reused_oc and history:
+        summary = compact_session_summary(history, max_items=8, max_chars=1200)
+        if summary.get("text"):
+            history_summary, question_masker = _scrub_agent_text(
+                state, dataset_ids, str(summary["text"]), question_masker
+            )
+    _persist_session_tokens(state, oc_sid, extra_tokens=_masker_tokens(question_masker))
     harness_prompt = build_agent_harness_prompt(
         harness,
         has_files=bool(datasets or doc_attachments or image_attachments),
@@ -3651,11 +3770,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             "也不要声称读取了附件或工作区内容；只能基于已有对话作答。"
         )
         if uploads:
-            names = "、".join(
-                item["name"]
-                for index, item in enumerate(file_entries)
-                if index >= len(uploads) or not _is_image_attachment(uploads[index])
-            )
+            names = "、".join(item["name"] for item in file_entries)
             if names:
                 prompt_parts.append(
                     f"【本次附件】{names}；由于工具调用已关闭，无法读取其内容。"
@@ -3685,10 +3800,8 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             f"【本次图片附件】{names}\n图片已随消息提供，请直接查看图片内容回答；"
             "不要声称需要读取宿主文件路径。"
         )
-    if not reused_oc and history:
-        summary = compact_session_summary(history, max_items=8, max_chars=1200)
-        if summary.get("text"):
-            prompt_parts.append("【历史会话主题（本地摘要）】\n" + str(summary["text"]))
+    if history_summary:
+        prompt_parts.append("【历史会话主题（本地摘要）】\n" + history_summary)
     prompt_parts.append("【用户问题】\n" + safe_question)
     prompt_text = "\n\n".join(prompt_parts)
 
@@ -3751,6 +3864,8 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     )
 
     answer = agent_datasets.restore_text(dataset_ids, str(turn.get("answer") or ""))
+    if question_masker is not None:
+        answer = question_masker.unmask_text(answer)
     persistent_map: dict[str, str] | None = None
     if "⟦T:" in answer or "[T:" in answer:
         persistent_map = svc.persistent_token_map()
@@ -3788,6 +3903,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             filename,
             first_infos,
             first_states,
+            first_frames,
         ) = first_xlsx
         masked_artifact = svc.generate_masked_workbook(
             xlsx_bytes,
@@ -3796,6 +3912,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             first_infos,
             first_states,
             svc.default_output_name(filename),
+            frames=first_frames,
         )
         masked_name, masked_rel = _write_output(
             state, masked_artifact.output_name, masked_artifact.content
@@ -4362,7 +4479,19 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             expected and provided and secrets.compare_digest(expected, provided)
         )
 
+    def _host_allowed(self) -> bool:
+        state = self.server.desktop_state
+        return desktop_web.host_allowed(
+            self.headers.get("Host", ""),
+            web_mode=bool(state.web_mode),
+            public_origin=str(os.environ.get("MGIAUDIT_WEB_PUBLIC_ORIGIN", "") or ""),
+            allowed_hosts=os.environ.get("MGIAUDIT_WEB_ALLOWED_HOSTS", ""),
+        )
+
     def _reject_cross_origin(self) -> bool:
+        if not self._host_allowed():
+            self._error(403, "请求来源主机未授权。")
+            return True
         # Native desktop/API clients send no Origin; WPS add-in pages are
         # file:// origins and carry the per-run token; browser pages must be
         # same-origin (or the configured public origin).
@@ -4483,6 +4612,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
 
     # -- OPTIONS / GET / PUT / POST --------------------------------------
     def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._host_allowed():
+            self._error(403, "请求来源主机未授权。")
+            return
         origin = self.headers.get("Origin", "").strip()
         if not origin:
             self.send_response(204)
@@ -4541,7 +4673,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 self._json(
                     200,
                     {
-                        "auth_required": bool(web_auth.enabled),
+                        "auth_required": bool(
+                            getattr(web_auth, "required", False) or web_auth.enabled
+                        ),
                         "authenticated": bool(web_auth.authenticated(self.headers)),
                         "web_mode": bool(state.web_mode),
                     },
@@ -4809,7 +4943,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             web_auth = state.web_auth
             if path == "/api/auth/login":
                 payload = self._read_json()
-                if web_auth is None or not web_auth.enabled:
+                if web_auth is None or web_auth.disabled:
                     self._json(
                         200,
                         {"ok": True, "auth_required": False, "authenticated": True},

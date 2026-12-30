@@ -344,12 +344,20 @@ async function dispatch(method, params = {}) {
     case "fetch_messages": {
       const oc = requireHost();
       const limit = Math.max(1, Math.min(1000, Number(params.limit) || 200));
-      const result = await oc.message.list({
-        sessionID: String(params.session_id || ""),
-        limit,
-        order: "asc",
-      });
-      return { data: Array.isArray(result?.data) ? result.data : [] };
+      const cursor =
+        typeof params.cursor === "string" && params.cursor ? params.cursor : null;
+      const query = cursor
+        ? { sessionID: String(params.session_id || ""), limit, cursor }
+        : {
+            sessionID: String(params.session_id || ""),
+            limit,
+            order: "asc",
+          };
+      const result = await oc.message.list(query);
+      return {
+        data: Array.isArray(result?.data) ? result.data : [],
+        cursor: result?.cursor?.next || null,
+      };
     }
     case "session_usage": {
       const oc = requireHost();

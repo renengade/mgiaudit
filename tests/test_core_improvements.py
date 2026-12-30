@@ -350,3 +350,110 @@ def test_passport_email_vehicle_wxid_also_delegate_to_pii_pass() -> None:
     assert "E12345678" not in remark
     assert token in remark
     assert token not in m._known_map  # 由 PII 单遍处理，缩小大正则
+
+
+def test_analyze_rejects_output_path_equal_to_source(tmp_path) -> None:
+    from mgiaudit.agent import analyze
+
+    source = tmp_path / "input.xlsx"
+    source.write_bytes(b"original workbook bytes")
+    with pytest.raises(ValueError, match="输入文件"):
+        analyze(
+            source,
+            "q",
+            {},
+            dry_run=True,
+            out_path=source,
+            vault_path=tmp_path / "vault.enc",
+            key_path=tmp_path / "master.key",
+        )
+    with pytest.raises(ValueError, match="输入文件"):
+        analyze(
+            source,
+            "q",
+            {},
+            dry_run=True,
+            out_path=tmp_path / "report.xlsx",
+            vault_path=source,
+            key_path=tmp_path / "master.key",
+        )
+    assert source.read_bytes() == b"original workbook bytes"
+
+
+def test_executor_auto_fails_closed_without_bubblewrap(monkeypatch) -> None:
+    import os
+
+    from mgiaudit import executor
+
+    if os.name != "posix":
+        pytest.skip("Linux-only bubblewrap check")
+    monkeypatch.setattr(executor, "_bwrap_command", lambda *args, **kwargs: None)
+    with pytest.raises(executor.CodeRejected, match="bubblewrap"):
+        executor.run_code(
+            "result = 1",
+            pd.DataFrame({"a": [1]}),
+            {},
+            {},
+            sandbox="auto",
+        )
+
+
+def test_xls_mask_removes_temporary_converted_file(tmp_path, monkeypatch) -> None:
+    from mgiaudit import main as main_mod
+
+    source = tmp_path / "legacy.xls"
+    source.write_bytes(b"fake xls bytes")
+    captured = []
+
+    monkeypatch.setattr(main_mod, "convert_xls_to_xlsx", lambda data: b"fake xlsx")
+    monkeypatch.setattr(
+        main_mod,
+        "_run_mask",
+        lambda path, cfg, states, args: captured.append(path) or 0,
+    )
+    rc = main_mod.main([str(source), "--mode", "mask", "--config", "config.yaml"])
+    assert rc == 0
+    assert captured and captured[0].name.startswith("mgiaudit-xls-")
+    assert not captured[0].exists()
+
+
+def test_save_vault_concurrent_writes_stay_valid(tmp_path) -> None:
+    import threading
+
+    from mgiaudit.masker import load_vault, save_vault
+
+    path = tmp_path / "vault.enc"
+    key = b"k" * 32
+    start = threading.Barrier(2)
+    errors = []
+
+    def writer(index: int) -> None:
+        try:
+            start.wait(timeout=5)
+            for _ in range(20):
+                save_vault({"writer": index}, path, key)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not errors
+    assert load_vault(path, key)["writer"] in {0, 1}
+
+
+def test_scrub_agent_text_masks_without_dataset() -> None:
+    from mgiaudit.desktop import app as desktop_app
+
+    state = desktop_app.DesktopState(config={"masking": {}})
+    cleaned, masker = desktop_app._scrub_agent_text(
+        state, [], "请联系 13800138000 或 test@example.com"
+    )
+    assert "13800138000" not in cleaned
+    assert "test@example.com" not in cleaned
+    assert masker is not None
+    restored = masker.unmask_text(cleaned)
+    assert "13800138000" in restored
+    assert "test@example.com" in restored

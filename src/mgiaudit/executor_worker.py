@@ -2,7 +2,7 @@
 
 It is started by :mod:`executor` and receives exactly one pickle payload on
 stdin.  The payload contains the dataframe, business parameters, rule functions
-and the generated code.  Only a framed pickle response is written to stdout;
+and the generated code.  Only a framed JSON response is written to stdout;
 anything the generated code prints is captured into the response logs.
 
 This file intentionally imports only the standard library plus pandas/numpy so
@@ -11,12 +11,14 @@ it can run with ``python -I`` from a read-only mount.
 
 from __future__ import annotations
 
+import base64
 import builtins
 import json
 import math
 import os
 import pickle
 import re
+
 try:
     import resource
 except ImportError:  # Windows
@@ -26,13 +28,13 @@ import sys
 import tempfile
 import traceback
 import types
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-RESULT_MAGIC = b"DMKRES1\n"
+RESULT_MAGIC = b"DMKRES2\n"
 ALLOWED_IMPORTS = {"pandas", "numpy", "math", "json", "datetime", "statistics", "re"}
 
 _SAFE_BUILTIN_NAMES = [
@@ -153,23 +155,89 @@ def _coerce_result(result: Any) -> Any:
     return str(result)
 
 
+def _encode_value(value: Any) -> Any:
+    if value is None or value is pd.NA or value is pd.NaT:
+        return None
+    if isinstance(value, pd.DataFrame):
+        return {
+            "__type__": "dataframe",
+            "columns": [_encode_value(col) for col in value.columns],
+            "dtypes": [str(dtype) for dtype in value.dtypes],
+            "data": [
+                [_encode_value(cell) for cell in row]
+                for row in value.itertuples(index=False, name=None)
+            ],
+        }
+    if isinstance(value, pd.Series):
+        return {
+            "__type__": "series",
+            "name": _encode_value(value.name),
+            "dtype": str(value.dtype),
+            "data": [_encode_value(cell) for cell in value.tolist()],
+        }
+    if isinstance(value, pd.Timestamp):
+        return {"__type__": "datetime", "value": value.isoformat()}
+    if isinstance(value, datetime):
+        return {"__type__": "datetime", "value": value.isoformat()}
+    if isinstance(value, date):
+        return {"__type__": "date", "value": value.isoformat()}
+    if isinstance(value, np.generic):
+        return _encode_value(value.item())
+    if isinstance(value, np.ndarray):
+        return {
+            "__type__": "ndarray",
+            "dtype": str(value.dtype),
+            "data": _encode_value(value.tolist()),
+        }
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if math.isnan(value):
+            return {"__type__": "float", "value": "nan"}
+        if math.isinf(value):
+            return {"__type__": "float", "value": "inf" if value > 0 else "-inf"}
+        return value
+    if isinstance(value, str):
+        return value
+    if isinstance(value, bytes):
+        return {"__type__": "bytes", "value": base64.b64encode(value).decode("ascii")}
+    if isinstance(value, (list, tuple)):
+        return {
+            "__type__": "tuple" if isinstance(value, tuple) else "list",
+            "items": [_encode_value(item) for item in value],
+        }
+    if isinstance(value, dict):
+        return {
+            "__type__": "dict",
+            "items": [
+                [_encode_value(key), _encode_value(item)] for key, item in value.items()
+            ],
+        }
+    return str(value)
+
+
 def _emit(response: dict[str, Any], stream: int) -> None:
     try:
-        blob = pickle.dumps(response, protocol=5)
-    except Exception:  # noqa: BLE001 - result may not be picklable
-        response = {
+        payload = _encode_value(response)
+        blob = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except Exception:  # noqa: BLE001 - result may not be serialisable
+        fallback = {
             "ok": response.get("ok", False),
             "error": response.get("error", "结果无法序列化"),
             "result": str(response.get("result")),
             "logs": response.get("logs", ""),
         }
-        blob = pickle.dumps(response, protocol=5)
+        blob = json.dumps(_encode_value(fallback), ensure_ascii=False).encode("utf-8")
     os.write(stream, RESULT_MAGIC + blob)
 
 
 def main() -> int:
     real_stdout = os.dup(1)
-    # Anything that somehow writes to stdout must not corrupt the pickle frame.
+    # Anything that somehow writes to stdout must not corrupt the result frame.
     os.dup2(2, 1)
     scratch = (
         os.environ.get("TMPDIR")

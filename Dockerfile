@@ -36,7 +36,9 @@ RUN if [ "$INSTALL_OCR" = "true" ]; then \
     else \
         pip install --no-cache-dir -e .; \
     fi \
-    && useradd --system --uid 10001 --create-home --home-dir /home/mgiaudit mgiaudit \
+    && groupadd --gid 10001 mgiaudit \
+    && useradd --system --uid 10001 --gid 10001 --create-home --home-dir /home/mgiaudit mgiaudit \
+    && useradd --system --uid 10002 --gid 10001 --no-create-home --shell /usr/sbin/nologin sandboxworker \
     && mkdir -p /data /workspace /sandbox/jobs /sandbox/workspaces \
     && chown -R mgiaudit:mgiaudit /data /workspace /sandbox /home/mgiaudit
 
@@ -46,6 +48,10 @@ ENV MGIAUDIT_WEB_MODE=1 \
     MGIAUDIT_SANDBOX_MODE=runner \
     MGIAUDIT_SANDBOX_JOBS=/sandbox/jobs \
     MGIAUDIT_SANDBOX_WORKSPACE_DIR=/sandbox/workspaces \
+    MGIAUDIT_SANDBOX_APP_UID=10001 \
+    MGIAUDIT_SANDBOX_APP_GID=10001 \
+    MGIAUDIT_SANDBOX_WORKER_UID=10002 \
+    MGIAUDIT_SANDBOX_WORKER_GID=10001 \
     MGIAUDIT_NODE_BIN=/usr/local/bin/node \
     PYTHONPATH=/app/src \
     MPLCONFIGDIR=/tmp/matplotlib

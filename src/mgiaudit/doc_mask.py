@@ -28,6 +28,8 @@ from typing import Any
 
 import numpy as np
 
+from mgiaudit.utils import checkpoint
+
 MASK_CHAR = "▇"
 
 # Word / Excel 中使用的 Token 形式（与 masker.TOKEN_RE 保持一致）。
@@ -412,9 +414,7 @@ _SEAL_BLOCK = 2
 _SEAL_KEYWORDS = ("盖章", "签章", "印章", "合同专用章", "公章", "专用章")
 
 
-def _render_color_masks(
-    page: Any, dpi: int
-) -> tuple[np.ndarray, np.ndarray] | None:
+def _render_color_masks(page: Any, dpi: int) -> tuple[np.ndarray, np.ndarray] | None:
     """Return ``(ink_mask, red_mask)`` for the rendered PDF page.
 
     ``dark`` catches black/gray/scanned seals; ``red``/``blue`` catch colored
@@ -461,10 +461,6 @@ def _page_may_contain_seal(page: Any, raw_text: str) -> bool:
     except Exception:  # noqa: BLE001
         return True
     return False
-
-
-def _page_may_contain_red_seal(page: Any, raw_text: str) -> bool:
-    return _page_may_contain_seal(page, raw_text)
 
 
 def _edge_red_strips(red: np.ndarray, page_rect: Any) -> list[Any]:
@@ -559,9 +555,9 @@ def _seal_boxes_from_mask(
     gh, gw = height // block, width // block
     if gh <= 0 or gw <= 0:
         return []
-    grid = mask[: gh * block, : gw * block].reshape(
-        gh, block, gw, block
-    ).any(axis=(1, 3))
+    grid = (
+        mask[: gh * block, : gw * block].reshape(gh, block, gw, block).any(axis=(1, 3))
+    )
     seen = np.zeros_like(grid, dtype=bool)
     components: list[tuple[int, int, int, int, int, list[tuple[int, int]]]] = []
     for y0, x0 in zip(*np.nonzero(grid)):
@@ -654,16 +650,16 @@ def _seal_boxes_from_mask(
 
 
 def _detect_seals(page: Any) -> list[Any]:
-    """Return PDF-point rectangles around red/black/blue/scanned seals on a page."""
+    """Return PDF-point rectangles around red seals on a page."""
     import pymupdf
 
     masks = _render_color_masks(page, _AUTO_SEAL_DPI)
     if masks is None:
         return []
-    ink, red = masks
+    _ink, red = masks
     zoom = _AUTO_SEAL_DPI / 72.0
     seals: list[Any] = []
-    for x0, y0, x1, y1 in _seal_boxes_from_mask(ink, zoom):
+    for x0, y0, x1, y1 in _seal_boxes_from_mask(red, zoom):
         rect = pymupdf.Rect(x0, y0, x1, y1) & page.rect
         if not rect.is_empty:
             seals.append(rect)
@@ -672,10 +668,6 @@ def _detect_seals(page: Any) -> list[Any]:
             seals.append(strip)
     seals.sort(key=lambda r: (round(r.y0, 1), round(r.x0, 1)))
     return seals
-
-
-def _detect_red_seals(page: Any) -> list[Any]:
-    return _detect_seals(page)
 
 
 def _manual_seal_rects(seal_boxes: Any) -> dict[int, list[Any]]:
@@ -724,10 +716,6 @@ def _seal_mask_pixels(mask: np.ndarray | None, rects: list[Any]) -> int:
         if x1 > x0 and y1 > y0:
             total += int(mask[y0:y1, x0:x1].sum())
     return total
-
-
-def _seal_red_pixels(page: Any, rects: list[Any]) -> int:
-    return _seal_mask_pixels(_render_red_mask(page, 72), rects)
 
 
 def _seal_ink_pixels(page: Any, rects: list[Any]) -> int:
@@ -990,6 +978,7 @@ def mask_pdf(
                 if not rect.intersects(page_rect):
                     raise ValueError(f"手动印章区域超出第 {page_no} 页页面范围。")
         for page_idx, page in enumerate(doc, 1):
+            checkpoint()
             placed: list[Any] = []
             grid = _RectGrid()
             draws: list[tuple[Any, str]] = []
@@ -1162,6 +1151,7 @@ def restore_pdf(data: bytes, mapping: dict[str, str]) -> dict[str, Any]:
     replaced = 0
     try:
         for page in doc:
+            checkpoint()
             placed: list[Any] = []
             grid = _RectGrid()
             draws: list[tuple[Any, str]] = []

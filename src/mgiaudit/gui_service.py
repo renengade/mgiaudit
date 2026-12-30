@@ -513,10 +513,6 @@ def kind_short_label(kind: str) -> str:
     return GUI_SHORT_KIND_LABELS.get(kind, kind)
 
 
-def kind_help(kind: str) -> str:
-    return GUI_KIND_HELP.get(kind, "")
-
-
 def policy_label(kind: str) -> str:
     """Short human-readable policy label (Token types are not distinguished)."""
     if kind == "token":
@@ -849,6 +845,8 @@ def inspect_workbook(
     cfg: dict[str, Any],
     sheets: Any = None,
     include_samples: bool = True,
+    *,
+    frames: dict[str, pd.DataFrame] | None = None,
 ) -> list[dict[str, Any]]:
     """Read workbook headers and suggested policies.
 
@@ -859,13 +857,22 @@ def inspect_workbook(
     """
     validate_source_filename(filename)
     try:
-        with _staged_source(data) as src:
+        if frames is not None:
             infos = inspect_headers(
-                src,
+                Path(filename),
                 cfg,
                 sheets if sheets is not None else "all",
                 include_samples=include_samples,
+                frames=frames,
             )
+        else:
+            with _staged_source(data) as src:
+                infos = inspect_headers(
+                    src,
+                    cfg,
+                    sheets if sheets is not None else "all",
+                    include_samples=include_samples,
+                )
     except GuiError:
         raise
     except Exception as exc:
@@ -1154,6 +1161,8 @@ def generate_masked_workbook(
     selected_infos: list[dict[str, Any]],
     states: dict[str, dict[str, dict]],
     output_name: str,
+    *,
+    frames: dict[str, pd.DataFrame] | None = None,
 ) -> MaskArtifact:
     """Run masking once and return both the workbook bytes and its preview.
 
@@ -1205,6 +1214,7 @@ def generate_masked_workbook(
                     sheets=sheet_spec,
                     vault_path=vault_path,
                     key_path=key_path,
+                    frames=frames,
                 )
                 content = out_file.read_bytes()
         if desktop_jobs is not None:
@@ -1276,6 +1286,8 @@ def generate_masked_workbook(
         raise
     except Exception as exc:
         shutil.rmtree(run_path, ignore_errors=True)
+        if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
+            raise
         raise GuiError(f"生成脱敏文件失败：{exc}") from exc
 
     artifact = MaskArtifact(
@@ -1358,6 +1370,7 @@ def generate_masked_document(
 
     ocr_result: dict[str, Any] | None = None
     ocr_used = False
+    desktop_jobs = None
     missing_pages = (
         doc_ocr.pdf_pages_requiring_ocr(data) if kind == "pdf" and clean_fields else []
     )
@@ -1383,6 +1396,8 @@ def generate_masked_document(
             if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
                 raise
             raise GuiError(f"PDF 自动 OCR 失败：{exc}") from exc
+    if desktop_jobs is not None:
+        desktop_jobs.checkpoint()
 
     run_id = _new_run_id()
     run_path = runs_dir() / run_id
@@ -1407,6 +1422,8 @@ def generate_masked_document(
                 seal_boxes=seal_boxes,
             )
         except RuntimeError as exc:
+            if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
+                raise
             raise GuiError(str(exc)) from exc
         field_total = int(result["total"])
         seals_removed = int(result.get("seals_removed") or 0)
@@ -1472,6 +1489,8 @@ def generate_masked_document(
         raise
     except Exception as exc:
         shutil.rmtree(run_path, ignore_errors=True)
+        if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
+            raise
         raise GuiError(f"生成脱敏文档失败：{exc}") from exc
 
     artifact = DocumentArtifact(
@@ -2118,6 +2137,9 @@ def restore_processed_workbook(
     ambiguous_columns: list[str] = []
     try:
         for ws in wb.worksheets:
+            from mgiaudit.utils import checkpoint
+
+            checkpoint()
             sheet_changed = False
 
             # 1) Token replacement anywhere in the sheet (including text cells).
@@ -2186,6 +2208,12 @@ def restore_processed_workbook(
         wb.save(buffer)
         content = buffer.getvalue()
     except Exception as exc:
+        try:
+            from mgiaudit.desktop import jobs as desktop_jobs
+        except Exception:  # noqa: BLE001
+            desktop_jobs = None
+        if desktop_jobs is not None and isinstance(exc, desktop_jobs.JobCancelled):
+            raise
         raise GuiError(f"还原处理后表格失败：{exc}") from exc
     finally:
         wb.close()

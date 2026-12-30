@@ -107,3 +107,23 @@ def test_runner_client_reports_timeout(tmp_path, monkeypatch):
     # No runner process: submission must fail closed instead of hanging forever.
     with pytest.raises(TimeoutError):
         sandbox_client.submit("code", b"x", timeout=1, wait_grace=1)
+
+
+def test_sandbox_job_transport_is_json_not_pickle(tmp_path, monkeypatch):
+    import pickle
+
+    from mgiaudit import sandbox_proto
+
+    raw = sandbox_proto.dumps({"ok": True, "out": b"hello"})
+    assert raw.startswith(b"{")
+    assert sandbox_proto.loads(raw) == {"ok": True, "out": b"hello"}
+
+    jobs = tmp_path / "jobs"
+    (jobs / "responses").mkdir(parents=True)
+    monkeypatch.setenv("MGIAUDIT_SANDBOX_JOBS", str(jobs))
+    monkeypatch.setattr(sandbox_client.secrets, "token_hex", lambda n=24: "abc123")
+    (jobs / "responses" / "abc123.res").write_bytes(
+        pickle.dumps({"ok": True, "stdout": "forged"})
+    )
+    with pytest.raises(sandbox_client.SandboxRunnerError):
+        sandbox_client.submit("bash", {"command": "echo hi"}, timeout=1, wait_grace=1)

@@ -9,6 +9,15 @@ from typing import Any
 import pandas as pd
 
 
+def checkpoint() -> None:
+    """Let the desktop job runner pause/cancel long local work when present."""
+    try:
+        from mgiaudit.desktop import jobs as desktop_jobs
+    except Exception:  # noqa: BLE001 - CLI/tests do not need the desktop jobs layer
+        return
+    desktop_jobs.checkpoint()
+
+
 def is_text_series(s: pd.Series) -> bool:
     if pd.api.types.is_numeric_dtype(s):
         return False

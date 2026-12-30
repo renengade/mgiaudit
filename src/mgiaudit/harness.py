@@ -164,10 +164,6 @@ RULE_PRECEDENCE = (
 QA_ANALYSIS_PLACEHOLDER = "（此前已根据输入文件回答过问题。）"
 
 
-def _valid(value: str, allowed: tuple[str, ...]) -> bool:
-    return value in allowed
-
-
 def _norm_tool_policy(raw: Any, base: dict[str, str] | None = None) -> dict[str, str]:
     out = dict(DEFAULT_TOOL_POLICY if base is None else base)
     if isinstance(raw, dict):
@@ -327,17 +323,6 @@ def normalise_harness_override(raw: Any) -> dict[str, Any]:
     if tool_patch:
         updates["tool_policy"] = tool_patch
     return updates
-
-
-def apply_harness_patch(base: Any, patch: Any) -> dict[str, Any]:
-    """Apply a validated partial override over a normalized harness."""
-    out = normalise_harness(base)
-    updates, tool_patch = _validated_patch(patch)
-    for key, value in updates.items():
-        out[key] = value
-    if tool_patch:
-        out["tool_policy"] = _norm_tool_policy({**out["tool_policy"], **tool_patch})
-    return normalise_harness(out)
 
 
 def overridden_fields(harness: dict[str, Any]) -> list[str]:

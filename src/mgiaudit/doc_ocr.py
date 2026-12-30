@@ -70,13 +70,6 @@ def ocr_available() -> bool:
     return ocr_python_path() is not None and WORKER_SCRIPT.is_file()
 
 
-def setup_command() -> str:
-    return (
-        f"cd {PROJECT_ROOT} && uv venv --python 3.12 .ocr-venv && "
-        "uv pip install --python .ocr-venv/bin/python rapidocr onnxruntime"
-    )
-
-
 def _ocr_dpi() -> int:
     raw = os.environ.get("MGIAUDIT_OCR_DPI", str(DEFAULT_DPI))
     try:
@@ -630,46 +623,6 @@ def ocr_pdf_cached(data: bytes) -> dict[str, Any]:
 
 def clear_cache() -> None:
     _OCR_CACHE.clear()
-
-
-def ocr_pdf_json(data: bytes) -> str:
-    """Debug helper: run OCR and return JSON text."""
-    return json.dumps(ocr_pdf_cached(data), ensure_ascii=False, indent=2)
-
-
-def build_pdf_info(result: dict[str, Any]) -> dict[str, Any]:
-    """Convert an OCR result into the same info shape as ``inspect_pdf``."""
-    from mgiaudit.doc_mask import _auto_candidates
-
-    segments: list[dict[str, Any]] = []
-    page_texts: list[str] = []
-    for page in result.get("pages") or []:
-        text = "\n".join(
-            str(line.get("text") or "")
-            for line in page.get("lines") or []
-            if str(line.get("text") or "").strip()
-        )
-        page_texts.append(text)
-        if text.strip():
-            segments.append(
-                {
-                    "kind": "page",
-                    "label": f"第 {int(page['page'])} 页（OCR）",
-                    "text": text[:600],
-                }
-            )
-    full_text = "\n".join(page_texts)
-    applied = bool(full_text.strip())
-    return {
-        "file_type": "pdf",
-        "segments": segments,
-        "segment_count": len(segments),
-        "text": full_text,
-        "candidates": _auto_candidates(full_text),
-        "ocr_applied": applied,
-        "ocr_engine": str(result.get("engine") or OCR_ENGINE_LABEL),
-        "ocr_pages": len(result.get("pages") or []),
-    }
 
 
 def merge_pdf_info(

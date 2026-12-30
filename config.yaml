@@ -151,8 +151,8 @@ execution:
   # 代码执行沙箱：
   #   auto  —— Windows 原生强制使用 AppContainer + Job Object（无网络能力、
   #            仅临时目录可写；不可用时拒绝执行，绝不回退宿主）；
-  #            Linux/WSL 优先 bubblewrap（无网络、隐藏项目目录/密钥、
-  #            只读根文件系统），不可用时回退带资源限制的子进程；
+  #            Linux/WSL 使用 bubblewrap（无网络、隐藏项目目录/密钥、
+  #            只读根文件系统），不可用时拒绝执行；
   #   bwrap —— 强制要求 bubblewrap（仅 Linux/WSL；生产推荐）；
   #   appcontainer —— 强制 Windows AppContainer（仅 Windows 原生）；
   #   runner —— 交由独立容器 sandbox（Web/Docker 部署，通过 MGIAUDIT_SANDBOX_JOBS

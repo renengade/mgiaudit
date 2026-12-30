@@ -9,6 +9,7 @@ cloud model.
 from __future__ import annotations
 
 import io
+import os
 import re
 import secrets
 import threading
@@ -34,6 +35,46 @@ from mgiaudit.utils import df_to_markdown
 _STORE: dict[str, dict[str, Any]] = {}
 _LOCK = threading.RLock()
 _SEQ = 0
+_TOTAL_BYTES = 0
+_DEFAULT_MAX_STORE_BYTES = 512 * 1024 * 1024
+
+
+def _max_store_bytes() -> int:
+    raw = os.environ.get("MGIAUDIT_AGENT_DATASET_MAX_BYTES", "").strip()
+    try:
+        value = int(raw) if raw else _DEFAULT_MAX_STORE_BYTES
+    except ValueError:
+        value = _DEFAULT_MAX_STORE_BYTES
+    return max(1, value)
+
+
+def _frame_bytes(frame: Any) -> int:
+    try:
+        if isinstance(frame, pd.DataFrame):
+            return int(frame.memory_usage(deep=True).sum())
+        if isinstance(frame, pd.Series):
+            return int(frame.memory_usage(deep=True))
+    except Exception:  # noqa: BLE001 - best effort accounting
+        return 0
+    return 0
+
+
+def _dataset_bytes(dataset: dict[str, Any]) -> int:
+    total = 0
+    for state in (dataset.get("sheets") or {}).values():
+        for key in ("preview", "exec_df", "original"):
+            total += _frame_bytes(state.get(key))
+        tokens = getattr(state.get("masker"), "tokens", None)
+        if isinstance(tokens, dict):
+            total += sum(len(str(k)) + len(str(v)) for k, v in tokens.items())
+    return max(total, 1)
+
+
+def _drop_dataset_locked(dataset_id: str) -> None:
+    global _TOTAL_BYTES
+    dataset = _STORE.pop(dataset_id, None)
+    if dataset is not None:
+        _TOTAL_BYTES = max(0, _TOTAL_BYTES - int(dataset.get("size_bytes") or 0))
 
 
 def _cell(value: Any) -> Any:
@@ -115,11 +156,12 @@ def prepare_dataset(
     xlsx_bytes: bytes,
     cfg: dict[str, Any],
     sheet_spec: Any = None,
+    frames: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Any]:
     """Read a workbook and build per-sheet masked frames + vault rules."""
-    book = pd.ExcelFile(io.BytesIO(xlsx_bytes))
+    book = None if frames is not None else pd.ExcelFile(io.BytesIO(xlsx_bytes))
     try:
-        names = list(book.sheet_names)
+        names = list(frames) if frames is not None else list(book.sheet_names)
         if sheet_spec not in (None, "", "all", "*"):
             if isinstance(sheet_spec, str):
                 requested = [
@@ -141,7 +183,11 @@ def prepare_dataset(
         shared_registry: dict[str, dict[str, Any]] = {}
         sheets: dict[str, dict[str, Any]] = {}
         for name in names:
-            df = pd.read_excel(book, sheet_name=name)
+            df = (
+                frames[name]
+                if frames is not None
+                else pd.read_excel(book, sheet_name=name)
+            )
             if not isinstance(df, pd.DataFrame) or df.empty:
                 continue
             if share_tokens:
@@ -168,7 +214,8 @@ def prepare_dataset(
         if not sheets:
             raise ValueError("工作簿中没有可分析的非空工作表。")
     finally:
-        book.close()
+        if book is not None:
+            book.close()
 
     execution_cfg = cfg.get("execution", {}) or {}
     report_cfg = cfg.get("report", {}) or {}
@@ -207,13 +254,29 @@ def prepare_dataset(
         "max_result_rows": int(execution_cfg.get("max_result_rows", 200000)),
         "max_result_cols": int(execution_cfg.get("max_result_cols", 200)),
     }
+    global _TOTAL_BYTES
+    size = _dataset_bytes(dataset)
+    dataset["size_bytes"] = size
+    dataset["created_at"] = time.time()
+    dataset["last_used"] = dataset["created_at"]
     with _LOCK:
+        limit = _max_store_bytes()
+        while _STORE and _TOTAL_BYTES + size > limit:
+            oldest_id = min(
+                _STORE,
+                key=lambda did: float(_STORE[did].get("last_used") or 0.0),
+            )
+            _drop_dataset_locked(oldest_id)
         _STORE[dataset_id] = dataset
+        _TOTAL_BYTES += size
     return dataset
 
 
 def _find(dataset_id: str, session_id: str | None = None) -> dict[str, Any]:
-    dataset = _STORE.get(str(dataset_id or "").strip())
+    with _LOCK:
+        dataset = _STORE.get(str(dataset_id or "").strip())
+        if dataset is not None:
+            dataset["last_used"] = time.time()
     if dataset is None:
         raise ValueError(f"找不到数据集 `{dataset_id}`。")
     if session_id and dataset.get("session_id") and session_id != dataset["session_id"]:
@@ -462,7 +525,13 @@ def collect_session_tokens(dataset_ids: list[str]) -> dict[str, Any]:
         for state in dataset["sheets"].values():
             masker = state["masker"]
             for token, info in getattr(masker, "tokens", {}).items():
-                tokens.setdefault(token, {"type": info.get("type", ""), "original": info.get("original", "")})
+                tokens.setdefault(
+                    token,
+                    {
+                        "type": info.get("type", ""),
+                        "original": info.get("original", ""),
+                    },
+                )
     return tokens
 
 
@@ -558,19 +627,6 @@ def build_analysis_payload(
     }
 
 
-def has_results(dataset_ids: list[str]) -> bool:
-    with _LOCK:
-        for did in dataset_ids:
-            dataset = _STORE.get(did)
-            if not dataset:
-                continue
-            if any(
-                state.get("result") is not None for state in dataset["sheets"].values()
-            ):
-                return True
-    return False
-
-
 def clear_session(session_id: str | None = None) -> None:
     if not session_id:
         return
@@ -580,4 +636,4 @@ def clear_session(session_id: str | None = None) -> None:
             for did, dataset in _STORE.items()
             if dataset.get("session_id") == session_id
         ]:
-            _STORE.pop(did, None)
+            _drop_dataset_locked(did)

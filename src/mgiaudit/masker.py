@@ -417,8 +417,8 @@ def save_vault(vault: dict, path: str | Path, key: bytes) -> None:
     blob = VAULT_MAGIC + nonce + ciphertext
     # Atomic write, owner-only permissions: a crash must not leave a partial
     # vault, and other local users must not be able to read/copy it.
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(blob)

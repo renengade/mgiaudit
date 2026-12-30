@@ -13,6 +13,7 @@ services:
       MGIAUDIT_WEB_PASSWORD: ${MGIAUDIT_WEB_PASSWORD:-}
       MGIAUDIT_WEB_TOKEN: ${MGIAUDIT_WEB_TOKEN:-}
       MGIAUDIT_WEB_PUBLIC_ORIGIN: ${MGIAUDIT_WEB_PUBLIC_ORIGIN:-}
+      MGIAUDIT_WEB_ALLOWED_HOSTS: ${MGIAUDIT_WEB_ALLOWED_HOSTS:-}
       MGIAUDIT_WEB_COOKIE_SECURE: ${MGIAUDIT_WEB_COOKIE_SECURE:-}
       MGIAUDIT_SANDBOX_MODE: runner
       MGIAUDIT_SANDBOX_JOBS: /sandbox/jobs
@@ -45,6 +46,10 @@ services:
     environment:
       MGIAUDIT_SANDBOX_JOBS: /sandbox/jobs
       MGIAUDIT_SANDBOX_WORKSPACE_DIR: /sandbox/workspaces
+      MGIAUDIT_SANDBOX_APP_UID: "10001"
+      MGIAUDIT_SANDBOX_APP_GID: "10001"
+      MGIAUDIT_SANDBOX_WORKER_UID: "10002"
+      MGIAUDIT_SANDBOX_WORKER_GID: "10001"
     volumes:
       - sandbox-jobs:/sandbox/jobs
       - sandbox-workspaces:/sandbox/workspaces
@@ -52,11 +57,17 @@ services:
     read_only: true
     tmpfs:
       - /tmp
-    user: "10001:10001"
+    user: "0:0"
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     mem_limit: ${MGIAUDIT_SANDBOX_MEM:-2g}
     cpus: "${MGIAUDIT_SANDBOX_CPUS:-2}"
     pids_limit: 128

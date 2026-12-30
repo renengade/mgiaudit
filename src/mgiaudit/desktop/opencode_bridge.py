@@ -828,9 +828,7 @@ def apply_session_options(
     """Apply per-run reasoning effort and tool-call permission before prompting."""
     switch_model(base, password, session_id, effort=effort)
     permissions = (
-        []
-        if tools_enabled
-        else [{"action": "*", "resource": "*", "effect": "deny"}]
+        [] if tools_enabled else [{"action": "*", "resource": "*", "effect": "deny"}]
     )
     update_session(base, password, session_id, permissions=permissions)
 
@@ -962,15 +960,29 @@ def wait_session(
             return
 
 
-def fetch_messages(base: str, password: str, session_id: str) -> list[dict[str, Any]]:
-    result = _rpc(
-        base,
-        "fetch_messages",
-        {"session_id": session_id, "limit": 200},
-        timeout=30.0,
-    )
-    items = (result or {}).get("data") if isinstance(result, dict) else None
-    return [item for item in items or [] if isinstance(item, dict)]
+def fetch_messages(
+    base: str,
+    password: str,
+    session_id: str,
+    *,
+    max_pages: int = 100,
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    cursor = ""
+    for _page in range(max(1, int(max_pages))):
+        params: dict[str, Any] = {"session_id": session_id, "limit": 200}
+        if cursor:
+            params["cursor"] = cursor
+        result = _rpc(base, "fetch_messages", params, timeout=30.0)
+        if not isinstance(result, dict):
+            break
+        page = [item for item in (result.get("data") or []) if isinstance(item, dict)]
+        messages.extend(page)
+        next_cursor = result.get("cursor") or result.get("next_cursor")
+        if not next_cursor or not page or next_cursor == cursor:
+            break
+        cursor = str(next_cursor)
+    return messages
 
 
 def _error_text(value: Any) -> str:
@@ -1074,10 +1086,14 @@ def _turn_slice(
 ) -> list[dict[str, Any]]:
     start = 0
     if prompt_message_id:
+        found = False
         for index, message in enumerate(messages):
             if message.get("id") == prompt_message_id:
                 start = index + 1
+                found = True
                 break
+        if not found:
+            return []
     else:
         for index in range(len(messages) - 1, -1, -1):
             if messages[index].get("type") == "user":
@@ -1098,7 +1114,12 @@ def _tool_input_hint(name: str, value: Any) -> str:
     keys: list[str]
     if "bash" in lowered or "shell" in lowered:
         keys = ["command", "cmd"]
-    elif "write" in lowered or "read" in lowered or "edit" in lowered or "patch" in lowered:
+    elif (
+        "write" in lowered
+        or "read" in lowered
+        or "edit" in lowered
+        or "patch" in lowered
+    ):
         keys = ["filePath", "path", "file"]
     elif "run_code" in lowered:
         keys = ["title", "sheet", "dataset_id", "code"]
@@ -1107,7 +1128,17 @@ def _tool_input_hint(name: str, value: Any) -> str:
     elif "grep" in lowered or "glob" in lowered:
         keys = ["pattern", "path"]
     else:
-        keys = ["command", "filePath", "path", "query", "pattern", "url", "code", "dataset_id", "sheet"]
+        keys = [
+            "command",
+            "filePath",
+            "path",
+            "query",
+            "pattern",
+            "url",
+            "code",
+            "dataset_id",
+            "sheet",
+        ]
     for key in keys:
         if key not in value:
             continue
@@ -1197,14 +1228,18 @@ def extract_turn(
         err = message.get("error")
         if err:
             errors.append(_error_text(err))
-        tokens = message.get("tokens") if isinstance(message.get("tokens"), dict) else {}
+        tokens = (
+            message.get("tokens") if isinstance(message.get("tokens"), dict) else {}
+        )
         cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
         token_counts["input"] += int(_as_number(tokens.get("input")))
         token_counts["output"] += int(_as_number(tokens.get("output")))
         token_counts["reasoning"] += int(_as_number(tokens.get("reasoning")))
         token_counts["cache_read"] += int(_as_number(cache.get("read")))
         token_counts["cache_write"] += int(_as_number(cache.get("write")))
-        timing_info = message.get("time") if isinstance(message.get("time"), dict) else {}
+        timing_info = (
+            message.get("time") if isinstance(message.get("time"), dict) else {}
+        )
         created = _as_number(timing_info.get("created"))
         completed = _as_number(timing_info.get("completed"))
         streamed = _as_number(timing_info.get("streamed"))
@@ -1220,7 +1255,9 @@ def extract_turn(
             for part in content:
                 if not isinstance(part, dict) or part.get("type") != "tool":
                     continue
-                part_time = part.get("time") if isinstance(part.get("time"), dict) else {}
+                part_time = (
+                    part.get("time") if isinstance(part.get("time"), dict) else {}
+                )
                 ran = part_time.get("ran")
                 start = _as_number(
                     ran if isinstance(ran, (int, float)) else part_time.get("created")

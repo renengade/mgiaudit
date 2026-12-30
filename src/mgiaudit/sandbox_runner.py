@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
-import pickle
 import re
 import secrets
 import shutil
@@ -23,11 +22,73 @@ import time
 from pathlib import Path
 from typing import Any
 
+from mgiaudit import sandbox_proto
 from mgiaudit.wincompat import kill_process_tree
 
 MAX_WORKERS = 4
 MAX_OUTPUT_BYTES = 64 * 1024 * 1024
 _WORKSPACE_KEY_RE = re.compile(r"^[0-9a-f]{8,64}$")
+
+
+def _env_identity(prefix: str) -> tuple[int, int] | None:
+    raw = os.environ.get(f"MGIAUDIT_SANDBOX_{prefix}_UID", "").strip()
+    if not raw:
+        return None
+    raw_gid = os.environ.get(f"MGIAUDIT_SANDBOX_{prefix}_GID", "").strip()
+    try:
+        uid = int(raw)
+        gid = int(raw_gid) if raw_gid else uid
+    except ValueError:
+        return None
+    if uid <= 0 or gid <= 0:
+        return None
+    return uid, gid
+
+
+def _worker_identity(token: str = "") -> tuple[int, int] | None:
+    if os.name != "posix" or os.geteuid() != 0:
+        return None
+    base = _env_identity("WORKER")
+    if base is None:
+        return None
+    if not token:
+        return base
+    import hashlib
+
+    offset = (
+        int.from_bytes(hashlib.sha256(token.encode("utf-8")).digest()[:2], "big")
+        % 30000
+    )
+    return 20000 + offset, base[1]
+
+
+def _app_identity() -> tuple[int, int]:
+    return _env_identity("APP") or (10001, 10001)
+
+
+def _chown_tree(path: Path, uid: int, gid: int) -> None:
+    try:
+        os.chown(path, uid, gid, follow_symlinks=False)
+    except OSError:
+        pass
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        for name in dirs:
+            try:
+                os.chown(Path(root) / name, uid, gid, follow_symlinks=False)
+            except OSError:
+                pass
+        for name in files:
+            try:
+                os.chown(Path(root) / name, uid, gid, follow_symlinks=False)
+            except OSError:
+                pass
+
+
+def _worker_popen_kwargs(identity: tuple[int, int] | None) -> dict[str, Any]:
+    if identity is None:
+        return {}
+    uid, gid = identity
+    return {"user": uid, "group": gid, "extra_groups": []}
 
 
 def _minimal_env(home: str, scratch: str) -> dict[str, str]:
@@ -82,8 +143,17 @@ def _run_code_job(job: dict[str, Any]) -> dict[str, Any]:
     timeout = float(job.get("timeout") or 30.0)
     scratch = tempfile.mkdtemp(prefix="mgiaudit-code-")
     worker = Path(__file__).with_name("executor_worker.py")
+    identity = _worker_identity(
+        f"code:{os.getpid()}:{time.monotonic_ns()}:{secrets.token_hex(4)}"
+    )
     try:
         env = _minimal_env(scratch, scratch)
+        kwargs = _worker_popen_kwargs(identity)
+        if identity is not None:
+            try:
+                os.chown(scratch, identity[0], identity[1])
+            except OSError:
+                pass
         proc = subprocess.Popen(
             [sys.executable, "-I", str(worker)],
             stdin=subprocess.PIPE,
@@ -92,6 +162,7 @@ def _run_code_job(job: dict[str, Any]) -> dict[str, Any]:
             cwd=scratch,
             env=env,
             start_new_session=True,
+            **kwargs,
         )
         out, err, returncode, timed_out = _communicate(
             proc, bytes(payload), timeout + 5.0
@@ -130,29 +201,43 @@ def _run_bash_job(job: dict[str, Any]) -> dict[str, Any]:
     scratch = workspace / ".tmp"
     scratch.mkdir(parents=True, exist_ok=True)
     env = _minimal_env(str(workspace), str(scratch))
-    proc = subprocess.Popen(
-        ["/bin/bash", "-c", command],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=str(workspace),
-        env=env,
-        start_new_session=True,
-    )
-    out, err, returncode, timed_out = _communicate(proc, None, timeout)
-    truncated = len(out) > MAX_OUTPUT_BYTES or len(err) > MAX_OUTPUT_BYTES
-    if truncated:
-        out = out[:MAX_OUTPUT_BYTES]
-        err = err[:MAX_OUTPUT_BYTES]
-        returncode = 137
-    return {
-        "ok": True,
-        "stdout": out.decode("utf-8", "replace"),
-        "stderr": err.decode("utf-8", "replace"),
-        "returncode": returncode,
-        "timed_out": timed_out,
-        "truncated": truncated,
-    }
+    identity = _worker_identity(f"bash:{key}")
+    session_root = workspace.parent
+    if identity is not None:
+        try:
+            os.chmod(session_root.parent, 0o711)
+        except OSError:
+            pass
+        _chown_tree(session_root, identity[0], identity[1])
+    try:
+        proc = subprocess.Popen(
+            ["/bin/bash", "-c", command],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(workspace),
+            env=env,
+            start_new_session=True,
+            **_worker_popen_kwargs(identity),
+        )
+        out, err, returncode, timed_out = _communicate(proc, None, timeout)
+        truncated = len(out) > MAX_OUTPUT_BYTES or len(err) > MAX_OUTPUT_BYTES
+        if truncated:
+            out = out[:MAX_OUTPUT_BYTES]
+            err = err[:MAX_OUTPUT_BYTES]
+            returncode = 137
+        return {
+            "ok": True,
+            "stdout": out.decode("utf-8", "replace"),
+            "stderr": err.decode("utf-8", "replace"),
+            "returncode": returncode,
+            "timed_out": timed_out,
+            "truncated": truncated,
+        }
+    finally:
+        if identity is not None:
+            app_uid, app_gid = _app_identity()
+            _chown_tree(session_root, app_uid, app_gid)
 
 
 def _process_job(job: dict[str, Any]) -> dict[str, Any]:
@@ -165,25 +250,12 @@ def _process_job(job: dict[str, Any]) -> dict[str, Any]:
 
 
 def _write_response(path: Path, response: dict[str, Any]) -> None:
-    tmp = path.with_name(path.name + f".{secrets.token_hex(4)}.tmp")
-    try:
-        with open(tmp, "wb") as handle:
-            pickle.dump(response, handle, protocol=5)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+    sandbox_proto.write_atomic(path, response, mode=0o644)
 
 
 def _run_claimed(claimed: Path, response_path: Path) -> None:
     try:
-        with open(claimed, "rb") as handle:
-            job = pickle.load(handle)  # noqa: S301 - trusted app process
+        job = sandbox_proto.read(claimed)
         if not isinstance(job, dict):
             response: dict[str, Any] = {"ok": False, "error": "沙箱请求格式错误。"}
         else:
@@ -200,14 +272,23 @@ def _run_claimed(claimed: Path, response_path: Path) -> None:
 
 
 def serve() -> int:
-    root = Path(
-        os.environ.get("MGIAUDIT_SANDBOX_JOBS", "/sandbox/jobs")
-    ).expanduser().resolve()
+    root = (
+        Path(os.environ.get("MGIAUDIT_SANDBOX_JOBS", "/sandbox/jobs"))
+        .expanduser()
+        .resolve()
+    )
     requests_dir = root / "requests"
     responses_dir = root / "responses"
     claimed_dir = root / "claimed"
     for path in (requests_dir, responses_dir, claimed_dir):
         path.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix" and os.geteuid() == 0:
+            app_uid, app_gid = _app_identity()
+            try:
+                os.chown(path, app_uid, app_gid)
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
     stop = threading.Event()
 
     def _stop(*_args: Any) -> None:

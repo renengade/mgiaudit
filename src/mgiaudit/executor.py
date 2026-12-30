@@ -13,9 +13,8 @@ with, when available, a bubblewrap sandbox:
 * the Python process runs with ``-I`` (isolated mode).
 
 AST validation and literal linting still run in the parent as defence in depth.
-If ``bubblewrap`` is unavailable the executor falls back to a plain subprocess
-with resource limits (``sandbox="auto"``); use ``sandbox="bwrap"`` to fail
-closed in production.
+If ``bubblewrap`` is unavailable the executor fails closed for ``auto`` and
+``bwrap``; use ``sandbox="none"`` only for explicit local debugging.
 
 Performance note: every run pickles the full dataframe over a pipe (protocol 5).
 For very large frames, pickle's out-of-band buffers (``buffer_callback`` +
@@ -29,13 +28,17 @@ container/VM with seccomp, read-only mounts and no network.
 from __future__ import annotations
 
 import ast
+import base64
 import builtins
+import json
+import math
 import os
 import pickle
 import re
 import shutil
 import subprocess
 import sys
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,7 +48,7 @@ import pandas as pd
 from mgiaudit import sandbox_client
 from mgiaudit.wincompat import kill_process_tree, popen_session_kwargs
 
-RESULT_MAGIC = b"DMKRES1\n"
+RESULT_MAGIC = b"DMKRES2\n"
 
 
 class CodeRejected(RuntimeError):
@@ -708,10 +711,71 @@ def _run_process(
     return out, err, proc.returncode
 
 
+def _decode_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        tag = value.get("__type__")
+        if tag == "dataframe":
+            columns = [_decode_value(col) for col in value.get("columns", [])]
+            rows = [
+                [_decode_value(cell) for cell in row] for row in value.get("data", [])
+            ]
+            frame = pd.DataFrame(rows, columns=columns)
+            for col, dtype in zip(columns, value.get("dtypes") or []):
+                if not dtype or str(dtype).startswith("object"):
+                    continue
+                try:
+                    frame[col] = frame[col].astype(dtype)
+                except Exception:  # noqa: BLE001 - keep inferred type
+                    pass
+            return frame
+        if tag == "series":
+            series = pd.Series(
+                [_decode_value(cell) for cell in value.get("data", [])],
+                name=_decode_value(value.get("name")),
+            )
+            dtype = value.get("dtype")
+            if dtype and not str(dtype).startswith("object"):
+                try:
+                    series = series.astype(dtype)
+                except Exception:  # noqa: BLE001
+                    pass
+            return series
+        if tag == "datetime":
+            return pd.Timestamp(str(value.get("value") or ""))
+        if tag == "date":
+            return date.fromisoformat(str(value.get("value") or ""))
+        if tag == "float":
+            return float(str(value.get("value") or "nan"))
+        if tag == "bytes":
+            return base64.b64decode(str(value.get("value") or ""))
+        if tag == "tuple":
+            return tuple(_decode_value(item) for item in value.get("items", []))
+        if tag == "list":
+            return [_decode_value(item) for item in value.get("items", [])]
+        if tag == "dict":
+            return {
+                _decode_value(key): _decode_value(item)
+                for key, item in value.get("items", [])
+            }
+        if tag == "ndarray":
+            return np.array(_decode_value(value.get("data")), dtype=value.get("dtype"))
+        return {str(key): _decode_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_decode_value(item) for item in value]
+    return value
+
+
 def _decode_response(out: bytes) -> dict[str, Any]:
     if not out.startswith(RESULT_MAGIC):
         raise ValueError("沙箱进程没有返回有效结果")
-    return pickle.loads(out[len(RESULT_MAGIC) :])
+    try:
+        payload = json.loads(out[len(RESULT_MAGIC) :].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("沙箱结果不是有效的 JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("沙箱结果格式不正确")
+    decoded = _decode_value(payload)
+    return decoded if isinstance(decoded, dict) else {}
 
 
 def run_code(
@@ -767,9 +831,7 @@ def run_code(
 
     mode = sandbox.lower().strip()
     if mode not in {"auto", "bwrap", "appcontainer", "runner", "none"}:
-        raise ValueError(
-            "sandbox 只能是 auto / bwrap / appcontainer / runner / none"
-        )
+        raise ValueError("sandbox 只能是 auto / bwrap / appcontainer / runner / none")
     if mode == "auto" and sandbox_client.runner_enabled():
         mode = "runner"
     if mode == "runner":
@@ -777,18 +839,27 @@ def run_code(
 
     if os.name == "nt":
         return _run_code_windows(
-            worker, raw, warnings, mode=mode, timeout=timeout, max_memory_mb=max_memory_mb
+            worker,
+            raw,
+            warnings,
+            mode=mode,
+            timeout=timeout,
+            max_memory_mb=max_memory_mb,
         )
     if mode == "appcontainer":
         raise CodeRejected("appcontainer 沙箱仅在 Windows 原生环境可用")
 
     attempts: list[tuple[str, list[str] | None]] = []
     if mode in {"auto", "bwrap"}:
-        attempts.append(("bwrap", _bwrap_command(worker, hide)))
-    if mode == "none" or mode == "auto":
+        bwrap_cmd = _bwrap_command(worker, hide)
+        if bwrap_cmd is None:
+            raise CodeRejected(
+                "沙箱不可用：未找到 bubblewrap（bwrap）。"
+                "请安装 bubblewrap，或仅在调试时显式设置 execution.sandbox: none。"
+            )
+        attempts.append(("bwrap", bwrap_cmd))
+    if mode == "none":
         attempts.append(("direct", [sys.executable, "-I", str(worker)]))
-    if mode == "bwrap" and attempts[0][1] is None:
-        raise CodeRejected("配置要求 bwrap 沙箱，但系统中找不到 bubblewrap")
 
     last_error = ""
     for name, cmd in attempts:
@@ -839,9 +910,7 @@ def _run_code_runner(
     raw: bytes, *, warnings: list[str], timeout: float
 ) -> tuple[Any, list[str], str]:
     try:
-        response = sandbox_client.submit(
-            "code", raw, timeout=timeout, wait_grace=20.0
-        )
+        response = sandbox_client.submit("code", raw, timeout=timeout, wait_grace=20.0)
     except TimeoutError as exc:
         raise CodeRejected(str(exc)) from exc
     except sandbox_client.SandboxRunnerError as exc:
@@ -879,8 +948,7 @@ def _worker_response(
         raise CodeRejected(response.get("error") or "沙箱执行失败")
     if timed_out or returncode < 0 or returncode in {124, 137, 152}:
         raise CodeRejected(
-            "执行超过时限或被系统终止（沙箱超时或资源限制，"
-            f"退出码 {returncode}）"
+            f"执行超过时限或被系统终止（沙箱超时或资源限制，退出码 {returncode}）"
         )
     detail = (err or b"").decode("utf-8", "replace").strip()[:2000]
     raise CodeRejected(f"{label} 进程退出码 {returncode}: {detail or '无输出'}")
@@ -927,9 +995,7 @@ def _run_code_windows(
         env = {
             "SystemRoot": system_root,
             "WINDIR": system_root,
-            "PATH": (
-                f"{python.parent};{system_root}\\System32;{system_root}"
-            ),
+            "PATH": (f"{python.parent};{system_root}\\System32;{system_root}"),
             "TEMP": str(workdir),
             "TMP": str(workdir),
             "TMPDIR": str(workdir),

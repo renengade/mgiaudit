@@ -24,6 +24,7 @@ from typing import Any
 from openpyxl import load_workbook
 
 from mgiaudit.masker import TOKEN_RE, load_vault, residual_token_count
+from mgiaudit.utils import checkpoint
 
 AUX_SHEETS = {"脱敏策略", "脱敏后结构"}
 
@@ -262,6 +263,7 @@ def restore_workbook(
     dtypes_all = column_dtypes or {}
     try:
         for ws in wb.worksheets:
+            checkpoint()
             if sheet_map is not None:
                 original_sheet = sheet_map.get(ws.title)
                 if original_sheet is None:

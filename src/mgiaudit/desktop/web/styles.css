@@ -5382,3 +5382,47 @@ input[type="number"] {
     font-size: 15px;
   }
 }
+
+.auth-screen {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: var(--bg);
+  z-index: 3000;
+}
+
+.auth-card {
+  width: min(100%, 380px);
+  padding: 28px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 18px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.auth-brand img {
+  width: 28px;
+  height: 28px;
+}
+
+.auth-card h1 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  color: var(--text);
+}
+
+.auth-card .btn-block {
+  width: 100%;
+  margin-top: 14px;
+}

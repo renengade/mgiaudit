@@ -123,9 +123,7 @@ def _known_workspace_paths(state: Any) -> dict[str, tuple[Path, Path]]:
     from mgiaudit.desktop import settings as desktop_settings
 
     active_root_key, active_root, active_data = _active_workspace_paths(state)
-    known: dict[str, tuple[Path, Path]] = {
-        active_root_key: (active_root, active_data)
-    }
+    known: dict[str, tuple[Path, Path]] = {active_root_key: (active_root, active_data)}
     base = _desktop_home() / "workspaces"
     try:
         entries = list(base.iterdir())
@@ -218,10 +216,6 @@ def new_session() -> dict[str, Any]:
         "pinned_at": None,
         "title_manual": False,
     }
-
-
-def session_path(state: Any, session_id: str) -> Any:
-    return _session_path(state, session_id)
 
 
 def _load_session_file(path: Path, session_id: str) -> dict[str, Any] | None:
@@ -516,10 +510,9 @@ def list_sessions(state: Any) -> list[dict[str, Any]]:
         dirty = set(old_workspaces) != set(known)
         for root_key, (root, data_dir) in known.items():
             cached_workspace = old_workspaces.get(root_key)
-            if (
-                not isinstance(cached_workspace, dict)
-                or cached_workspace.get("data_dir") != str(data_dir)
-            ):
+            if not isinstance(cached_workspace, dict) or cached_workspace.get(
+                "data_dir"
+            ) != str(data_dir):
                 cached_workspace = None
                 dirty = True
             entries, changed = _scan_workspace_sessions(
@@ -562,9 +555,7 @@ def delete_session(state: Any, session_id: str) -> bool:
     return True
 
 
-def rename_session(
-    state: Any, session_id: str, title: str
-) -> dict[str, Any] | None:
+def rename_session(state: Any, session_id: str, title: str) -> dict[str, Any] | None:
     """Persist a user-authored session title."""
     session, location = _load_session_with_location(state, session_id)
     if session is None or location is None:
@@ -633,9 +624,7 @@ def session_tokens_path(
     return base / "vaults" / f"{digest}.enc"
 
 
-def artifacts_dir(
-    state: Any, session_id: str, *, sessions_dir: Any = None
-) -> Any:
+def artifacts_dir(state: Any, session_id: str, *, sessions_dir: Any = None) -> Any:
     base = Path(sessions_dir) if sessions_dir is not None else sessions_root(state)
     path = base / "artifacts" / _session_dir_name(session_id)
     path.mkdir(parents=True, exist_ok=True)

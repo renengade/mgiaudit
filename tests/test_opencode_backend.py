@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -112,9 +113,7 @@ def test_build_config_resolves_subscription_and_api_context_window(monkeypatch):
     )
 
     monkeypatch.setattr(opencode_bridge, "_catalog_context_window", lambda *a: 0)
-    monkeypatch.setattr(
-        opencode_bridge, "_provider_context_window", lambda *a: 256000
-    )
+    monkeypatch.setattr(opencode_bridge, "_provider_context_window", lambda *a: 256000)
     api_config, _digest = opencode_bridge.build_config(
         {
             "base_url": "https://api.example.com/v1",
@@ -162,7 +161,9 @@ def test_send_prompt_forwards_image_attachments(monkeypatch):
     captured: dict = {}
 
     def fake_rpc(base, method, params, *, timeout=30.0):
-        captured.update({"base": base, "method": method, "params": params, "timeout": timeout})
+        captured.update(
+            {"base": base, "method": method, "params": params, "timeout": timeout}
+        )
         return {"id": "msg_image_1"}
 
     monkeypatch.setattr(opencode_bridge, "_rpc", fake_rpc)
@@ -324,17 +325,41 @@ def test_opencode_sdk_host_runs_session_with_mcp_tools(tmp_path, monkeypatch):
 
                 def event(payload):
                     self.wfile.write(
-                        ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode()
+                        (
+                            "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+                        ).encode()
                     )
                     self.wfile.flush()
 
-                event({"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
-                       "model": body.get("model", "demo"), "choices": [{"index": 0,
-                       "delta": {"role": "assistant", "content": content}, "finish_reason": None}]})
-                event({"id": "chatcmpl-test", "object": "chat.completion.chunk", "created": 1,
-                       "model": body.get("model", "demo"), "choices": [{"index": 0,
-                       "delta": {}, "finish_reason": "stop"}],
-                       "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+                event(
+                    {
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": body.get("model", "demo"),
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": content},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                )
+                event(
+                    {
+                        "id": "chatcmpl-test",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": body.get("model", "demo"),
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 10,
+                            "completion_tokens": 5,
+                            "total_tokens": 15,
+                        },
+                    }
+                )
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
@@ -345,9 +370,17 @@ def test_opencode_sdk_host_runs_session_with_mcp_tools(tmp_path, monkeypatch):
                     "created": 1,
                     "model": body.get("model", "demo"),
                     "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": content},
+                            "finish_reason": "stop",
+                        }
                     ],
-                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 5,
+                        "total_tokens": 15,
+                    },
                 }
             ).encode("utf-8")
             self.send_response(200)
@@ -377,13 +410,18 @@ def test_opencode_sdk_host_runs_session_with_mcp_tools(tmp_path, monkeypatch):
         )
         assert opencode_bridge.get_session(base, password, sid)["id"] == sid
         mid = opencode_bridge.send_prompt(base, password, sid, "你好")
-        opencode_bridge.wait_session(base, password, sid, timeout=30, prompt_message_id=mid)
+        opencode_bridge.wait_session(
+            base, password, sid, timeout=30, prompt_message_id=mid
+        )
         messages = opencode_bridge.fetch_messages(base, password, sid)
         turn = opencode_bridge.extract_turn(messages, prompt_message_id=mid)
         assert turn["answer"] == "已收到测试请求。"
         assert any("mgiaudit_run_code" == name for name in seen_tools)
         assert "mgiaudit_sandbox_bash" in seen_tools
-        assert system_prompts and "mgiaudit 本地的隐私安全数据分析助手" in system_prompts[0]
+        assert (
+            system_prompts
+            and "mgiaudit 本地的隐私安全数据分析助手" in system_prompts[0]
+        )
         opencode_bridge.delete_session(base, password, sid)
         assert opencode_bridge.get_session(base, password, sid) is None
     finally:
@@ -596,9 +634,7 @@ def test_extract_turn_keeps_long_trace_with_bash_and_edit_parts():
         },
     ]
     assert (
-        opencode_bridge.describe_activity(
-            running_edit, prompt_message_id="u1"
-        )
+        opencode_bridge.describe_activity(running_edit, prompt_message_id="u1")
         == "执行工具：edit · src/edit-target.py"
     )
 
@@ -634,6 +670,103 @@ def test_extract_turn_attaches_formatted_run_code_display():
     display = trace["state"]["display_code"]
     if shutil.which("ruff"):
         assert "\n    d.groupby(" in display
-        assert '\n    .agg(记录数=("ts", "size"), 操作人数=("操作人", "nunique"))' in display
+        assert (
+            '\n    .agg(记录数=("ts", "size"), 操作人数=("操作人", "nunique"))'
+            in display
+        )
     else:
         assert display == code
+
+
+def test_fetch_messages_paginates_all_pages(monkeypatch):
+    calls = []
+
+    def fake_rpc(base, method, params, *, timeout=30.0):
+        calls.append((method, params))
+        if "cursor" not in params:
+            return {"data": [{"id": "u1"}], "cursor": "page-2"}
+        return {"data": [{"id": "a1"}], "cursor": None}
+
+    monkeypatch.setattr(opencode_bridge, "_rpc", fake_rpc)
+    messages = opencode_bridge.fetch_messages("sdk://mgiaudit", "", "oc_1")
+    assert [item["id"] for item in messages] == ["u1", "a1"]
+    assert len(calls) == 2
+    assert calls[1][1]["cursor"] == "page-2"
+
+
+def test_turn_slice_missing_prompt_is_empty():
+    messages = [
+        {"id": "u2", "type": "user", "text": "later"},
+        {"id": "a2", "type": "assistant", "content": [{"type": "text", "text": "x"}]},
+    ]
+    assert opencode_bridge._turn_slice(messages, prompt_message_id="u1") == []
+
+
+def test_prepare_dataset_evicts_oldest_when_over_memory_cap(tmp_path, monkeypatch):
+    import io
+
+    import pandas as pd
+
+    from mgiaudit import agent_datasets
+
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        pd.DataFrame({"a": range(20), "b": ["x"] * 20}).to_excel(
+            writer, sheet_name="Sheet1", index=False
+        )
+    data = buffer.getvalue()
+    cfg = {
+        "masking": {},
+        "rules": {"module": str(Path(__file__).resolve().parents[1] / "rules.py")},
+    }
+    old = agent_datasets._DEFAULT_MAX_STORE_BYTES
+    try:
+        monkeypatch.setenv("MGIAUDIT_AGENT_DATASET_MAX_BYTES", "1")
+        first = agent_datasets.prepare_dataset(
+            session_id="cap_s1", filename="a.xlsx", xlsx_bytes=data, cfg=cfg
+        )
+        second = agent_datasets.prepare_dataset(
+            session_id="cap_s2", filename="b.xlsx", xlsx_bytes=data, cfg=cfg
+        )
+        assert first["id"] not in agent_datasets._STORE
+        assert second["id"] in agent_datasets._STORE
+    finally:
+        agent_datasets.clear_session("cap_s1")
+        agent_datasets.clear_session("cap_s2")
+        assert agent_datasets._DEFAULT_MAX_STORE_BYTES == old
+
+
+def test_prepare_dataset_reuses_preloaded_frames(monkeypatch):
+    import io
+
+    import pandas as pd
+
+    from mgiaudit import agent_datasets
+    from mgiaudit.agent import read_xlsx_bytes_frames
+
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        pd.DataFrame({"a": [1, 2], "b": ["x", "y"]}).to_excel(
+            writer, sheet_name="Sheet1", index=False
+        )
+    frames = read_xlsx_bytes_frames(buffer.getvalue())
+
+    def fail_excel_file(*args, **kwargs):
+        raise AssertionError("should not re-read the workbook")
+
+    monkeypatch.setattr(agent_datasets.pd, "ExcelFile", fail_excel_file)
+    cfg = {
+        "masking": {},
+        "rules": {"module": str(Path(__file__).resolve().parents[1] / "rules.py")},
+    }
+    try:
+        dataset = agent_datasets.prepare_dataset(
+            session_id="frame_s1",
+            filename="a.xlsx",
+            xlsx_bytes=b"",
+            cfg=cfg,
+            frames=frames,
+        )
+        assert "Sheet1" in dataset["sheets"]
+    finally:
+        agent_datasets.clear_session("frame_s1")

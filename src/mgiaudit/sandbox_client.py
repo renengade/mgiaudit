@@ -2,18 +2,19 @@
 
 The web deployment runs LLM-generated code and shell commands in a separate
 ``sandbox`` container with no network and no access to the app's secrets.  The
-two processes exchange job files through a shared volume configured by
+two processes exchange JSON job files through a shared volume configured by
 ``MGIAUDIT_SANDBOX_JOBS``.
 """
 
 from __future__ import annotations
 
 import os
-import pickle
 import secrets
 import time
 from pathlib import Path
 from typing import Any
+
+from mgiaudit import sandbox_proto
 
 
 class SandboxRunnerError(RuntimeError):
@@ -31,20 +32,8 @@ def runner_enabled() -> bool:
     return jobs_root() is not None
 
 
-def _atomic_pickle(path: Path, value: Any) -> None:
-    tmp = path.with_name(path.name + f".{secrets.token_hex(4)}.tmp")
-    try:
-        with open(tmp, "wb") as handle:
-            pickle.dump(value, handle, protocol=5)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+def _atomic_json(path: Path, value: Any) -> None:
+    sandbox_proto.write_atomic(path, value)
 
 
 def submit(
@@ -66,7 +55,7 @@ def submit(
     job_id = secrets.token_hex(12)
     request_path = requests_dir / f"{job_id}.req"
     response_path = responses_dir / f"{job_id}.res"
-    _atomic_pickle(
+    _atomic_json(
         request_path,
         {
             "job_id": job_id,
@@ -81,9 +70,8 @@ def submit(
         while True:
             if response_path.is_file():
                 try:
-                    with open(response_path, "rb") as handle:
-                        response = pickle.load(handle)  # noqa: S301 - trusted local runner
-                except (OSError, EOFError, pickle.UnpicklingError) as exc:
+                    response = sandbox_proto.read(response_path)
+                except (OSError, ValueError) as exc:
                     raise SandboxRunnerError(f"沙箱返回数据损坏：{exc}") from exc
                 if not isinstance(response, dict):
                     raise SandboxRunnerError("沙箱返回格式错误。")
