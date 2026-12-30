@@ -312,6 +312,239 @@ function previewHtml(preview, title = '结果预览') {
   return tableHtml(preview, title);
 }
 
+const CODE_KEYWORDS = {
+  python: new Set('False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield'.split(' ')),
+  javascript: new Set('as async await break case catch class const continue debugger default delete do else export extends false finally for from function if import in instanceof let new null return static super switch this throw true try typeof undefined var void while with yield of'.split(' ')),
+  bash: new Set('if then else elif fi for do done case esac function in select while until time'.split(' ')),
+  sql: new Set('select from where group by order having join left right inner outer on as and or not null is in like limit offset insert into values update set delete create table alter drop distinct count sum avg min max'.split(' ')),
+  json: new Set(['true', 'false', 'null']),
+  yaml: new Set(['true', 'false', 'null', 'yes', 'no']),
+};
+const CODE_BUILTINS = new Set('abs all any bool dict enumerate float int isinstance len list max min open print range set sorted str sum tuple type zip echo cd ls cat grep sed awk python pip git docker curl npm node'.split(' '));
+const CODE_LANG_ALIASES = {
+  py: 'python', python3: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'javascript', tsx: 'javascript', jsx: 'javascript',
+  sh: 'bash', shell: 'bash', zsh: 'bash', yml: 'yaml', json: 'json', jsonc: 'json', sql: 'sql', yaml: 'yaml',
+};
+
+function normaliseCodeLanguage(raw, text = '') {
+  const value = String(raw || '').trim().toLowerCase().split(/[\s:]/)[0];
+  const mapped = CODE_LANG_ALIASES[value] || value;
+  if (mapped && (CODE_KEYWORDS[mapped] || mapped === 'text' || mapped === 'generic')) return mapped === 'generic' ? 'text' : mapped;
+  if (value) return 'text';
+  const trimmed = String(text || '').trimStart();
+  if (/^[\[{]/.test(trimmed)) return 'json';
+  if (/^(?:import |from |def |class |for .*:|while .*:)/m.test(trimmed)) return 'python';
+  if (/^(?:#!|\$ |sudo |npm |pip |python |git |docker |curl )/m.test(trimmed)) return 'bash';
+  return 'text';
+}
+
+function codeLanguageFromPath(path) {
+  const ext = String(path || '').toLowerCase().split('.').pop() || '';
+  return CODE_LANG_ALIASES[ext] || ({ json: 'json', md: 'text', txt: 'text', html: 'text', css: 'text' }[ext] || '');
+}
+
+const CODE_WRAP_WIDTH = 88;
+
+function splitTopLevel(text, separator) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (ch === separator && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function splitPythonChain(text) {
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (
+      ch === '.'
+      && depth === 0
+      && i > start
+      && !/\d/.test(text[i - 1])
+      && /[A-Za-z_]/.test(text[i + 1] || '')
+    ) {
+      parts.push(text.slice(start, i));
+      start = i;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.filter((part) => part.trim());
+}
+
+function pythonAssignment(text) {
+  let depth = 0;
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (
+      ch === '='
+      && depth === 0
+      && !['=', '!', '<', '>'].includes(text[i - 1] || '')
+      && text[i + 1] !== '='
+    ) {
+      return [text.slice(0, i).trim(), text.slice(i + 1).trim()];
+    }
+  }
+  return null;
+}
+
+function formatPythonSegment(segment, indent) {
+  const trimmed = segment.trim();
+  if (!trimmed) return [];
+  const open = trimmed.indexOf('(');
+  if (open < 0 || !trimmed.endsWith(')')) return [`${indent}${trimmed}`];
+  const head = trimmed.slice(0, open + 1);
+  const inner = trimmed.slice(open + 1, -1);
+  const args = splitTopLevel(inner, ',').map((arg) => arg.trim()).filter(Boolean);
+  if (!args.length || (args.length === 1 && `${indent}${trimmed}`.length <= CODE_WRAP_WIDTH)) {
+    return [`${indent}${trimmed}`];
+  }
+  if (`${indent}${trimmed}`.length <= CODE_WRAP_WIDTH && args.length <= 2) {
+    return [`${indent}${trimmed}`];
+  }
+  const lines = [`${indent}${head}`];
+  args.forEach((arg) => lines.push(`${indent}    ${arg},`));
+  lines.push(`${indent})`);
+  return lines;
+}
+
+function formatPythonLine(line) {
+  const indentMatch = line.match(/^\s*/);
+  const indent = indentMatch ? indentMatch[0] : '';
+  const body = line.slice(indent.length);
+  if (!body.trim() || body.trim().startsWith('#') || line.length <= CODE_WRAP_WIDTH) {
+    return [line];
+  }
+  const assignment = pythonAssignment(body);
+  const lhs = assignment ? assignment[0] : '';
+  const rhs = assignment ? assignment[1] : body.trim();
+  if (!rhs) return [line];
+  const chain = splitPythonChain(rhs);
+  const simplePrefix = chain.length === 2 && /^[A-Za-z_$][\w$]*$/.test(chain[0].trim());
+  if (chain.length > 1 && !simplePrefix) {
+    const lines = [`${indent}${lhs ? `${lhs} = (` : '('}`];
+    const innerIndent = `${indent}    `;
+    const segments = [...chain];
+    if (
+      segments.length > 2
+      && innerIndent.length + segments[0].trim().length + segments[1].trim().length <= CODE_WRAP_WIDTH
+      && segments[1].trim().startsWith('.')
+    ) {
+      segments.splice(0, 2, segments[0].trim() + segments[1].trim());
+    }
+    segments.forEach((segment) => {
+      lines.push(...formatPythonSegment(segment, innerIndent));
+    });
+    lines.push(`${indent})`);
+    return lines;
+  }
+  const formatted = formatPythonSegment(rhs, indent);
+  if (formatted.length > 1) {
+    const prefix = lhs ? `${lhs} = ` : '';
+    formatted[0] = `${indent}${prefix}${formatted[0].slice(indent.length)}`;
+    return formatted;
+  }
+  return [line];
+}
+
+function formatPythonDisplay(raw) {
+  return String(raw ?? '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .flatMap((line) => formatPythonLine(line))
+    .join('\n');
+}
+
+function highlightCode(raw, rawLang = '', { preformatted = false } = {}) {
+  const text = String(raw ?? '');
+  if (!text) return '';
+  const lang = normaliseCodeLanguage(rawLang, text);
+  if (lang === 'text') return esc(text);
+  const source = lang === 'python' && !preformatted ? formatPythonDisplay(text) : text;
+  const keywords = CODE_KEYWORDS[lang] || new Set();
+  const commentPattern = ['python', 'bash', 'yaml'].includes(lang)
+    ? '#[^\\n]*'
+    : (lang === 'sql' ? '--[^\\n]*|/\\*[\\s\\S]*?\\*/' : '//[^\\n]*|/\\*[\\s\\S]*?\\*/');
+  const re = new RegExp(
+    `("""[\\s\\S]*?"""|'''[\\s\\S]*?'''|"(?:\\\\.|[^"\\\\\\n])*"|'(?:\\\\.|[^'\\\\\\n])*'|\`(?:\\\\.|[^\`\\\\])*\`)`
+    + `|(${commentPattern})`
+    + '|(\\b(?:0[xX][0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b)'
+    + '|([A-Za-z_$][A-Za-z0-9_$]*)',
+    'g',
+  );
+  let out = '';
+  let last = 0;
+  let match;
+  while ((match = re.exec(source))) {
+    if (match.index > last) out += esc(source.slice(last, match.index));
+    const [token, stringToken, commentToken, numberToken, identToken] = match;
+    if (stringToken) {
+      const isKey = lang === 'json' && /^\s*:/.test(source.slice(re.lastIndex));
+      out += `<span class="tok-${isKey ? 'key' : 'string'}">${esc(token)}</span>`;
+    } else if (commentToken) {
+      out += `<span class="tok-comment">${esc(token)}</span>`;
+    } else if (numberToken) {
+      out += `<span class="tok-number">${esc(token)}</span>`;
+    } else if (identToken) {
+      const lookup = lang === 'sql' ? identToken.toLowerCase() : identToken;
+      let cls = '';
+      if (keywords.has(lookup)) cls = 'tok-keyword';
+      else if (identToken.startsWith('$')) cls = 'tok-variable';
+      else if (CODE_BUILTINS.has(identToken)) cls = 'tok-builtin';
+      else if ((lang === 'python' || lang === 'javascript') && /^\s*\(/.test(source.slice(re.lastIndex))) cls = 'tok-function';
+      out += cls ? `<span class="${cls}">${esc(identToken)}</span>` : esc(identToken);
+    }
+    last = re.lastIndex;
+  }
+  if (last < source.length) out += esc(source.slice(last));
+  return out;
+}
+
 function inlineMarkdown(text) {
   let out = esc(text);
   out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
@@ -332,6 +565,7 @@ function markdownHtml(raw) {
   while (i < lines.length) {
     const line = lines[i];
     if (/^```/.test(line.trim())) {
+      const lang = line.trim().slice(3).trim().split(/\s+/)[0] || '';
       const code = [];
       i += 1;
       while (i < lines.length && !/^```/.test(lines[i].trim())) {
@@ -339,7 +573,8 @@ function markdownHtml(raw) {
         i += 1;
       }
       i += 1;
-      out.push(`<pre class="md-code"><code>${esc(code.join('\n'))}</code></pre>`);
+      const codeText = code.join('\n');
+      out.push(`<pre class="md-code"><code>${highlightCode(codeText, lang)}</code></pre>`);
       continue;
     }
     if (isTableStart(i)) {
@@ -1860,10 +2095,19 @@ async function pickComposerItem(index) {
   const start = popup.start;
   const end = popup.end;
   if (popup.kind === 'file') {
+    replaceComposerRange(start, end, `@${item.name} `);
+    if (isMaskableChatFile(item.name)) toast(`正在读取 ${item.name}…`);
     try {
       const added = await attachWorkspaceChatPath(item.path, item.name);
-      if (added) replaceComposerRange(start, end, `@${item.name} `);
+      if (!added) {
+        removeComposerMention(item.name);
+        renderChat();
+        focusChatInput();
+      }
     } catch (err) {
+      removeComposerMention(item.name);
+      renderChat();
+      focusChatInput();
       toast(err.message, 'error');
     }
     return;
@@ -2579,16 +2823,31 @@ async function inspectChatDocument(file) {
   );
 }
 
-async function configureChatAttachment({ file, path = '', name = '' }) {
+async function inspectWorkspaceChatAttachment(path, name) {
+  const documentFile = isDocumentChatFile(name);
+  const label = documentFile
+    ? '正在读取文档（扫描版 PDF 会自动 OCR）…'
+    : '正在读取文件结构（工作表与字段）…';
+  return runWithJob(label, (jobId) =>
+    api('/api/workspace/inspect', {
+      method: 'POST',
+      json: { path },
+      headers: { 'X-Job-Id': jobId },
+    }),
+  { onStage: (stage) => toast(stage) });
+}
+
+async function configureChatAttachment({ file, path = '', name = '', inspection = null }) {
   const displayName = name || file?.name || String(path || '').split('/').pop() || '文件';
-  let inspection = null;
   let masking = null;
   const documentFile = isDocumentChatFile(displayName);
   if (isTabularChatFile(displayName) || documentFile) {
-    if (!file) throw new ApiError('无法读取待脱敏文件。');
-    inspection = documentFile
-      ? await inspectChatDocument(file)
-      : await inspectChatAttachment(file);
+    if (!inspection) {
+      if (!file) throw new ApiError('无法读取待脱敏文件。');
+      inspection = documentFile
+        ? await inspectChatDocument(file)
+        : await inspectChatAttachment(file);
+    }
     masking = documentFile
       ? await openDocAttachmentMaskDialog({ name: displayName, inspected: inspection })
       : await openAttachmentMaskDialog({ name: displayName, inspected: inspection });
@@ -2630,8 +2889,8 @@ async function attachWorkspaceChatPath(path, name = '') {
     toast(`已添加附件：${displayName}`);
     return true;
   }
-  const file = await fetchWorkspaceFile(path, displayName);
-  return configureChatAttachment({ file, path, name: displayName });
+  const inspection = await inspectWorkspaceChatAttachment(path, displayName);
+  return configureChatAttachment({ path, name: displayName, inspection });
 }
 
 async function editAttachmentMask(path) {
@@ -2641,10 +2900,7 @@ async function editAttachmentMask(path) {
     const documentFile = isDocumentChatFile(item.name);
     let inspection = item.inspection;
     if (!inspection) {
-      const file = await fetchWorkspaceFile(path, item.name);
-      inspection = documentFile
-        ? await inspectChatDocument(file)
-        : await inspectChatAttachment(file);
+      inspection = await inspectWorkspaceChatAttachment(path, item.name);
     }
     const masking = documentFile
       ? await openDocAttachmentMaskDialog({
@@ -2694,7 +2950,7 @@ function chatComposerHtml() {
     <textarea id="chat-input" data-chat-draft rows="1" placeholder="输入问题，/ 调用命令，@ 引用工作区文件…">${esc(S.chat.draft)}</textarea>
     <div class="composer-bottom">
       <div class="composer-left">
-        <label class="composer-icon-btn" title="上传文件" aria-label="上传文件">${icon('upload')}<input type="file" accept=".xlsx,.xls,.csv,.txt,.md,.docx,.pdf" data-file-role="chat-upload" hidden></label>
+        <label class="composer-icon-btn" title="上传文件" aria-label="上传文件">${icon('upload')}<input type="file" accept=".xlsx,.xls,.csv,.txt,.md,.docx,.pdf,.png,.jpg,.jpeg,.gif,.webp,.bmp" data-file-role="chat-upload" hidden></label>
         <button class="composer-icon-btn" type="button" data-action="chat-pick-workspace" title="从工作区添加文件" aria-label="从工作区添加文件">${icon('folder')}</button>
         <div class="composer-permission" id="composer-permission">
           <button class="composer-permission-trigger" id="approval-trigger" type="button" data-action="toggle-approval-menu" aria-haspopup="menu" aria-expanded="false" title="${esc(approvalMeta[2])}">
@@ -2848,6 +3104,17 @@ function wireChatComposer() {
   const input = $('#chat-input');
   if (!input) return;
   resizeChatInput(input);
+  input.addEventListener('paste', async (event) => {
+    const items = Array.from(event.clipboardData?.items || []);
+    const images = items
+      .filter((item) => item.kind === 'file' && String(item.type || '').startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter(Boolean)
+      .map((file, index) => pastedImageFile(file, index));
+    if (!images.length) return;
+    event.preventDefault();
+    for (const file of images) await attachChatFile(file);
+  });
   input.addEventListener('input', () => {
     S.chat.draft = input.value;
     closeComposerPickerMenus();
@@ -2891,6 +3158,15 @@ function wireChatComposer() {
       sendChat();
     }
   });
+}
+
+function pastedImageFile(file, index = 0) {
+  const rawName = String(file?.name || '');
+  if (/\.[a-z0-9]+$/i.test(rawName)) return file;
+  const type = String(file?.type || 'image/png').toLowerCase();
+  const ext = type === 'image/jpeg' ? 'jpg' : ((type.split('/')[1] || 'png').replace(/[^a-z0-9]/g, '') || 'png');
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  return new File([file], `粘贴图片-${stamp}${index ? `-${index + 1}` : ''}.${ext}`, { type: type || 'image/png' });
 }
 
 async function attachChatFile(file) {
@@ -3006,41 +3282,70 @@ function traceInputText(input) {
   }
 }
 
+function traceOutputSection(text) {
+  const raw = String(text || '');
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      return { text: JSON.stringify(JSON.parse(trimmed), null, 2), lang: 'json' };
+    } catch {
+      return { text: raw, lang: 'json' };
+    }
+  }
+  return { text: raw, lang: '' };
+}
+
 function traceToolSections(item, meta) {
   const input = item?.state?.input;
   const inputObject = input && typeof input === 'object' ? input : null;
   const short = shortToolName(item.name);
   const sections = [];
-  const add = (label, text, error = false) => {
+  const add = (label, text, error = false, lang = '', preformatted = false) => {
     const value = String(text ?? '');
     if (!value.trim()) return;
-    sections.push({ label, text: value, error });
+    sections.push({ label, text: value, error, lang, preformatted });
   };
-  if (short === 'bash' || short.includes('bash') || short === 'shell') {
+  if (short.includes('run_code')) {
+    const displayCode = typeof item?.state?.display_code === 'string' ? item.state.display_code : '';
+    const code = displayCode || inputObject?.code;
+    if (typeof code === 'string' && code.trim()) {
+      add('代码', code, false, 'python', Boolean(displayCode));
+      const extra = Object.fromEntries(
+        Object.entries(inputObject).filter(([key]) => key !== 'code'),
+      );
+      if (Object.keys(extra).length) add('参数', traceInputText(extra), false, 'json');
+    } else if (input) {
+      add('输入', traceInputText(input), false, 'json');
+    }
+  } else if (short === 'bash' || short.includes('bash') || short === 'shell') {
     const command = inputObject?.command ?? inputObject?.cmd;
-    if (command !== undefined && command !== null) add('命令行', String(command));
+    if (command !== undefined && command !== null) add('命令行', String(command), false, 'bash');
     if (inputObject) {
       const extra = Object.fromEntries(
         Object.entries(inputObject).filter(([key]) => key !== 'command' && key !== 'cmd'),
       );
-      if (Object.keys(extra).length) add('参数', traceInputText(extra));
+      if (Object.keys(extra).length) add('参数', traceInputText(extra), false, 'json');
     }
-    if (!sections.length && input) add('输入', traceInputText(input));
+    if (!sections.length && input) add('输入', traceInputText(input), false, 'json');
   } else if (short.includes('edit') || short.includes('write') || short.includes('patch')) {
     const path = inputObject?.filePath ?? inputObject?.path ?? inputObject?.file;
+    const lang = codeLanguageFromPath(path);
     if (path !== undefined && path !== null) add('文件路径', String(path));
     const oldText = inputObject?.oldString ?? inputObject?.old_string;
-    if (oldText !== undefined && oldText !== null) add('原内容', String(oldText));
+    if (oldText !== undefined && oldText !== null) add('原内容', String(oldText), false, lang);
     const newText = inputObject?.newString ?? inputObject?.new_string;
-    if (newText !== undefined && newText !== null) add('新内容', String(newText));
+    if (newText !== undefined && newText !== null) add('新内容', String(newText), false, lang);
     const content = inputObject?.content;
-    if (content !== undefined && content !== null) add('内容', String(content));
-    if (!sections.length && input) add('输入', traceInputText(input));
+    if (content !== undefined && content !== null) add('内容', String(content), false, lang);
+    if (!sections.length && input) add('输入', traceInputText(input), false, 'json');
   } else if (input) {
-    add('输入', traceInputText(input));
+    add('输入', traceInputText(input), false, 'json');
   }
   const output = traceToolOutput(item);
-  if (output) add('输出', output);
+  if (output) {
+    const section = traceOutputSection(output);
+    add('输出', section.text, false, section.lang);
+  }
   const error = item?.state?.error;
   if (error) add('错误', typeof error === 'string' ? error : traceInputText(error), true);
   return sections;
@@ -3090,7 +3395,10 @@ function renderTraceItem(item) {
   const error = Boolean(item.state?.error);
   const sections = traceToolSections(item, meta);
   const body = sections
-    .map((section) => `<div class="trace-detail-label${section.error ? ' error' : ''}">${esc(section.label)}</div><pre class="trace-pre${section.error ? ' error' : ''}">${esc(section.text.slice(0, 4000))}</pre>`)
+    .map((section) => {
+      const text = section.preformatted ? section.text : section.text.slice(0, 4000);
+      return `<div class="trace-detail-label${section.error ? ' error' : ''}">${esc(section.label)}</div><pre class="trace-pre${section.error ? ' error' : ''}${section.lang ? ' code' : ''}">${section.lang ? highlightCode(text, section.lang, { preformatted: section.preformatted }) : esc(text)}</pre>`;
+    })
     .join('');
   return `<details class="trace-item tool ${status}${error ? ' error' : ''}">
     <summary class="trace-row">
@@ -3334,7 +3642,7 @@ async function loadSessionStats(sessionId) {
   }
 }
 
-function renderChat() {
+function renderChat(options = {}) {
   destroyWordmark();
   S.chat.popup = null;
   renderSidebarSessions();
@@ -3378,7 +3686,19 @@ function renderChat() {
   wireChatComposer();
   renderChatUsageBar();
   const transcript = $('#transcript');
-  if (transcript) transcript.scrollTop = transcript.scrollHeight;
+  if (transcript) {
+    const answers = options.anchorLastAnswer ? transcript.querySelectorAll('.msg-assistant') : [];
+    const lastAnswer = answers[answers.length - 1];
+    if (lastAnswer) {
+      const top = lastAnswer.getBoundingClientRect().top
+        - transcript.getBoundingClientRect().top
+        + transcript.scrollTop
+        - 8;
+      transcript.scrollTop = Math.max(0, top);
+    } else {
+      transcript.scrollTop = transcript.scrollHeight;
+    }
+  }
 }
 
 function maskingReceiptHtml(files) {
@@ -3711,7 +4031,7 @@ async function deleteSession(id) {
 async function chatPickWorkspace() {
   await openWorkspacePicker({
     title: '选择附件',
-    extensions: ['.xlsx', '.xls', '.csv', '.txt', '.md', '.docx', '.pdf'],
+    extensions: ['.xlsx', '.xls', '.csv', '.txt', '.md', '.docx', '.pdf', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'],
     onPick: async (path) => {
       const name = path.split('/').pop() || path;
       try {
@@ -3723,9 +4043,30 @@ async function chatPickWorkspace() {
   });
 }
 
+function removeComposerMention(name) {
+  const raw = String(name || '');
+  const input = $('#chat-input');
+  const draft = String(input?.value ?? S.chat.draft ?? '');
+  if (!raw) return;
+  const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`([ \\t]?)@${escaped}(?=\\s|$|[，,。.；;：:！!？?])([ \\t]?)`, 'g');
+  const next = draft.replace(pattern, (match, before, _after, offset, source) => {
+    const nextChar = source[offset + match.length] || '';
+    return before && /[，,。.；;：:！!？?]/.test(nextChar) ? '' : before;
+  });
+  S.chat.draft = next;
+  if (input) {
+    input.value = next;
+    resizeChatInput(input);
+  }
+}
+
 function removeAttachment(path) {
-  S.chat.attachments = S.chat.attachments.filter((item) => item.path !== path);
+  const item = S.chat.attachments.find((entry) => entry.path === path);
+  S.chat.attachments = S.chat.attachments.filter((entry) => entry.path !== path);
+  if (item) removeComposerMention(item.name);
   renderChat();
+  focusChatInput();
 }
 
 async function ensureChatSession() {
@@ -3820,7 +4161,7 @@ async function finishRunSuccess(run, result) {
   if (stillCurrent) {
     S.sessionStats = null;
     S.sessionStatsSessionId = run.sessionId;
-    if (S.view === 'chat') renderChat();
+    if (S.view === 'chat') renderChat({ anchorLastAnswer: true });
     else renderSidebarSessions();
     loadSessionStats(run.sessionId);
     if (window.innerWidth > 860) focusChatInput();

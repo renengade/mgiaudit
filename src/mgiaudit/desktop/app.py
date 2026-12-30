@@ -1,7 +1,7 @@
 """mgiaudit native desktop backend daemon.
 
 The daemon is a standard-library HTTP server that wraps the tested service
-layer (``gui_service``, ``agent``, ``vault``) for the Rune native desktop app.
+layer (``gui_service``, ``agent``, ``vault``) for the desktop/web workspace.
 It can run in the background (``--serve``) and be reused by later launches, so
 the terminal does not have to stay open.
 
@@ -17,6 +17,7 @@ Modules exposed over ``/api/*``:
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import hashlib
 import io
@@ -56,6 +57,7 @@ from mgiaudit.wincompat import popen_session_kwargs
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 MAX_JSON_BYTES = 8 * 1024 * 1024
 MAX_UPLOADS_KEPT = 24
+MAX_WORKSPACE_INSPECT_CACHE = 32
 AUX_SHEETS = {"脱敏策略", "脱敏后结构"}
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -297,6 +299,7 @@ class DesktopState:
     layout: dict[str, Path] = field(default_factory=dict)
     uploads: dict[str, dict[str, Any]] = field(default_factory=dict)
     upload_order: list[str] = field(default_factory=list)
+    workspace_inspect_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock)
     daemon_info: dict[str, Any] = field(default_factory=dict)
     wps_token: str = ""
@@ -355,9 +358,7 @@ def _settings_payload(state: DesktopState) -> dict[str, Any]:
     data["skills"] = list_skills(root)
     data["daemon"] = dict(state.daemon_info)
     data["web_mode"] = bool(state.web_mode)
-    data["auth_required"] = bool(
-        state.web_auth is not None and state.web_auth.enabled
-    )
+    data["auth_required"] = bool(state.web_auth is not None and state.web_auth.enabled)
     return data
 
 
@@ -918,9 +919,7 @@ def _pick_windows_directory(initial: str = "") -> dict[str, Any]:
         return {"available": False, "native": False, "cancelled": False, "path": ""}
     script = (
         "$ErrorActionPreference = 'Stop'\n"
-        "Add-Type -TypeDefinition @'\n"
-        + _WINDOWS_FOLDER_PICKER_CS
-        + "\n'@\n"
+        "Add-Type -TypeDefinition @'\n" + _WINDOWS_FOLDER_PICKER_CS + "\n'@\n"
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
         "$result = [MgiAuditFolderPicker]::Pick("
         "[string]$env:MGIAUDIT_PICKER_INITIAL, "
@@ -1501,6 +1500,39 @@ def doc_inspect_upload(
     }
 
 
+def inspect_workspace_upload(state: DesktopState, rel_path: str) -> dict[str, Any]:
+    """Inspect a workspace file in place without round-tripping its bytes."""
+    target = workspace_file_payload(state, rel_path)
+    try:
+        stat = target.stat()
+    except OSError as exc:
+        raise svc.GuiError("无法读取工作区文件。") from exc
+    if stat.st_size > MAX_UPLOAD_BYTES:
+        raise svc.GuiError("文件过大（上限 200 MB）。")
+    suffix = target.suffix.lower()
+    if suffix not in {".xlsx", ".xls", ".csv", ".txt", ".docx", ".pdf"}:
+        raise svc.GuiError("该文件类型不支持在聊天框中解析。")
+    cache_key = f"{target}|{stat.st_size}|{stat.st_mtime_ns}"
+    with state.lock:
+        cached = state.workspace_inspect_cache.get(cache_key)
+        if cached and cached.get("file_id") in state.uploads:
+            return cached
+    try:
+        data = target.read_bytes()
+    except OSError as exc:
+        raise svc.GuiError("无法读取工作区文件。") from exc
+    filename = urllib.parse.quote(target.name)
+    if suffix in {".docx", ".pdf"}:
+        result = doc_inspect_upload(state, data, filename)
+    else:
+        result = inspect_upload(state, data, filename)
+    with state.lock:
+        state.workspace_inspect_cache[cache_key] = result
+        while len(state.workspace_inspect_cache) > MAX_WORKSPACE_INSPECT_CACHE:
+            state.workspace_inspect_cache.pop(next(iter(state.workspace_inspect_cache)))
+    return result
+
+
 def doc_mask_upload(state: DesktopState, payload: dict[str, Any]) -> dict[str, Any]:
     file_id = str(payload.get("file_id") or "")
     with state.lock:
@@ -1630,7 +1662,9 @@ def restore_doc_upload(
     meta = _read_json_file(_run_dir_checked(run_id) / "meta.json")
     run_kind = str(meta.get("file_type") or "")
     if run_kind and run_kind != kind:
-        raise svc.GuiError("所选脱敏副本与修改文档的格式不一致，请选择同一格式的 Word / PDF。")
+        raise svc.GuiError(
+            "所选脱敏副本与修改文档的格式不一致，请选择同一格式的 Word / PDF。"
+        )
     try:
         _meta, vault = svc._load_run_vault(run_id)
     except svc.GuiError:
@@ -2112,10 +2146,37 @@ def _to_xlsx_for_agent(state: DesktopState, path: Path) -> tuple[bytes, str]:
 
 
 _DOC_ATTACHMENT_SUFFIXES = {".docx", ".pdf"}
+_IMAGE_ATTACHMENT_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
+_IMAGE_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
 
 
 def _is_doc_attachment(path: Path) -> bool:
     return path.suffix.lower() in _DOC_ATTACHMENT_SUFFIXES
+
+
+def _is_image_attachment(path: Path) -> bool:
+    return path.suffix.lower() in _IMAGE_ATTACHMENT_SUFFIXES
+
+
+def _image_data_attachment(path: Path) -> dict[str, str]:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise svc.GuiError(f"无法读取图片附件：{exc}") from exc
+    if size > _IMAGE_ATTACHMENT_MAX_BYTES:
+        raise svc.GuiError(f"图片附件「{path.name}」超过 20 MB，无法发送给模型。")
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise svc.GuiError(f"无法读取图片附件：{exc}") from exc
+    mime = mimetypes.guess_type(path.name)[0] or "image/png"
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    encoded = base64.b64encode(data).decode("ascii")
+    return {
+        "uri": f"data:{mime};base64,{encoded}",
+        "name": path.name,
+    }
 
 
 def _doc_attachment_fields(
@@ -2374,9 +2435,7 @@ def _resolve_attachment_masking(
     raw_sheets = raw_config.get("selected_sheets")
     if not isinstance(raw_sheets, list) or not raw_sheets:
         raise svc.GuiError("请至少选择一个要提供给 Agent 的工作表。")
-    requested = [
-        str(item).strip() for item in raw_sheets if str(item).strip()
-    ]
+    requested = [str(item).strip() for item in raw_sheets if str(item).strip()]
     if not requested:
         raise svc.GuiError("请至少选择一个要提供给 Agent 的工作表。")
     available = {str(info["sheet"]) for info in infos}
@@ -2384,9 +2443,7 @@ def _resolve_attachment_masking(
     if unknown:
         raise svc.GuiError("工作簿中找不到工作表：" + "、".join(unknown) + "。")
     selected_names = set(requested)
-    selected_infos = [
-        info for info in infos if str(info["sheet"]) in selected_names
-    ]
+    selected_infos = [info for info in infos if str(info["sheet"]) in selected_names]
     all_states = _clean_attachment_states(raw_config.get("states"))
     scoped_states: dict[str, dict[str, dict[str, Any]]] = {}
     for info in selected_infos:
@@ -2718,6 +2775,8 @@ def _agent_run_offline_mock(
         }
 
     assert upload is not None
+    if any(_is_image_attachment(workspace_file_payload(state, rel)) for rel in paths):
+        raise svc.GuiError("离线 Mock 模式不支持图片附件，请配置支持视觉的模型后重试。")
     if _is_doc_attachment(upload):
         doc_entries: list[dict[str, Any]] = []
         for index, rel in enumerate(paths):
@@ -2845,9 +2904,7 @@ def _agent_run_offline_mock(
         require_explicit=bool(state.web_mode),
     )
     cfg = effective_cfg
-    selected_sheet_names = [
-        str(info["sheet"]) for info in selected_infos
-    ]
+    selected_sheet_names = [str(info["sheet"]) for info in selected_infos]
     if file_entries:
         file_entries[0]["masking"] = {
             "selected_sheets": selected_sheet_names,
@@ -3021,7 +3078,9 @@ def _agent_daemon_url(state: DesktopState) -> str:
     return url
 
 
-def _load_session_token_map(state: DesktopState, opencode_session_id: str) -> dict[str, Any]:
+def _load_session_token_map(
+    state: DesktopState, opencode_session_id: str
+) -> dict[str, Any]:
     if not opencode_session_id:
         return {}
     from mgiaudit import agent_datasets
@@ -3082,9 +3141,7 @@ def _build_session_detail(
 
     overrides = overrides or {}
     oc_sid = str(session.get("opencode_session_id") or "").strip()
-    dataset_ids = (
-        agent_datasets.dataset_ids_for_session(oc_sid) if oc_sid else []
-    )
+    dataset_ids = agent_datasets.dataset_ids_for_session(oc_sid) if oc_sid else []
     tokens = _load_session_token_map(state, oc_sid) if oc_sid else {}
     pending = [
         turn
@@ -3113,9 +3170,7 @@ def _build_session_detail(
     messages = list(session.get("messages") or [])
     for index, turn in enumerate(turns):
         turn_key = str(
-            turn.get("turn_key")
-            or turn.get("prompt_message_id")
-            or f"turn_{index}"
+            turn.get("turn_key") or turn.get("prompt_message_id") or f"turn_{index}"
         )
         override = overrides.get(turn_key) or {}
         prompt_id = str(turn.get("prompt_message_id") or "")
@@ -3126,9 +3181,7 @@ def _build_session_detail(
             else (turn.get("question") or "")
         )
         files = (
-            override.get("files")
-            if "files" in override
-            else (turn.get("files") or [])
+            override.get("files") if "files" in override else (turn.get("files") or [])
         )
         messages.append(
             {
@@ -3148,20 +3201,14 @@ def _build_session_detail(
             override.get("kind") if "kind" in override else (turn.get("kind") or "qa")
         )
         harness = (
-            override.get("harness")
-            if "harness" in override
-            else turn.get("harness")
+            override.get("harness") if "harness" in override else turn.get("harness")
         )
-        masked = (
-            override.get("masked") if "masked" in override else turn.get("masked")
-        )
+        masked = override.get("masked") if "masked" in override else turn.get("masked")
         qa = override.get("qa") if "qa" in override else turn.get("qa")
         tools: list[dict[str, Any]] = []
         trace: list[dict[str, Any]] = []
         analysis: dict[str, Any] | None = None
-        turn_usage = (
-            override.get("usage") if "usage" in override else turn.get("usage")
-        )
+        turn_usage = override.get("usage") if "usage" in override else turn.get("usage")
         turn_timing = (
             override.get("timing") if "timing" in override else turn.get("timing")
         )
@@ -3495,21 +3542,33 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     }
     datasets: list[dict[str, Any]] = []
     doc_attachments: list[dict[str, Any]] = []
-    first_xlsx: tuple[
-        bytes,
-        str,
-        list[dict[str, Any]],
-        dict[str, dict[str, dict[str, Any]]],
-    ] | None = None
-    if uploads and tools_enabled:
-        desktop_jobs.set_stage("正在准备本地脱敏数据集…")
+    image_attachments: list[dict[str, str]] = []
+    first_xlsx: (
+        tuple[
+            bytes,
+            str,
+            list[dict[str, Any]],
+            dict[str, dict[str, dict[str, Any]]],
+        ]
+        | None
+    ) = None
+    if uploads and (tools_enabled or any(_is_image_attachment(t) for t in uploads)):
+        desktop_jobs.set_stage(
+            "正在准备本地脱敏数据集…" if tools_enabled else "正在准备图片附件…"
+        )
         desktop_jobs.checkpoint()
-    for index, target in enumerate(uploads if tools_enabled else []):
+    for index, target in enumerate(uploads):
         rel = (
             str(file_entries[index]["path"])
             if index < len(file_entries)
             else target.name
         )
+        if _is_image_attachment(target):
+            image_attachments.append(_image_data_attachment(target))
+            desktop_jobs.checkpoint()
+            continue
+        if not tools_enabled:
+            continue
         raw_masking = _attachment_masking_entry(masking_map, rel, target)
         if _is_doc_attachment(target):
             try:
@@ -3540,9 +3599,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         )
         if index < len(file_entries):
             file_entries[index]["masking"] = {
-                "selected_sheets": [
-                    str(info["sheet"]) for info in selected_infos
-                ],
+                "selected_sheets": [str(info["sheet"]) for info in selected_infos],
                 "states": selected_states,
             }
         if first_xlsx is None:
@@ -3559,9 +3616,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
                     filename=filename,
                     xlsx_bytes=xlsx_bytes,
                     cfg=dataset_cfg,
-                    sheet_spec=[
-                        str(info["sheet"]) for info in selected_infos
-                    ],
+                    sheet_spec=[str(info["sheet"]) for info in selected_infos],
                 )
             )
         except Exception as exc:  # noqa: BLE001
@@ -3571,16 +3626,14 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     _persist_session_tokens(state, oc_sid)
     if session.get("turns") and oc_sid:
         try:
-            history = list(
-                _build_session_detail(state, session).get("messages") or []
-            )
+            history = list(_build_session_detail(state, session).get("messages") or [])
         except Exception:  # noqa: BLE001 - fall back to legacy local history
             pass
 
     safe_question = agent_datasets.scrub_text(dataset_ids, question)
     harness_prompt = build_agent_harness_prompt(
         harness,
-        has_files=bool(datasets or doc_attachments),
+        has_files=bool(datasets or doc_attachments or image_attachments),
         workspace_instructions=workspace_instructions,
         skills=selected_skills,
     )
@@ -3591,10 +3644,15 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             "也不要声称读取了附件或工作区内容；只能基于已有对话作答。"
         )
         if uploads:
-            names = "、".join(item["name"] for item in file_entries)
-            prompt_parts.append(
-                f"【本次附件】{names}；由于工具调用已关闭，无法读取其内容。"
+            names = "、".join(
+                item["name"]
+                for index, item in enumerate(file_entries)
+                if index >= len(uploads) or not _is_image_attachment(uploads[index])
             )
+            if names:
+                prompt_parts.append(
+                    f"【本次附件】{names}；由于工具调用已关闭，无法读取其内容。"
+                )
     if datasets:
         lines = ["【本次附件数据集】"]
         for dataset in datasets:
@@ -3614,6 +3672,12 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
                 "请直接依据文档内容回答，勿声称读取了未提供的文件。",
             )
         )
+    if image_attachments:
+        names = "、".join(item["name"] for item in image_attachments)
+        prompt_parts.append(
+            f"【本次图片附件】{names}\n图片已随消息提供，请直接查看图片内容回答；"
+            "不要声称需要读取宿主文件路径。"
+        )
     if not reused_oc and history:
         summary = compact_session_summary(history, max_items=8, max_chars=1200)
         if summary.get("text"):
@@ -3628,7 +3692,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
     )
     desktop_jobs.set_stage(
         "正在由 OpenCode agent 分析…"
-        if datasets or doc_attachments
+        if datasets or doc_attachments or image_attachments
         else "正在由 OpenCode agent 生成回答…"
     )
     desktop_jobs.checkpoint()
@@ -3638,7 +3702,13 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         try:
             with state.lock:
                 state.session_approval_modes[oc_sid] = approval_mode
-            prompt_id = bridge.send_prompt(base, password, oc_sid, prompt_text)
+            prompt_id = (
+                bridge.send_prompt(
+                    base, password, oc_sid, prompt_text, files=image_attachments
+                )
+                if image_attachments
+                else bridge.send_prompt(base, password, oc_sid, prompt_text)
+            )
             bridge.wait_session(
                 base,
                 password,
@@ -3743,9 +3813,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
             masked_name, masked_rel = _write_output(
                 state, doc_artifact.output_name, doc_artifact.content
             )
-            svc.bind_run_output(
-                doc_artifact.run_id, masked_rel, state.layout["root"]
-            )
+            svc.bind_run_output(doc_artifact.run_id, masked_rel, state.layout["root"])
             masked_payload = {
                 "run_id": doc_artifact.run_id,
                 "output_name": masked_name,
@@ -4550,9 +4618,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/sessions":
                 self._json(200, {"sessions": desktop_sessions.list_sessions(state)})
                 return
-            session_stats_match = re.fullmatch(
-                r"/api/sessions/([^/]+)/stats", path
-            )
+            session_stats_match = re.fullmatch(r"/api/sessions/([^/]+)/stats", path)
             if session_stats_match:
                 sid = urllib.parse.unquote(session_stats_match.group(1))
                 session = desktop_sessions.load_session(state, sid)
@@ -4742,9 +4808,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     )
                     return
                 ip = str(self.client_address[0] if self.client_address else "")
-                ok, message = web_auth.login(
-                    str(payload.get("password") or ""), ip
-                )
+                ok, message = web_auth.login(str(payload.get("password") or ""), ip)
                 if not ok:
                     status = 429 if "频繁" in message else 401
                     self._json(status, {"ok": False, "error": message})
@@ -4840,6 +4904,18 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     ),
                 )
                 return
+            if path == "/api/workspace/inspect":
+                payload = self._read_json()
+                self._json(
+                    200,
+                    self._run_job(
+                        "正在读取工作区文件…",
+                        inspect_workspace_upload,
+                        state,
+                        str(payload.get("path") or ""),
+                    ),
+                )
+                return
             if path == "/api/doc/mask":
                 self._json(
                     200,
@@ -4872,9 +4948,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 filename = self.headers.get("X-Filename", "")
                 if not filename:
                     raise svc.GuiError("缺少文件名。")
-                query = urllib.parse.parse_qs(
-                    urllib.parse.urlsplit(self.path).query
-                )
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 run_id = str((query.get("run_id") or [""])[0])
                 self._json(
                     200,
@@ -4986,15 +5060,15 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 if existing is None:
                     self._error(404, "会话不存在或已被删除。")
                     return
-                history = list(_build_session_detail(state, existing).get("messages") or [])
+                history = list(
+                    _build_session_detail(state, existing).get("messages") or []
+                )
                 detail = desktop_sessions.compact_session(state, sid, history)
                 if detail is None:
                     self._error(404, "会话不存在或已被删除。")
                     return
                 reloaded = desktop_sessions.load_session(state, sid)
-                detail = (
-                    _build_session_detail(state, reloaded) if reloaded else detail
-                )
+                detail = _build_session_detail(state, reloaded) if reloaded else detail
                 self._json(
                     200,
                     {
@@ -5087,7 +5161,9 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 if isinstance(existing, dict):
                     oc_sid = str(existing.get("opencode_session_id") or "").strip()
                     owner_sessions_dir = (
-                        location.get("sessions_dir") if isinstance(location, dict) else None
+                        location.get("sessions_dir")
+                        if isinstance(location, dict)
+                        else None
                     )
                     desktop_sessions.clear_session_artifacts(
                         state, sid, sessions_dir=owner_sessions_dir
@@ -5165,9 +5241,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                 payload = self._read_json()
                 self._json(
                     200,
-                    pick_workspace_directory(
-                        state, str(payload.get("initial") or "")
-                    ),
+                    pick_workspace_directory(state, str(payload.get("initial") or "")),
                 )
                 return
             if path == "/api/workspace/upload":
@@ -5431,7 +5505,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_window:
         return 0
     print(
-        "[mgiaudit desktop] 后台守护进程已就绪；桌面界面请运行 ./mgiaudit-desktop 或 ./mgiaudit-rune-desktop。",
+        f"[mgiaudit desktop] 后台守护进程已就绪，请在浏览器打开 {url}。",
         flush=True,
     )
     return 0

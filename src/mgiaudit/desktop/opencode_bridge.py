@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -760,13 +761,18 @@ def delete_session(base: str, password: str, session_id: str) -> None:
         pass
 
 
-def send_prompt(base: str, password: str, session_id: str, text: str) -> str:
-    result = _rpc(
-        base,
-        "send_prompt",
-        {"session_id": session_id, "text": text},
-        timeout=30.0,
-    )
+def send_prompt(
+    base: str,
+    password: str,
+    session_id: str,
+    text: str,
+    *,
+    files: list[dict[str, Any]] | None = None,
+) -> str:
+    payload: dict[str, Any] = {"session_id": session_id, "text": text}
+    if files:
+        payload["files"] = files
+    result = _rpc(base, "send_prompt", payload, timeout=30.0)
     return str((result or {}).get("id") or "")
 
 
@@ -855,8 +861,44 @@ def _error_text(value: Any) -> str:
 
 _TRACE_TEXT_LIMIT = 3000
 _TRACE_OUTPUT_LIMIT = 1800
-_TRACE_INPUT_STRING_LIMIT = 800
+_TRACE_INPUT_STRING_LIMIT = 12000
 _TRACE_MAX_PARTS = 300
+_PYTHON_FORMAT_CACHE: dict[str, str] = {}
+
+
+def _format_python_code(code: str) -> str:
+    """Format Python tool code for display only; execution still uses the original."""
+    text = str(code or "")
+    if not text.strip():
+        return text
+    key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    cached = _PYTHON_FORMAT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    executable = shutil.which("ruff") or ""
+    if not executable:
+        candidate = Path(sys.executable).with_name("ruff")
+        if candidate.exists():
+            executable = str(candidate)
+    formatted = text
+    if executable:
+        try:
+            proc = subprocess.run(
+                [executable, "format", "--stdin-filename", "snippet.py", "-"],
+                input=text,
+                text=True,
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                formatted = proc.stdout
+        except (OSError, subprocess.SubprocessError):
+            formatted = text
+    if len(_PYTHON_FORMAT_CACHE) >= 128:
+        _PYTHON_FORMAT_CACHE.clear()
+    _PYTHON_FORMAT_CACHE[key] = formatted
+    return formatted
 
 
 def _clip_text(value: Any, limit: int) -> str:
@@ -1098,6 +1140,14 @@ def extract_turn(
                 raw_input = state.get("input")
                 if isinstance(raw_input, (dict, list)):
                     state_out["input"] = _trim_json_value(raw_input)
+                    if (
+                        "run_code" in name
+                        and isinstance(raw_input, dict)
+                        and isinstance(raw_input.get("code"), str)
+                    ):
+                        state_out["display_code"] = _format_python_code(
+                            raw_input["code"]
+                        )
                 elif raw_input is not None:
                     state_out["input"] = _clip_text(
                         raw_input, _TRACE_INPUT_STRING_LIMIT

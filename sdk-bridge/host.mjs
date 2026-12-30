@@ -271,10 +271,12 @@ async function dispatch(method, params = {}) {
     }
     case "send_prompt": {
       const oc = requireHost();
-      const result = await oc.sessions.prompt({
+      const input = {
         sessionID: String(params.session_id || ""),
         text: String(params.text ?? ""),
-      });
+      };
+      if (Array.isArray(params.files) && params.files.length) input.files = params.files;
+      const result = await oc.sessions.prompt(input);
       return { id: result?.id ? String(result.id) : "" };
     }
     case "interrupt_session": {

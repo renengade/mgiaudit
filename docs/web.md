@@ -1,6 +1,6 @@
 # Web 版部署
 
-Web 版把管理界面放进浏览器，后端仍由 Python 守护进程承担脱敏、vault、会话和 MCP 数据面；Agent 继续使用 `sdk-bridge` 内嵌的 `@opencode/sdk`。客户端不需要安装 Rune 桌面端或任何自研 exe。
+Web 版把管理界面放进浏览器，后端仍由 Python 守护进程承担脱敏、vault、会话和 MCP 数据面；Agent 继续使用 `sdk-bridge` 内嵌的 `@opencode/sdk`。客户端无需安装任何软件，浏览器直接访问即可。
 
 推荐拓扑：
 

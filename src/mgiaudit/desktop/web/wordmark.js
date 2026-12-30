@@ -1,5 +1,5 @@
 /* MGI Audit pixel pin-board wordmark.
- * Ported from the Rune desktop wordmark: 78x14 pin grid, 8 block-glyph letters,
+ * 78x14 pin grid, 8 block-glyph letters,
  * 3D pin extrusion, pointer tilt / hover sink, knock-and-settle physics,
  * and an idle reassembly wave.
  */

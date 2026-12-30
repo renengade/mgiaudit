@@ -11,12 +11,10 @@
 .opencode/
 output/
 data
-rune-desktop/
 wps-addon/
 tests/
 docs/
 CHANGELOG.md
-WINDOWS.md
 SANDBOX_MODE.md
 BUSINESS_TEST_REPORT.md
 sdk-bridge/node_modules/

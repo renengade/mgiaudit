@@ -62,7 +62,7 @@ def _top_parser() -> argparse.ArgumentParser:
             "  mgiaudit dry-run data/demo.xlsx\n"
             "  mgiaudit inspect data/demo.xlsx\n"
             "  mgiaudit mask data/demo.xlsx --policy policy.yaml\n"
-            "  ./mgiaudit-desktop          启动 Rune 原生桌面版\n"
+            "  ./mgiaudit-desktop          启动本地桌面版（浏览器访问）\n"
             "  mgiaudit vault dump --vault output/vault.enc --key .keys/master.key\n"
             "  mgiaudit selftest\n"
             "\n各子命令的完整参数请运行：mgiaudit <子命令> --help"

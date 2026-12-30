@@ -478,6 +478,52 @@ def _upload_web_file(base, headers, data: bytes, filename: str) -> dict:
     return json.loads(raw.decode())
 
 
+def test_image_attachment_data_uri(tmp_path):
+    png = tmp_path / "pasted.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    attachment = desktop_app._image_data_attachment(png)
+    assert attachment["name"] == "pasted.png"
+    assert attachment["uri"].startswith("data:image/png;base64,")
+
+
+def test_workspace_inspect_reads_document_in_place(web_server):
+    base, _state, workspace = web_server
+    status, cookie, _raw = _login(base)
+    assert status == 200
+    (workspace / "协议.docx").write_bytes(_web_docx_bytes())
+    headers = {"Cookie": cookie, "Content-Type": "application/json"}
+    payload = json.dumps({"path": "协议.docx"}, ensure_ascii=False).encode()
+    status, _headers, raw = _request(
+        base,
+        "/api/workspace/inspect",
+        method="POST",
+        data=payload,
+        headers=headers,
+    )
+    assert status == 200, raw.decode()
+    data = json.loads(raw.decode())
+    assert data["file_kind"] == "word"
+    assert data["filename"] == "协议.docx"
+    assert data["info"].get("candidates")
+    status, _headers, raw = _request(
+        base,
+        "/api/workspace/inspect",
+        method="POST",
+        data=payload,
+        headers=headers,
+    )
+    assert status == 200, raw.decode()
+    assert json.loads(raw.decode())["file_id"] == data["file_id"]
+    status, _headers, raw = _request(
+        base,
+        "/api/workspace/inspect",
+        method="POST",
+        data=json.dumps({"path": "../outside.docx"}).encode(),
+        headers=headers,
+    )
+    assert status == 400
+
+
 def test_web_agent_docx_attachment_requires_and_honors_explicit_masking(web_server):
     base, _state, workspace = web_server
     status, cookie, _raw = _login(base)

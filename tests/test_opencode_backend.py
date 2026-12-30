@@ -77,6 +77,24 @@ def test_build_config_isolates_provider_and_agent_permissions():
     )
 
 
+def test_send_prompt_forwards_image_attachments(monkeypatch):
+    captured: dict = {}
+
+    def fake_rpc(base, method, params, *, timeout=30.0):
+        captured.update({"base": base, "method": method, "params": params, "timeout": timeout})
+        return {"id": "msg_image_1"}
+
+    monkeypatch.setattr(opencode_bridge, "_rpc", fake_rpc)
+    files = [{"uri": "data:image/png;base64,AA==", "name": "image.png"}]
+    mid = opencode_bridge.send_prompt(
+        "http://opencode.test", "pw", "ses_1", "看看这张图", files=files
+    )
+    assert mid == "msg_image_1"
+    assert captured["method"] == "send_prompt"
+    assert captured["params"]["files"] == files
+    assert captured["params"]["text"] == "看看这张图"
+
+
 def test_mcp_server_exposes_tools_and_forwards_session(monkeypatch):
     init = mcp_server.handle(
         {
@@ -459,3 +477,39 @@ def test_extract_turn_keeps_long_trace_with_bash_and_edit_parts():
         )
         == "执行工具：edit · src/edit-target.py"
     )
+
+
+def test_extract_turn_attaches_formatted_run_code_display():
+    code = (
+        "obj = d.groupby('操作对象').agg(记录数=('ts','size'), "
+        "操作人数=('操作人','nunique')).reset_index()\n"
+        "obj['占比%'] = (obj['记录数']/len(d)*100).round(2)\n"
+    )
+    messages = [
+        {"id": "u1", "type": "user", "text": "统计"},
+        {
+            "id": "a1",
+            "type": "assistant",
+            "content": [
+                {
+                    "type": "tool",
+                    "id": "code_1",
+                    "name": "mgiaudit_run_code",
+                    "state": {
+                        "status": "completed",
+                        "input": {"code": code, "dataset_id": "ds_1"},
+                        "content": [{"type": "text", "text": "{}"}],
+                    },
+                },
+                {"type": "text", "text": "done"},
+            ],
+        },
+    ]
+    trace = opencode_bridge.extract_turn(messages, prompt_message_id="u1")["trace"][0]
+    assert trace["state"]["input"]["code"] == code
+    display = trace["state"]["display_code"]
+    if shutil.which("ruff"):
+        assert "\n    d.groupby(" in display
+        assert '\n    .agg(记录数=("ts", "size"), 操作人数=("操作人", "nunique"))' in display
+    else:
+        assert display == code

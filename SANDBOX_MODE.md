@@ -202,8 +202,7 @@ Harness > 技能 > 工作区规则 > 自定义指令）。守护进程在会话�
    解决缩放数值/日期 delta 在 agent 直接推理时的量级失真（预算判断、排序、
    阈值筛查）。出口仍是脱敏预览，泄漏面与方案 A 相同。注册映射
    （dataset_id ↔ run_id）存于工作区根 `sandbox-map.json`（agent 树外）。
-2. **sidecar 容器化**（Linux：bwrap/docker；Windows：独立本地用户，
-   说明文档见 WINDOWS.md 附录）：把 L2 从「可选」变「默认」。
+2. **sidecar 容器化**（Linux：bwrap/docker；Windows：独立本地用户）：把 L2 从「可选」变「默认」。
 3. **桌面 UI**：对话页方式切换增加「沙箱工作区分析」；下载页展示
    outputs/ 与还原状态；设置页增加沙箱策略开关（shell 白名单编辑）。
 
@@ -244,7 +243,6 @@ Harness > 技能 > 工作区规则 > 自定义指令）。守护进程在会话�
 | 审计 | 新事件类型写入 `audit.jsonl` | M1–M3 |
 | `harness.py` | 沙箱默认规则注入（`.mgiaudit/AGENTS.md` 写入） | M1 |
 | `business_eval.py` | `--backend` 与 A/B 报告 | M4 |
-| `rune-desktop`（Rust） | 会话模式选择 + outputs 展示（最小改动） | M4 |
 | `tests/` | `test_sandbox_mode.py`：权限矩阵、净化校验、还原、越界 deny | M1–M4 |
 
 里程碑（估）：
@@ -266,7 +264,7 @@ Harness > 技能 > 工作区规则 > 自定义指令）。守护进程在会话�
    `_column_restore_plan` 的冲突跳过 + ambiguous 报告，界面明示。
 4. **OpenCode 行为依赖**：permissions/external_directory 语义以当前 V2 文档为准，
    升级 OpenCode 版本时需回归 §8 的 `test_sandbox_mode.py` 权限矩阵用例。
-5. **Windows**：容器化暂不可用时依赖 L1+L3+L4；WINDOWS.md 补充独立用户运行说明。
+5. **Windows**：容器化暂不可用时依赖 L1+L3+L4；需补充独立用户运行说明。
 
 ## 10. 参考
 

@@ -28,23 +28,21 @@ mgiaudit version
 mgiaudit sample                              # 生成 data/demo.xlsx
 mgiaudit analyze data/demo.xlsx --mock       # 离线完整闭环
 OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键规律"
-./mgiaudit-desktop                           # 启动 Rune 原生桌面版
+./mgiaudit-desktop                           # 启动本地桌面版（浏览器访问）
 ```
 
-### 桌面版
+### 本地桌面版
 
-首次运行自动构建 Rune 原生客户端（需 Rust 工具链；Linux / WSL 需 `libxkbcommon0`、`libwayland-client0`）。
+`./mgiaudit-desktop` 启动本地后台守护进程并输出访问地址，在浏览器打开即可使用工作台。
 
-- 桌面壳参考 OpenCode Rune 桌面版布局：顶部应用菜单 / 命令面板 / 标签栏，左侧核心功能菜单与会话列表，圆角弹层设置（外观、输入与会话、Agent Harness、LLM API、工作区、脱敏策略、审计、关于），保留 mgiaudit 字标与全部脱敏 / 还原功能；默认 OpenCode Dark 主题。
 - 真实 Agent 对话使用官方 `@opencode/sdk` 进程内宿主（`sdk-bridge/`，不再依赖 `opencode` CLI；需要本机 Node.js ≥ 22，首次执行 `cd sdk-bridge && npm install`；可用 `MGIAUDIT_NODE_BIN` 指定 node）。
 - Agent 的文件读写与 bash 走会话级沙盒，`sandbox_bash` 依赖 bubblewrap（`sudo apt install bubblewrap`），缺失时拒绝执行。
-- Windows 原生客户端见 [WINDOWS.md](WINDOWS.md)；桌面功能与设置见 [docs/desktop.md](docs/desktop.md)。
 - 配置目录默认 Windows `%APPDATA%\mgiaudit-desktop`（WSL 后端为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop`），默认工作区 `%USERPROFILE%\Documents\mgiaudit`。
 - 后台守护进程：`./mgiaudit-desktop --no-window | --status | --quit`。
 
 ### Web 版（Docker Compose，Windows 终端部署）
 
-无需安装 Python、Node 或 Rune 桌面端，Windows 只需要 **Docker Desktop**（Linux 容器模式）。最终部署在 Windows 终端（PowerShell / CMD）完成；WSL 仅用于开发与测试，不需要进入 WSL 操作部署。
+无需安装 Python 或 Node，Windows 只需要 **Docker Desktop**（Linux 容器模式）。最终部署在 Windows 终端（PowerShell / CMD）完成；WSL 仅用于开发与测试，不需要进入 WSL 操作部署。
 
 #### Windows PowerShell 部署流程
 
@@ -251,10 +249,7 @@ Word / PDF / 表格脱敏和还原均为本地文件处理；`.doc` 旧格式不
 
 - [docs/web.md](docs/web.md) — Web 工作台、Docker Compose 部署、认证与容器沙盒
 - [docs/agent.md](docs/agent.md) — OpenCode Agent 核心、MCP 工具、沙盒与 Harness
-- [docs/desktop.md](docs/desktop.md) — 桌面端功能、交互与设置
 - [wps-addon/README.md](wps-addon/README.md) — WPS 表格插件安装、自动启动与使用说明
-- [rune-desktop/README.md](rune-desktop/README.md) — 原生端构建与环境变量
-- [WINDOWS.md](WINDOWS.md) — Windows 原生客户端
 - [tests/README.md](tests/README.md) — 测试与业务夹具
 - [CHANGELOG.md](CHANGELOG.md) — 变更记录
 
@@ -270,7 +265,6 @@ mgiaudit test                  # 三类业务数据的脱敏前后一致性测�
 
 ```text
 mgiaudit/
-├── rune-desktop/        # Rune 原生桌面（Rust）
 ├── deploy/              # Web 部署代理配置（Caddyfile）
 ├── Dockerfile           # Web 部署镜像
 ├── docker-compose.yml   # app + sandbox + proxy 编排

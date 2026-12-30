@@ -1,1 +1,1 @@
-"""mgiaudit native desktop backend package (HTTP daemon for the Rune shell)."""
+"""mgiaudit desktop backend package (HTTP daemon for the browser workspace)."""

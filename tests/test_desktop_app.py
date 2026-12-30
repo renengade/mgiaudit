@@ -1,4 +1,4 @@
-"""Tests for the Rune-style mgiaudit desktop app (stdlib server + XLSX masking)."""
+"""Tests for the mgiaudit desktop/web app (stdlib server + XLSX masking)."""
 
 from __future__ import annotations
 
