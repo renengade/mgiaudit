@@ -14,7 +14,8 @@ from mgiaudit import mcp_server
 from mgiaudit.desktop import opencode_bridge
 
 
-def test_build_config_isolates_provider_and_agent_permissions():
+def test_build_config_isolates_provider_and_agent_permissions(monkeypatch):
+    monkeypatch.setattr(opencode_bridge, "_provider_context_window", lambda *a: 0)
     llm = {
         "base_url": "https://example.test/v1",
         "model": "demo-model",
@@ -31,7 +32,10 @@ def test_build_config_isolates_provider_and_agent_permissions():
     assert config["model"] == "mgiaudit/desktop"
     assert agent["model"] == "mgiaudit/desktop"
     variants = config["providers"]["mgiaudit"]["models"]["desktop"]["variants"]
-    assert {item["id"] for item in variants} >= {"none", "low", "high", "xhigh"}
+    assert {item["id"] for item in variants} == {"off", "low", "high", "max"}
+    assert next(item for item in variants if item["id"] == "off")["settings"] == {
+        "reasoningEffort": "none"
+    }
     assert next(item for item in variants if item["id"] == "high")["settings"] == {
         "reasoningEffort": "high"
     }
@@ -74,6 +78,83 @@ def test_build_config_isolates_provider_and_agent_permissions():
     assert (
         other["providers"]["mgiaudit"]["settings"]["baseURL"]
         == "https://example.test/v1"
+    )
+
+
+def test_build_config_resolves_subscription_and_api_context_window(monkeypatch):
+    config, _digest = opencode_bridge.build_config(
+        {
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
+            "model": "deepseek-v4.1-flash",
+            "api_key": "sk-secret-value",
+        },
+        "http://127.0.0.1:12345",
+        python_exe="/venv/python",
+    )
+    assert (
+        config["providers"]["mgiaudit"]["models"]["desktop"]["limit"]["context"]
+        == 1_000_000
+    )
+
+    override, _digest = opencode_bridge.build_config(
+        {
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
+            "model": "deepseek-v4.1-flash",
+            "api_key": "sk-secret-value",
+            "context_window": 512000,
+        },
+        "http://127.0.0.1:12345",
+        python_exe="/venv/python",
+    )
+    assert (
+        override["providers"]["mgiaudit"]["models"]["desktop"]["limit"]["context"]
+        == 512000
+    )
+
+    monkeypatch.setattr(opencode_bridge, "_catalog_context_window", lambda *a: 0)
+    monkeypatch.setattr(
+        opencode_bridge, "_provider_context_window", lambda *a: 256000
+    )
+    api_config, _digest = opencode_bridge.build_config(
+        {
+            "base_url": "https://api.example.com/v1",
+            "model": "custom-model",
+            "api_key": "sk-secret-value",
+        },
+        "http://127.0.0.1:12345",
+        python_exe="/venv/python",
+    )
+    assert (
+        api_config["providers"]["mgiaudit"]["models"]["desktop"]["limit"]["context"]
+        == 256000
+    )
+
+
+def test_provider_model_context_window_metadata(monkeypatch):
+    from mgiaudit import llm_client
+
+    monkeypatch.setattr(
+        llm_client,
+        "_fetch_model_items",
+        lambda *a, **k: [
+            {
+                "id": "custom-model",
+                "top_provider": {"context_length": 1000000},
+            },
+            {"id": "other-model", "context_window": 32000},
+        ],
+    )
+    assert (
+        llm_client.model_context_window(
+            "https://api.example.com/v1", "sk-test", "custom-model"
+        )
+        == 1000000
+    )
+    assert (
+        llm_client.model_context_window(
+            "https://api.example.com/v1", "sk-test", "missing-model"
+        )
+        == 0
     )
 
 
@@ -309,6 +390,49 @@ def test_opencode_sdk_host_runs_session_with_mcp_tools(tmp_path, monkeypatch):
         opencode_bridge.shutdown()
         server.shutdown()
         server.server_close()
+
+
+def test_wait_session_reports_live_trace_and_stage(monkeypatch):
+    messages = [
+        {"id": "u1", "type": "user", "text": "hi"},
+        {
+            "id": "a1",
+            "type": "assistant",
+            "content": [
+                {
+                    "type": "reasoning",
+                    "text": "先检查数据结构",
+                    "time": {"created": 10, "completed": 20},
+                },
+                {
+                    "type": "tool",
+                    "id": "call_live",
+                    "name": "mgiaudit_run_code",
+                    "state": {
+                        "status": "running",
+                        "input": {"dataset_id": "ds_1", "code": "print(1)"},
+                    },
+                },
+            ],
+        },
+        {"id": "idle", "type": "idle", "outcome": "succeeded"},
+    ]
+    monkeypatch.setattr(opencode_bridge, "fetch_messages", lambda *a, **k: messages)
+    monkeypatch.setattr(opencode_bridge, "_rpc", lambda *a, **k: {"idle": True})
+    stages: list[str] = []
+    traces: list[list[dict]] = []
+    opencode_bridge.wait_session(
+        "http://127.0.0.1:1",
+        "pw",
+        "sid",
+        timeout=10,
+        on_progress=stages.append,
+        on_trace=traces.append,
+        prompt_message_id="u1",
+    )
+    assert stages and "执行工具" in stages[-1]
+    assert traces and [item["type"] for item in traces[-1]] == ["reasoning", "tool"]
+    assert traces[-1][1]["name"] == "mgiaudit_run_code"
 
 
 def test_extract_turn_handles_tools_text_and_errors():

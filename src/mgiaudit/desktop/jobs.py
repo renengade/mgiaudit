@@ -22,6 +22,7 @@ class DesktopJob:
         self._cancelled = False
         self._process: Any = None
         self.stage = ""
+        self.trace: list[dict[str, Any]] = []
         self.updated_at = time.time()
 
     @property
@@ -41,11 +42,17 @@ class DesktopJob:
                 "paused": self._paused,
                 "cancelled": self._cancelled,
                 "stage": self.stage,
+                "trace": list(self.trace),
             }
 
     def set_stage(self, stage: str) -> None:
         with self._cond:
             self.stage = str(stage)
+            self.updated_at = time.time()
+
+    def set_trace(self, trace: list[dict[str, Any]]) -> None:
+        with self._cond:
+            self.trace = list(trace)
             self.updated_at = time.time()
 
     def pause(self) -> None:
@@ -165,6 +172,12 @@ def set_stage(stage: str) -> None:
     job = current_job()
     if job is not None:
         job.set_stage(stage)
+
+
+def set_trace(trace: list[dict[str, Any]]) -> None:
+    job = current_job()
+    if job is not None:
+        job.set_trace(trace)
 
 
 @contextmanager

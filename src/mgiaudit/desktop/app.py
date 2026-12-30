@@ -2001,6 +2001,7 @@ def update_settings(state: DesktopState, payload: dict[str, Any]) -> dict[str, A
             "mode",
             "mock",
             "reasoning_effort",
+            "context_window",
         ):
             if key in llm_patch:
                 llm[key] = llm_patch[key]
@@ -3289,17 +3290,23 @@ def _build_session_detail(
     return detail
 
 
-_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+_REASONING_EFFORTS = {"off", "low", "high", "max"}
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_])@([^\s@]+)")
 
 
 def _normalise_agent_effort(value: Any) -> str | None:
     effort = str(value or "").strip().lower()
     if effort in {"", "default", "auto"}:
-        return ""
-    if effort in {"off", "disabled"}:
-        effort = "none"
-    return effort if effort in _REASONING_EFFORTS else None
+        return "off"
+    if effort in {"off", "none", "disabled"}:
+        return "off"
+    if effort in {"low", "minimal"}:
+        return "low"
+    if effort in {"high", "medium"}:
+        return "high"
+    if effort in {"max", "xhigh"}:
+        return "max"
+    return None
 
 
 def _resolve_workspace_mentions(state: DesktopState, text: str) -> list[str]:
@@ -3499,7 +3506,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
         if requested_effort is not None:
             effort = requested_effort
     if not thinking_enabled:
-        effort = "none"
+        effort = "off"
 
     def _new_oc_session() -> str:
         try:
@@ -3716,6 +3723,7 @@ def _agent_run_opencode(state: DesktopState, payload: dict[str, Any]) -> dict[st
                 timeout=timeout,
                 checkpoint=desktop_jobs.checkpoint,
                 on_progress=desktop_jobs.set_stage,
+                on_trace=desktop_jobs.set_trace,
                 prompt_message_id=prompt_id,
             )
             messages = bridge.fetch_messages(base, password, oc_sid)

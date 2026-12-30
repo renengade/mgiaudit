@@ -512,10 +512,10 @@ def test_policy_audit_and_workspace_settings(desktop_server):
     assert updated["llm"]["has_api_key"] is True
     assert "api_key" not in updated["llm"]
     assert updated["llm"]["model"] == "deepseek-chat"
-    assert updated["llm"]["reasoning_effort"] == "medium"
+    assert updated["llm"]["reasoning_effort"] == "high"
     saved = json.loads((home / "settings.json").read_text(encoding="utf-8"))
     assert saved["llm"]["api_key"] == "sk-test-secret"
-    assert saved["llm"]["reasoning_effort"] == "medium"
+    assert saved["llm"]["reasoning_effort"] == "high"
     assert saved["close_behavior"] == "quit"
     assert saved["ui"] == {"font_size": 15.5, "font_family": "mono"}
     assert saved["preferences"]["theme"] == "opencode"
@@ -830,8 +830,8 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
     settings = desktop_settings.load_settings()
     assert settings["close_behavior"] == "background"
     assert settings["llm"]["mode"] == "code"
-    assert settings["llm"]["reasoning_effort"] == ""
-    assert settings["ui"] == {"font_size": 13.5, "font_family": "sans"}
+    assert settings["llm"]["reasoning_effort"] == "off"
+    assert settings["ui"] == {"font_size": 16, "font_family": "sans"}
     assert settings["preferences"] == {
         "language": "zh",
         "theme": "opencode",
@@ -959,8 +959,8 @@ def test_settings_module_roundtrip(tmp_path, monkeypatch):
             },
         }
     )
-    assert normalized["ui"] == {"font_size": 13.5, "font_family": "sans"}
-    assert normalized["llm"]["reasoning_effort"] == ""
+    assert normalized["ui"] == {"font_size": 16, "font_family": "sans"}
+    assert normalized["llm"]["reasoning_effort"] == "off"
     assert normalized["harness"]["preset"] == "balanced"
     assert normalized["harness"]["history_messages"] == 1
     assert normalized["harness"]["general_knowledge"] == "hybrid"
@@ -1532,8 +1532,8 @@ def test_opencode_agent_backend_datasets_and_session_bridge(
     assert len(second["session"]["messages"]) == 4
     assert created == ["ses_oc_fake_1"]  # reused existing OpenCode session
     assert session_options == [
-        ("ses_oc_fake_1", "", True),
-        ("ses_oc_fake_1", "", True),
+        ("ses_oc_fake_1", "off", True),
+        ("ses_oc_fake_1", "off", True),
     ]
     assert "继续总结" in prompts[1]
     agent_datasets.clear_session("ses_oc_fake_1")

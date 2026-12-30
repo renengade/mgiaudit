@@ -1,42 +1,43 @@
 :root,
 html[data-theme="dark"] {
-  /* One Dark Pro palette */
-  --bg: #282c34;
-  --bg-elevated: #2c313a;
-  --sidebar: #21252b;
-  --surface: #2c313c;
-  --surface-2: #353b45;
-  --surface-3: #3e4451;
-  --input: #1e2228;
-  --border: #3e4451;
-  --border-soft: #323842;
-  --border-strong: #4b5263;
-  --text: #d7dae0;
-  --text-2: #abb2bf;
-  --muted: #7f848e;
-  --faint: #5c6370;
-  --accent: #61afef;
-  --accent-ink: #1e2228;
-  --accent-soft: rgba(97, 175, 239, 0.14);
-  --accent-line: rgba(97, 175, 239, 0.42);
-  --blue: #61afef;
-  --red: #e06c75;
-  --red-soft: rgba(224, 108, 117, 0.14);
-  --amber: #d19a66;
-  --amber-soft: rgba(209, 154, 102, 0.14);
-  --green: #98c379;
-  --green-soft: rgba(152, 195, 121, 0.14);
-  --purple: #c678dd;
-  --cyan: #56b6c2;
-  --yellow: #e5c07b;
-  --shadow: 0 22px 60px rgba(0, 0, 0, 0.42);
-  --shadow-sm: 0 5px 18px rgba(0, 0, 0, 0.22);
-  --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.18);
-  --glow: rgba(97, 175, 239, 0.08);
-  --glow-2: rgba(198, 120, 221, 0.05);
-  --primary-bg: #61afef;
-  --primary-fg: #1e2228;
-  --popup-text: #ffffff;
+  /* Dracula (OpenCode Dracula theme) palette */
+  --bg: #282a36;
+  --bg-elevated: #2d2f3b;
+  --sidebar: #21222c;
+  --surface: #282a36;
+  --surface-2: #343746;
+  --surface-3: #44475a;
+  --input: #21222c;
+  --border: #44475a;
+  --border-soft: #343746;
+  --border-strong: #6272a4;
+  --text: #f8f8f2;
+  --text-2: #d7dae0;
+  --muted: #6272a4;
+  --faint: #6272a4;
+  --accent: #bd93f9;
+  --accent-ink: #282a36;
+  --accent-soft: rgba(189, 147, 249, 0.16);
+  --accent-line: rgba(189, 147, 249, 0.55);
+  --blue: #8be9fd;
+  --red: #ff5555;
+  --red-soft: rgba(255, 85, 85, 0.16);
+  --amber: #ffb86c;
+  --amber-soft: rgba(255, 184, 108, 0.15);
+  --green: #50fa7b;
+  --green-soft: rgba(80, 250, 123, 0.14);
+  --purple: #bd93f9;
+  --cyan: #8be9fd;
+  --yellow: #f1fa8c;
+  --pink: #ff79c6;
+  --shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+  --shadow-sm: 0 5px 18px rgba(0, 0, 0, 0.28);
+  --card-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+  --glow: rgba(189, 147, 249, 0.07);
+  --glow-2: rgba(255, 121, 198, 0.05);
+  --primary-bg: #bd93f9;
+  --primary-fg: #282a36;
+  --popup-text: #f8f8f2;
   --radius-xs: 7px;
   --radius-sm: 10px;
   --radius-md: 14px;
@@ -75,6 +76,7 @@ html[data-theme="light"] {
   --purple: #8f5bb6;
   --cyan: #2f7f8a;
   --yellow: #9a771e;
+  --pink: #a0447c;
   --shadow: 0 24px 60px rgba(30, 40, 60, 0.14);
   --shadow-sm: 0 4px 16px rgba(30, 40, 60, 0.07);
   --card-shadow: 0 2px 10px rgba(30, 40, 60, 0.06);
@@ -1257,6 +1259,32 @@ input[type="checkbox"] {
   font-size: 11.5px;
 }
 
+.result-block-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.result-block-head .md-table-copy {
+  position: static;
+  width: 24px;
+  height: 24px;
+  border-color: transparent;
+  background: transparent;
+  opacity: 0.75;
+}
+
+.result-block-head .md-table-copy:hover,
+.result-block-head .md-table-copy:focus-visible {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+
+.result-block-head .md-table-copy::after {
+  top: calc(100% + 6px);
+  bottom: auto;
+}
+
 .result-table {
   border-collapse: collapse;
   width: 100%;
@@ -1522,7 +1550,7 @@ input[type="checkbox"] {
   overflow-wrap: anywhere;
   line-height: 1.65;
   color: var(--text-2);
-  font-size: 13px;
+  font-size: var(--chat-font-size, 16px);
 }
 
 .msg-meta {
@@ -2314,11 +2342,11 @@ input[type="checkbox"] {
   height: 100%;
 }
 
-.welcome-inner {
-  position: relative;
-  z-index: 1;
-  width: 100%;
-  max-width: 900px;
+ .welcome-inner {
+   position: relative;
+   z-index: 1;
+   width: 100%;
+   max-width: 1280px;
   padding: 24px 24px 32px;
   display: flex;
   flex-direction: column;
@@ -2360,13 +2388,14 @@ input[type="checkbox"] {
   padding: 26px 24px 12px;
 }
 
-.transcript-inner {
-  max-width: 840px;
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 22px;
-}
+ .transcript-inner {
+   width: 100%;
+   max-width: 1280px;
+   margin: 0 auto;
+   display: flex;
+   flex-direction: column;
+   gap: 22px;
+ }
 
 .chat-empty {
   padding: 60px 0;
@@ -2397,7 +2426,7 @@ input[type="checkbox"] {
 
 .msg-user-bubble .msg-content {
   color: var(--text);
-  font-size: 13.5px;
+  font-size: var(--chat-font-size, 16px);
   line-height: 1.65;
 }
 
@@ -2426,7 +2455,7 @@ input[type="checkbox"] {
 
 .msg-assistant .msg-content {
   color: var(--text);
-  font-size: 14px;
+  font-size: var(--chat-font-size, 16px);
   line-height: 1.75;
 }
 
@@ -2543,7 +2572,7 @@ input[type="checkbox"] {
 
 .agent-composer {
   width: 100%;
-  max-width: 840px;
+  max-width: 1280px;
   margin: 0 auto;
   padding: 12px 14px 10px;
   border: 1px solid var(--border-strong);
@@ -2811,10 +2840,6 @@ input[type="checkbox"] {
   color: var(--text);
 }
 
-.composer-error {
-  margin: 8px 2px 0;
-}
-
 @media (max-width: 860px) {
   .app-shell {
     display: flex;
@@ -2887,7 +2912,7 @@ input[type="checkbox"] {
 .msg-content.markdown {
   white-space: normal;
   color: var(--text);
-  font-size: 14px;
+  font-size: var(--chat-font-size, 16px);
   line-height: 1.75;
   overflow-wrap: anywhere;
 }
@@ -2904,37 +2929,61 @@ input[type="checkbox"] {
   margin: 0 0 10px;
 }
 
-.markdown .md-h {
-  margin: 14px 0 6px;
-  font-size: 15px;
+ .markdown .md-h {
+   margin: 14px 0 6px;
+   color: var(--purple);
+  font-size: 1.1em;
   font-weight: 650;
   letter-spacing: -0.01em;
 }
 
-.markdown strong {
-  color: var(--text);
-  font-weight: 650;
+ .markdown strong {
+   color: var(--amber);
+   font-weight: 650;
+ }
+
+ .markdown em {
+   color: var(--yellow);
+   font-style: italic;
+ }
+
+.markdown del {
+  color: var(--faint);
+  text-decoration-color: color-mix(in srgb, var(--red) 65%, transparent);
 }
 
-.markdown code {
-  padding: 1px 5px;
-  border: 1px solid var(--border-soft);
-  border-radius: 5px;
-  background: var(--surface-2);
-  color: var(--text-2);
+.markdown code,
+.markdown .md-inline-code {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--green);
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 0.95em;
+}
+
+.markdown code .ic-url {
+  color: var(--blue);
+}
+
+.markdown code .ic-number {
+  color: var(--amber);
+}
+
+.markdown code .ic-flag {
+  color: var(--purple);
 }
 
 .markdown .md-code {
   margin: 10px 0 12px;
   padding: 12px 14px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 8px;
   background: var(--input);
   color: var(--text-2);
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 0.9em;
   line-height: 1.65;
   overflow-x: auto;
   white-space: pre;
@@ -2944,76 +2993,179 @@ input[type="checkbox"] {
   padding: 0;
   border: 0;
   background: transparent;
+  color: inherit;
   font-size: inherit;
 }
 
-.tok-keyword {
-  color: var(--purple);
-}
+ .tok-keyword {
+   color: var(--pink);
+ }
 
-.tok-string {
-  color: var(--green);
-}
+ .tok-string {
+   color: var(--yellow);
+ }
 
-.tok-key {
-  color: var(--red);
-}
+ .tok-key {
+   color: var(--pink);
+ }
 
-.tok-number {
-  color: var(--amber);
-}
+ .tok-number {
+   color: var(--purple);
+ }
 
-.tok-comment {
-  color: var(--faint);
-  font-style: italic;
-}
+ .tok-comment {
+   color: var(--muted);
+   font-style: italic;
+ }
 
-.tok-function,
-.tok-variable {
-  color: var(--blue);
-}
+ .tok-function {
+   color: var(--green);
+ }
 
-.tok-builtin {
-  color: var(--yellow);
-}
+ .tok-variable {
+   color: var(--text);
+ }
+
+ .tok-builtin {
+   color: var(--cyan);
+ }
 
 .markdown .md-list {
   margin: 4px 0 10px;
-  padding-left: 20px;
+  padding-left: 22px;
 }
 
 .markdown .md-list li {
-  margin: 3px 0;
+  margin: 4px 0;
+  padding-left: 2px;
 }
 
-.markdown .md-quote {
-  margin: 8px 0 12px;
-  padding: 2px 0 2px 12px;
-  border-left: 2px solid var(--border-strong);
+ .markdown ul.md-list > li::marker {
+   color: var(--cyan);
+ }
+
+ .markdown ol.md-list > li::marker {
+   color: var(--purple);
+   font-weight: 600;
+ }
+
+.markdown .md-task {
+  color: var(--blue);
+  font-family: var(--mono);
+}
+
+.markdown .md-task.done {
+  color: var(--green);
+}
+
+.markdown .md-task-done {
   color: var(--muted);
 }
 
-.markdown .md-table-wrap {
+ .markdown .md-quote {
+   margin: 8px 0 12px;
+   padding: 4px 0 4px 12px;
+   border-left: 2px solid var(--muted);
+   border-radius: 0;
+   background: transparent;
+   color: var(--muted);
+ }
+
+.markdown .md-hr {
+  margin: 14px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+.markdown .md-table-block {
+  position: relative;
+  z-index: 1;
   margin: 10px 0 14px;
+}
+
+.markdown .md-table-wrap {
+  margin: 0;
   border: 1px solid var(--border-soft);
   border-radius: 10px;
   overflow-x: auto;
 }
 
+.md-table-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--surface) 86%, transparent);
+  color: var(--muted);
+  cursor: pointer;
+  opacity: 0.8;
+  transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.md-table-copy .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.md-table-copy:hover,
+.md-table-copy:focus-visible {
+  opacity: 1;
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.md-table-copy::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-3);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(3px);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.md-table-copy:hover::after,
+.md-table-copy:focus-visible::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+
 .markdown .md-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: 0.9em;
 }
 
 .markdown .md-table th {
   padding: 8px 11px;
   border-bottom: 1px solid var(--border-soft);
   background: var(--surface-2);
-  color: var(--muted);
-  font-weight: 550;
+  color: var(--blue);
+  font-weight: 600;
   text-align: left;
   white-space: nowrap;
+}
+
+.markdown .md-table th:last-child {
+  padding-right: 44px;
 }
 
 .markdown .md-table td {
@@ -3022,15 +3174,19 @@ input[type="checkbox"] {
   color: var(--text-2);
 }
 
+.markdown .md-table tbody tr:nth-child(even) {
+  background: color-mix(in srgb, var(--surface-2) 46%, transparent);
+}
+
 .markdown .md-table tr:last-child td {
   border-bottom: 0;
 }
 
-.markdown a {
-  color: var(--blue);
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
+ .markdown a {
+   color: var(--cyan);
+   text-decoration: underline;
+   text-underline-offset: 2px;
+ }
 
 /* ------------------------------------------------------------------ */
 /* Agent composer commands, running state, activity trace             */
@@ -3203,10 +3359,10 @@ input[type="checkbox"] {
   flex-direction: column;
   gap: 2px;
   margin: 4px 0 4px;
-  padding: 6px;
-  border: 1px solid var(--border-soft);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--surface) 74%, transparent);
+  padding: 4px 0 4px 12px;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 
 .trace-item {
@@ -3301,13 +3457,13 @@ input[type="checkbox"] {
   overflow-wrap: anywhere;
 }
 
-.trace-pre.code {
-  max-height: 280px;
-  border-color: var(--border);
-  background: #1b1f25;
-  color: var(--text-2);
-  white-space: pre;
-}
+ .trace-pre.code {
+   max-height: 280px;
+   border-color: var(--border);
+   background: var(--input);
+   color: var(--text-2);
+   white-space: pre;
+ }
 
 html[data-theme="light"] .trace-pre.code {
   background: var(--surface-2);
@@ -3477,6 +3633,14 @@ html[data-theme="light"] .trace-pre.code {
 
 .msg-assistant.pending .msg-body {
   padding: 13px 16px;
+}
+
+.msg-assistant.pending .activity-trace {
+  margin: 8px 0 0;
+}
+
+.msg-assistant.pending .activity-list {
+  margin-bottom: 0;
 }
 
 .agent-composer {
@@ -3837,7 +4001,7 @@ html[data-theme="light"] .trace-pre.code {
   display: flex;
   align-items: center;
   width: 100%;
-  max-width: 840px;
+  max-width: 1280px;
   margin: 8px auto 0;
 }
 
@@ -4098,11 +4262,11 @@ button.usage-context-btn[aria-expanded="true"] .usage-context-value {
 
 /* Chat content font size preference */
 .msg-assistant .msg-content {
-  font-size: var(--chat-font-size, 14px);
+  font-size: var(--chat-font-size, 16px);
 }
 
 .msg-user-bubble .msg-content {
-  font-size: var(--chat-font-size, 14px);
+  font-size: var(--chat-font-size, 16px);
 }
 
 /* Settings modal overlay (DeepSeek-style tabbed sheet) */

@@ -16,7 +16,7 @@ from mgiaudit.harness import DEFAULT_HARNESS, normalise_harness
 from mgiaudit.wincompat import secure_fd
 
 APP_DIR_NAME = "mgiaudit-desktop"
-DEFAULT_UI = {"font_size": 13.5, "font_family": "sans"}
+DEFAULT_UI = {"font_size": 16, "font_family": "sans"}
 DEFAULT_PREFERENCES = {
     "language": "zh",
     "theme": "opencode",
@@ -40,8 +40,29 @@ DEFAULT_LLM = {
     "timeout": 120.0,
     "mode": "code",
     "mock": False,
-    "reasoning_effort": "",
+    "reasoning_effort": "off",
+    "context_window": 0,
 }
+
+REASONING_EFFORTS = ("off", "low", "high", "max")
+_REASONING_EFFORT_ALIASES = {
+    "off": "off",
+    "none": "off",
+    "disabled": "off",
+    "low": "low",
+    "minimal": "low",
+    "high": "high",
+    "medium": "high",
+    "max": "max",
+    "xhigh": "max",
+}
+
+
+def normalise_reasoning_effort(value: object) -> str:
+    effort = str(value or "").strip().lower()
+    if effort in {"", "default", "auto"}:
+        return "off"
+    return _REASONING_EFFORT_ALIASES.get(effort, "off")
 
 
 def _is_windows_native() -> bool:
@@ -318,6 +339,9 @@ def _normalise_ui(raw: dict[str, Any]) -> dict[str, Any]:
         size = float(raw.get("font_size", default_size))
     except (TypeError, ValueError):
         size = default_size
+    # 13.5 was the old default; treat it as unmigrated unless explicitly changed.
+    if size == 13.5:
+        size = default_size
     if not (11.0 <= size <= 20.0):
         size = default_size
     family = str(raw.get("font_family") or DEFAULT_UI["font_family"]).lower()
@@ -389,14 +413,14 @@ def _normalise_llm(raw: dict[str, Any]) -> dict[str, Any]:
         "direct" if str(raw.get("mode") or "code").lower() == "direct" else "code"
     )
     llm["mock"] = bool(raw.get("mock", False))
-    effort = str(raw.get("reasoning_effort") or "").strip().lower()
-    if effort in {"default", "auto"}:
-        effort = ""
-    elif effort in {"off", "disabled"}:
-        effort = "none"
-    if effort not in {"", "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
-        effort = ""
-    llm["reasoning_effort"] = effort
+    llm["reasoning_effort"] = normalise_reasoning_effort(raw.get("reasoning_effort"))
+    try:
+        context_window = int(raw.get("context_window") or 0)
+    except (TypeError, ValueError):
+        context_window = 0
+    llm["context_window"] = (
+        context_window if 1024 <= context_window <= 20_000_000 else 0
+    )
     return llm
 
 

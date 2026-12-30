@@ -124,13 +124,12 @@ def test_llm_connection(
     return {"latency_ms": latency_ms, "reply": reply}
 
 
-def list_models(
+def _fetch_model_items(
     base_url: str,
     api_key: str,
     *,
     timeout: float = 8.0,
-) -> list[str]:
-    """Query an OpenAI-compatible ``/models`` endpoint and return model IDs."""
+) -> list[object]:
     base = str(base_url or "").strip().rstrip("/")
     key = str(api_key or "").strip()
     if not base:
@@ -147,7 +146,7 @@ def list_models(
     )
     try:
         with urllib.request.urlopen(
-            request, timeout=max(2.0, float(timeout))
+            request, timeout=max(1.0, float(timeout))
         ) as response:
             data = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -157,12 +156,80 @@ def list_models(
         raise LLMError(f"连接失败：{exc.reason}") from exc
     except Exception as exc:  # noqa: BLE001
         raise LLMError(f"获取模型列表失败：{exc}") from exc
+    if isinstance(data, list):
+        return data
     items = data.get("data") if isinstance(data, dict) else None
     if not isinstance(items, list) and isinstance(data, dict):
         items = data.get("models")
+    return items if isinstance(items, list) else []
+
+
+def _positive_context(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0
+    return number if 0 < number <= 20_000_000 else 0
+
+
+def _record_context_window(record: dict[str, object]) -> int:
+    for key in (
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_model_len",
+        "max_input_tokens",
+        "context",
+        "max_prompt_tokens",
+    ):
+        value = _positive_context(record.get(key))
+        if value:
+            return value
+    for key in ("limits", "limit", "top_provider", "capabilities"):
+        nested = record.get(key)
+        if isinstance(nested, dict):
+            value = _record_context_window(nested)
+            if value:
+                return value
+    return 0
+
+
+def model_context_window(
+    base_url: str,
+    api_key: str,
+    model: str,
+    *,
+    timeout: float = 4.0,
+) -> int:
+    """Read model context length from an OpenAI-compatible ``/models`` payload."""
+    target = str(model or "").strip().lower()
+    if not target:
+        return 0
+    for item in _fetch_model_items(base_url, api_key, timeout=timeout):
+        if not isinstance(item, dict):
+            continue
+        model_id = str(
+            item.get("id") or item.get("name") or item.get("model") or ""
+        ).strip().lower()
+        if model_id != target:
+            continue
+        return _record_context_window(item)
+    return 0
+
+
+def list_models(
+    base_url: str,
+    api_key: str,
+    *,
+    timeout: float = 8.0,
+) -> list[str]:
+    """Query an OpenAI-compatible ``/models`` endpoint and return model IDs."""
+    items = _fetch_model_items(base_url, api_key, timeout=timeout)
     models: list[str] = []
     seen: set[str] = set()
-    for item in items or []:
+    for item in items:
         if isinstance(item, dict):
             model_id = item.get("id") or item.get("name")
         else:
@@ -198,7 +265,9 @@ class OpenAICompatLLM(BaseLLM):
         self.timeout = timeout
         effort = str(reasoning_effort or "").strip().lower()
         self.reasoning_effort = (
-            effort if effort in {"minimal", "low", "medium", "high"} else ""
+            effort
+            if effort in {"minimal", "low", "medium", "high", "xhigh", "max"}
+            else ""
         )
 
     def chat(

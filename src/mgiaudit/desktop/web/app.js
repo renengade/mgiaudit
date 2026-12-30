@@ -57,7 +57,7 @@ function applyUiLanguage() {
 }
 
 function applyUiPreferences() {
-  const size = Math.max(11, Math.min(20, Number(S.settings?.ui?.font_size) || 14));
+  const size = Math.max(11, Math.min(20, Number(S.settings?.ui?.font_size) || 16));
   document.documentElement.style.setProperty('--chat-font-size', `${size}px`);
   applyUiLanguage();
 }
@@ -298,8 +298,15 @@ function tableHtml(preview, title = '结果预览') {
         .map((row) => `<tr>${row.map((cell) => `<td>${esc(fmtValue(cell))}</td>`).join('')}</tr>`)
         .join('')
     : `<tr><td colspan="${cols.length}" class="muted">没有结果行</td></tr>`;
+  const copyLabel = translateUiText('复制表格');
   return `<div class="result-block">
-    <div class="result-block-head"><span>${esc(title)}</span><span>${rows.length} 行 · ${cols.length} 列</span></div>
+    <div class="result-block-head">
+      <span>${esc(title)}</span>
+      <span class="result-block-actions">
+        <span>${rows.length} 行 · ${cols.length} 列</span>
+        <button class="md-table-copy" type="button" data-action="copy-table" data-tooltip="${esc(copyLabel)}" aria-label="${esc(copyLabel)}">${icon('copy')}</button>
+      </span>
+    </div>
     <table class="result-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>
   </div>`;
 }
@@ -545,11 +552,55 @@ function highlightCode(raw, rawLang = '', { preformatted = false } = {}) {
   return out;
 }
 
+function inlineCodeHtml(raw) {
+  const text = String(raw ?? '');
+  const re = /(https?:\/\/[^\s<>"']+)|\b(\d+(?:\.\d+)?(?:%|ms|s|k|m)?)\b|((?:^|\s)--?[A-Za-z][\w-]+)/g;
+  let out = '';
+  let last = 0;
+  let match;
+  while ((match = re.exec(text))) {
+    if (match.index > last) out += esc(text.slice(last, match.index));
+    const [token, url, number, flag] = match;
+    if (url) out += `<span class="ic-url">${esc(url)}</span>`;
+    else if (number) out += `<span class="ic-number">${esc(number)}</span>`;
+    else if (flag) {
+      const parts = flag.match(/^(\s*)(--?[A-Za-z][\w-]+)$/);
+      out += `${esc(parts ? parts[1] : '')}<span class="ic-flag">${esc(parts ? parts[2] : flag)}</span>`;
+    } else out += esc(token);
+    last = re.lastIndex;
+  }
+  if (last < text.length) out += esc(text.slice(last));
+  return `<code class="md-inline-code">${out}</code>`;
+}
+
 function inlineMarkdown(text) {
-  let out = esc(text);
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
-  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  const raw = String(text ?? '');
+  const tokens = [];
+  const stash = (html) => {
+    const marker = `\uE000${tokens.length}\uE001`;
+    tokens.push(html);
+    return marker;
+  };
+  let out = raw.replace(/`([^`\n]+)`/g, (_, code) => stash(inlineCodeHtml(code)));
+  out = out.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_, label, url) => stash(
+      `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`,
+    ),
+  );
+  out = out.replace(
+    /(^|[\s(])(https?:\/\/[^\s<>"'）)]+)/g,
+    (match, prefix, url) => `${prefix}${stash(
+      `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url)}</a>`,
+    )}`,
+  );
+  out = esc(out);
+  out = out.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
+  out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  out = out.replace(/(^|[^\w_])_([^_\n]+)_/g, '$1<em>$2</em>');
+  out = out.replace(/\uE000(\d+)\uE001/g, (_, index) => tokens[Number(index)] || '');
   return out;
 }
 
@@ -592,12 +643,16 @@ function markdownHtml(raw) {
         rows.push(splitRow(lines[i]));
         i += 1;
       }
+      const copyLabel = translateUiText('复制表格');
       out.push(
-        `<div class="md-table-wrap"><table class="md-table"><thead><tr>${headers
-          .map((cell) => `<th>${inlineMarkdown(cell)}</th>`)
-          .join('')}</tr></thead><tbody>${rows
-          .map((row) => `<tr>${row.map((cell) => `<td>${inlineMarkdown(cell)}</td>`).join('')}</tr>`)
-          .join('')}</tbody></table></div>`,
+        `<div class="md-table-block">
+          <button class="md-table-copy" type="button" data-action="copy-table" data-tooltip="${esc(copyLabel)}" aria-label="${esc(copyLabel)}">${icon('copy')}</button>
+          <div class="md-table-wrap"><table class="md-table"><thead><tr>${headers
+            .map((cell) => `<th>${inlineMarkdown(cell)}</th>`)
+            .join('')}</tr></thead><tbody>${rows
+            .map((row) => `<tr>${row.map((cell) => `<td>${inlineMarkdown(cell)}</td>`).join('')}</tr>`)
+            .join('')}</tbody></table></div>
+        </div>`,
       );
       continue;
     }
@@ -608,6 +663,11 @@ function markdownHtml(raw) {
       i += 1;
       continue;
     }
+    if (/^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line)) {
+      out.push('<hr class="md-hr">');
+      i += 1;
+      continue;
+    }
     const orderedItem = (value) => /^\s*\d+[.)]\s+/.test(value);
     const unorderedItem = (value) => /^\s*[-*+]\s+/.test(value);
     if (orderedItem(line) || unorderedItem(line)) {
@@ -615,10 +675,20 @@ function markdownHtml(raw) {
       const tag = ordered ? 'ol' : 'ul';
       const items = [];
       while (i < lines.length && (ordered ? orderedItem(lines[i]) : unorderedItem(lines[i]))) {
-        items.push(lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, ''));
+        let text = lines[i].replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '');
+        let prefix = '';
+        let cls = '';
+        const task = text.match(/^\[([ xX])\]\s+(.*)$/);
+        if (task) {
+          const done = task[1].toLowerCase() === 'x';
+          text = task[2];
+          prefix = `<span class="md-task${done ? ' done' : ''}" aria-hidden="true">${done ? '☑' : '☐'}</span> `;
+          if (done) cls = ' class="md-task-done"';
+        }
+        items.push(`<li${cls}>${prefix}${inlineMarkdown(text)}</li>`);
         i += 1;
       }
-      out.push(`<${tag} class="md-list">${items.map((item) => `<li>${inlineMarkdown(item)}</li>`).join('')}</${tag}>`);
+      out.push(`<${tag} class="md-list">${items.join('')}</${tag}>`);
       continue;
     }
     if (/^\s*>\s?/.test(line)) {
@@ -652,6 +722,32 @@ function markdownHtml(raw) {
     out.push(`<p class="md-p">${paragraph.map(inlineMarkdown).join('<br>')}</p>`);
   }
   return out.join('');
+}
+
+function markdownTableText(table) {
+  const rows = [];
+  for (const row of table?.querySelectorAll('tr') || []) {
+    const cells = [...row.children]
+      .filter((cell) => cell.tagName === 'TH' || cell.tagName === 'TD')
+      .map((cell) => String(cell.innerText ?? cell.textContent ?? '').replace(/\s+/g, ' ').trim());
+    if (cells.length) rows.push(cells.join('\t'));
+  }
+  return rows.join('\n');
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.left = '-9999px';
+  document.body.appendChild(area);
+  area.select();
+  document.execCommand('copy');
+  area.remove();
 }
 
 function exportedFilesFromMessage(message) {
@@ -1643,23 +1739,22 @@ function chatModelId() {
 }
 
 const CHAT_EFFORT_OPTIONS = [
-  ['', '默认'],
-  ['none', '关闭思考'],
-  ['minimal', '最低'],
+  ['off', '关闭'],
   ['low', '低'],
-  ['medium', '中'],
-  ['high', '高'],
-  ['xhigh', '极高'],
+  ['high', '中'],
+  ['max', '高'],
 ];
 
 function chatEffortLabel(value) {
-  const found = CHAT_EFFORT_OPTIONS.find(([key]) => key === String(value || ''));
-  return found ? found[1] : '默认';
+  const key = String(value || 'off');
+  const found = CHAT_EFFORT_OPTIONS.find(([item]) => item === key)
+    || CHAT_EFFORT_OPTIONS.find(([item]) => item === ({ none: 'off', minimal: 'low', medium: 'high', xhigh: 'max' })[key]);
+  return found ? found[1] : CHAT_EFFORT_OPTIONS[0][1];
 }
 
 function selectedChatEffort() {
   if (S.chat.effort !== null && S.chat.effort !== undefined) return String(S.chat.effort);
-  return String(S.settings?.llm?.reasoning_effort || '');
+  return String(S.settings?.llm?.reasoning_effort || 'off');
 }
 
 async function loadAvailableModels({ force = false } = {}) {
@@ -2941,9 +3036,6 @@ function chatComposerHtml() {
     const active = value === approval;
     return `<button class="composer-permission-option" type="button" role="menuitemradio" aria-checked="${active}" data-action="set-approval-mode" data-mode="${esc(value)}" title="${esc(desc)}">${icon(CHAT_APPROVAL_ICONS[value])}<span>${esc(label)}</span><span class="perm-check">${icon('check')}</span></button>`;
   }).join('');
-  const error = S.currentSessionId
-    ? S.sessionErrors[S.currentSessionId] || S.chat.error || ''
-    : S.chat.error || '';
   return `<div class="agent-composer" id="chat-composer">
     <div class="composer-popup" id="composer-popup" role="listbox" hidden></div>
     <div class="composer-attachments" ${attachments ? '' : 'hidden'}>${attachments}</div>
@@ -2976,7 +3068,6 @@ function chatComposerHtml() {
         ${sendButton}
       </div>
     </div>
-    ${error ? `<p class="form-error composer-error">${esc(error)}</p>` : ''}
   </div>`;
 }
 
@@ -3188,22 +3279,46 @@ function chatWelcomeHtml() {
   </section>`;
 }
 
+function pendingAssistantBodyHtml(run) {
+  return `<div class="pending-status">
+    <span class="pending-dots"><i></i><i></i><i></i></span>
+    <span class="pending-copy">正在分析并调用工具…</span>
+    <span class="pending-stage" data-run-stage="${esc(run.sessionId)}">${esc(run.stage || '')}</span>
+  </div>
+  ${renderActivityTrace(run.trace || [])}`;
+}
+
 function pendingAssistantHtml(run) {
-  return `<div class="msg msg-assistant pending">
+  return `<div class="msg msg-assistant pending" data-pending-assistant="${esc(run.sessionId)}">
     <span class="msg-avatar" aria-hidden="true">M</span>
-    <div class="msg-body">
-      <div class="pending-status">
-        <span class="pending-dots"><i></i><i></i><i></i></span>
-        <span class="pending-copy">正在分析并调用工具…</span>
-        <span class="pending-stage" data-run-stage="${esc(run.sessionId)}">${esc(run.stage || '')}</span>
-      </div>
-    </div>
+    <div class="msg-body">${pendingAssistantBodyHtml(run)}</div>
   </div>`;
 }
 
 function updateRunStageDom(run) {
   const node = document.querySelector(`[data-run-stage="${run.sessionId.replaceAll('"', '\\"')}"]`);
   if (node) node.textContent = run.stage || '';
+}
+
+function updatePendingAssistantTraceDom(run) {
+  const root = document.querySelector(`[data-pending-assistant="${run.sessionId.replaceAll('"', '\\"')}"]`);
+  const body = root?.querySelector('.msg-body');
+  if (!body) return;
+  const currentTrace = body.querySelector('.activity-trace');
+  const wasOpen = Boolean(currentTrace?.open);
+  const openItems = new Set(
+    [...body.querySelectorAll('.trace-item')]
+      .map((item, index) => (item.open ? index : -1))
+      .filter((index) => index >= 0),
+  );
+  body.innerHTML = pendingAssistantBodyHtml(run);
+  const nextTrace = body.querySelector('.activity-trace');
+  if (nextTrace && wasOpen) nextTrace.open = true;
+  if (nextTrace) {
+    [...nextTrace.querySelectorAll('.trace-item')].forEach((item, index) => {
+      if (openItems.has(index)) item.open = true;
+    });
+  }
 }
 
 function shortToolName(name) {
@@ -4122,6 +4237,14 @@ function startRunPolling(run) {
         run.stage = job.stage;
         updateRunStageDom(run);
       }
+      if (job && Array.isArray(job.trace)) {
+        const traceKey = JSON.stringify(job.trace);
+        if (traceKey !== run.traceKey) {
+          run.trace = job.trace;
+          run.traceKey = traceKey;
+          updatePendingAssistantTraceDom(run);
+        }
+      }
     } catch {
       /* polling is best effort */
     }
@@ -4271,6 +4394,8 @@ async function sendChat(explicitQuestion = null) {
     jobId: newJobId(),
     question,
     stage: '',
+    trace: [],
+    traceKey: '[]',
     startedAt: Date.now(),
     cancelled: false,
     timer: null,
@@ -5589,7 +5714,8 @@ function renderSettings() {
     model: settings.llm?.model || '',
     api_key: '',
     timeout: settings.llm?.timeout || 120,
-    reasoning_effort: settings.llm?.reasoning_effort || '',
+    reasoning_effort: settings.llm?.reasoning_effort || 'off',
+    context_window: Number(settings.llm?.context_window || 0),
     mode: settings.llm?.mode || 'code',
     mock: !!settings.llm?.mock,
     clear_api_key: false,
@@ -5605,7 +5731,7 @@ function renderSettings() {
   const languages = Object.fromEntries((options.language || ['zh', 'en']).map((value) => [value, languageLabels[value] || value]));
   const styles = { standard: '标准', concise: '简洁', detailed: '详细' };
   const filePolicies = { optional: '可选', preferred: '优先', required: '必需' };
-  const efforts = { '': '默认', none: '关闭思考', minimal: '最低', low: '低', medium: '中', high: '高', xhigh: '极高' };
+  const efforts = Object.fromEntries(CHAT_EFFORT_OPTIONS);
   const workspace = settings.workspace?.root || settings.workspace_dir || '';
 
   const tabs = [
@@ -5625,8 +5751,8 @@ function renderSettings() {
   const connected = !llm.mock && !!llm.has_api_key && !!String(llm.model || '').trim();
   const statusLabel = llm.mock ? '离线 Mock 模式' : connected ? '已连接' : '未配置 API 密钥';
   const theme = themeMode();
-  const fontSize = Math.round(Number(settings.ui?.font_size) || 14);
-  const fontChoices = Array.from(new Set([12, 13, 14, 15, 16, 18, fontSize])).sort((a, b) => a - b);
+  const fontSize = Math.round(Number(settings.ui?.font_size) || 16);
+  const fontChoices = Array.from(new Set([12, 13, 14, 15, 16, 18, 20, fontSize])).sort((a, b) => a - b);
   const workStepsMode = preferences.show_tools === false
     ? 'hidden'
     : (preferences.show_thinking === false ? 'tools' : 'standard');
@@ -5761,7 +5887,8 @@ function renderSettings() {
               <datalist id="model-list">${(S.models || []).map((model) => `<option value="${esc(model)}"></option>`).join('')}</datalist>
             </label>
             <label class="field"><span>超时（秒）</span><input id="llm-timeout" type="number" min="3" value="${esc(llm.timeout || 120)}"></label>
-            <label class="field"><span>思考强度</span><select id="llm-effort">${optionList(['', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'], llm.reasoning_effort || '', efforts)}</select></label>
+            <label class="field"><span>上下文窗口</span><input id="llm-context-window" type="number" min="1024" step="1024" value="${llm.context_window ? esc(llm.context_window) : ''}" placeholder="自动识别"></label>
+            <label class="field"><span>思考强度</span><select id="llm-effort">${optionList(CHAT_EFFORT_OPTIONS.map(([value]) => value), llm.reasoning_effort || 'off', efforts)}</select></label>
             <label class="field"><span>分析模式</span><select id="llm-mode">
               <option value="code" ${llm.mode !== 'direct' ? 'selected' : ''}>代码计算（推荐）</option>
               <option value="direct" ${llm.mode === 'direct' ? 'selected' : ''}>直接分析</option>
@@ -5915,7 +6042,8 @@ function readLlmForm() {
     model: $('#llm-model')?.value.trim() || '',
     api_key: $('#llm-key')?.value.trim() || '',
     timeout: Number($('#llm-timeout')?.value || 120),
-    reasoning_effort: $('#llm-effort')?.value || '',
+    reasoning_effort: $('#llm-effort')?.value || 'off',
+    context_window: Number($('#llm-context-window')?.value || 0) || 0,
     mode: $('#llm-mode')?.value || 'code',
     mock: !!$('#llm-mock')?.checked,
     clear_api_key: !!$('#llm-clear-key')?.checked,
@@ -5992,7 +6120,7 @@ async function saveGeneralSettings({ auto = false } = {}) {
     show_tools: showTools,
     show_thinking: showThinking,
   };
-  const ui = { font_size: Number($('#pref-font-size')?.value || 14) };
+  const ui = { font_size: Number($('#pref-font-size')?.value || 16) };
   const approval_mode = $('#pref-approval-mode')?.value || 'auto';
   const previousLanguage = currentUiLanguage();
   try {
@@ -6279,19 +6407,25 @@ document.addEventListener('click', async (event) => {
         const index = Number(target.dataset.index);
         const content = S.session?.messages?.[index]?.content || '';
         try {
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(content);
-          } else {
-            const area = document.createElement('textarea');
-            area.value = content;
-            area.style.position = 'fixed';
-            area.style.left = '-9999px';
-            document.body.appendChild(area);
-            area.select();
-            document.execCommand('copy');
-            area.remove();
-          }
+          await copyTextToClipboard(content);
           toast('已复制回答。');
+        } catch {
+          toast('复制失败。', 'error');
+        }
+        break;
+      }
+      case 'copy-table': {
+        const table = target.closest('.md-table-block, .result-block')?.querySelector('table');
+        const content = markdownTableText(table);
+        if (!content) break;
+        try {
+          await copyTextToClipboard(content);
+          const previous = target.innerHTML;
+          target.innerHTML = icon('check');
+          toast('已复制表格。');
+          setTimeout(() => {
+            if (target.isConnected) target.innerHTML = previous;
+          }, 1400);
         } catch {
           toast('复制失败。', 'error');
         }

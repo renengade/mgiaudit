@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 
@@ -110,12 +111,115 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+REASONING_EFFORTS = ("off", "low", "high", "max")
+_REASONING_EFFORT_VALUES = {"off": "none", "low": "low", "high": "high", "max": "max"}
+_CONTEXT_CACHE: dict[str, tuple[float, int]] = {}
+_DEFAULT_CONTEXT_WINDOW = 128000
+
+
+def _normalise_effort(value: Any) -> str:
+    effort = str(value or "").strip().lower()
+    if effort in {"off", "none", "disabled"}:
+        return "off"
+    if effort in {"low", "minimal"}:
+        return "low"
+    if effort in {"high", "medium"}:
+        return "high"
+    if effort in {"max", "xhigh"}:
+        return "max"
+    return ""
+
+
+def _catalog_context_window(base_url: str, model: str) -> int:
+    host = (urllib.parse.urlsplit(base_url).hostname or "").lower()
+    if host.endswith("opencode.ai"):
+        catalog_file = "opencode.json"
+    elif host.endswith("openai.com"):
+        catalog_file = "openai.json"
+    elif host.endswith("anthropic.com"):
+        catalog_file = "anthropic.json"
+    else:
+        return 0
+    path = (
+        SDK_BRIDGE_DIR
+        / "node_modules"
+        / "@opencode"
+        / "ai"
+        / "dist"
+        / "providers"
+        / "catalog"
+        / catalog_file
+    )
+    try:
+        catalog = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    target = model.strip().lower()
+    for section in catalog.values():
+        if not isinstance(section, dict):
+            continue
+        for name, info in section.items():
+            if str(name).lower() != target or not isinstance(info, dict):
+                continue
+            limits = info.get("limits") if isinstance(info.get("limits"), dict) else {}
+            try:
+                value = int(limits.get("context") or 0)
+            except (TypeError, ValueError):
+                value = 0
+            if 0 < value <= 20_000_000:
+                return value
+    return 0
+
+
+def _provider_context_window(base_url: str, api_key: str, model: str) -> int:
+    if not api_key:
+        return 0
+    cache_key = hashlib.sha256(
+        f"{base_url}|{model}|{api_key}".encode("utf-8")
+    ).hexdigest()
+    cached = _CONTEXT_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < 300:
+        return cached[1]
+    value = 0
+    try:
+        from mgiaudit.llm_client import model_context_window
+
+        value = int(model_context_window(base_url, api_key, model, timeout=4.0) or 0)
+    except Exception:  # noqa: BLE001 - provider metadata is best effort
+        value = 0
+    if 0 < value <= 20_000_000:
+        _CONTEXT_CACHE[cache_key] = (time.monotonic(), value)
+        return value
+    return 0
+
+
+def _resolve_context_window(
+    llm_settings: dict[str, Any], base_url: str, model: str
+) -> int:
+    for raw in (
+        llm_settings.get("context_window"),
+        os.environ.get("MGIAUDIT_CONTEXT_WINDOW"),
+    ):
+        try:
+            value = int(raw or 0)
+        except (TypeError, ValueError):
+            value = 0
+        if 0 < value <= 20_000_000:
+            return value
+    catalog_value = _catalog_context_window(base_url, model)
+    if catalog_value:
+        return catalog_value
+    api_key = str(llm_settings.get("api_key") or "").strip()
+    provider_value = _provider_context_window(base_url, api_key, model)
+    return provider_value or _DEFAULT_CONTEXT_WINDOW
 
 
 def _model_variants() -> list[dict[str, Any]]:
     return [
-        {"id": effort, "settings": {"reasoningEffort": effort}}
+        {
+            "id": effort,
+            "settings": {"reasoningEffort": _REASONING_EFFORT_VALUES[effort]},
+        }
         for effort in REASONING_EFFORTS
     ]
 
@@ -141,15 +245,7 @@ def build_config(
     # Reasoning effort / tools are switched per session, so changing them does
     # not restart the shared SDK host or interrupt other running sessions.
     model_ref = "mgiaudit/desktop"
-    try:
-        context_limit = int(
-            llm_settings.get("context_window")
-            or os.environ.get("MGIAUDIT_CONTEXT_WINDOW")
-            or 128000
-        )
-    except (TypeError, ValueError):
-        context_limit = 128000
-    context_limit = max(1, context_limit)
+    context_limit = _resolve_context_window(llm_settings, base_url, model)
     python = python_exe or os.environ.get("MGIAUDIT_MCP_PYTHON") or _python_exe()
     root = str(_project_root())
     mcp_env = {
@@ -667,7 +763,7 @@ def client(llm_settings: dict[str, Any], daemon_url: str) -> tuple[str, str]:
 
 
 def _model_ref(effort: str = "") -> dict[str, Any]:
-    effort = str(effort or "").strip().lower()
+    effort = _normalise_effort(effort)
     model: dict[str, Any] = {"id": "desktop", "providerID": "mgiaudit"}
     if effort in REASONING_EFFORTS:
         model["variant"] = effort
@@ -791,27 +887,56 @@ def wait_session(
     timeout: float = 600.0,
     checkpoint: Callable[[], None] | None = None,
     on_progress: Callable[[str], None] | None = None,
+    on_trace: Callable[[list[dict[str, Any]]], None] | None = None,
     prompt_message_id: str = "",
 ) -> None:
     deadline = time.monotonic() + max(5.0, float(timeout))
     last_stage = ""
+    last_trace_key = ""
     next_probe = 0.0
     while True:
         if checkpoint is not None:
             checkpoint()
-        if on_progress is not None and time.monotonic() >= next_probe:
+        if (
+            on_progress is not None or on_trace is not None
+        ) and time.monotonic() >= next_probe:
             next_probe = time.monotonic() + 1.0
+            live: list[dict[str, Any]] | None = None
             try:
                 live = fetch_messages(base, password, session_id)
-                stage = describe_activity(live, prompt_message_id=prompt_message_id)
             except Exception:  # noqa: BLE001 - progress is best effort
+                live = None
+            if live is not None:
                 stage = ""
-            if stage and stage != last_stage:
-                last_stage = stage
                 try:
-                    on_progress(stage)
+                    stage = describe_activity(live, prompt_message_id=prompt_message_id)
                 except Exception:  # noqa: BLE001
                     pass
+                if on_progress is not None and stage and stage != last_stage:
+                    last_stage = stage
+                    try:
+                        on_progress(stage)
+                    except Exception:  # noqa: BLE001
+                        pass
+                if on_trace is not None:
+                    trace: list[dict[str, Any]] = []
+                    try:
+                        extracted = extract_turn(
+                            live, prompt_message_id=prompt_message_id
+                        )
+                        trace = list(extracted.get("trace") or [])
+                    except Exception:  # noqa: BLE001 - trace is best effort
+                        trace = []
+                    if trace:
+                        key = json.dumps(
+                            trace, ensure_ascii=False, sort_keys=True, default=str
+                        )
+                        if key != last_trace_key:
+                            last_trace_key = key
+                            try:
+                                on_trace(trace)
+                            except Exception:  # noqa: BLE001
+                                pass
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             interrupt_session(base, password, session_id)
@@ -880,7 +1005,7 @@ def _format_python_code(code: str) -> str:
         candidate = Path(sys.executable).with_name("ruff")
         if candidate.exists():
             executable = str(candidate)
-    formatted = text
+    formatted = ""
     if executable:
         try:
             proc = subprocess.run(
@@ -888,13 +1013,15 @@ def _format_python_code(code: str) -> str:
                 input=text,
                 text=True,
                 capture_output=True,
-                timeout=3.0,
+                timeout=15.0,
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 formatted = proc.stdout
         except (OSError, subprocess.SubprocessError):
-            formatted = text
+            formatted = ""
+    if not formatted:
+        return text
     if len(_PYTHON_FORMAT_CACHE) >= 128:
         _PYTHON_FORMAT_CACHE.clear()
     _PYTHON_FORMAT_CACHE[key] = formatted
