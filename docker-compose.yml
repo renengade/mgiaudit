@@ -4,7 +4,7 @@ services:
       context: .
       args:
         INSTALL_OCR: ${INSTALL_OCR:-false}
-    image: mgiaudit-web:latest
+    image: ${MGIAUDIT_IMAGE:-ghcr.io/renengade/mgiaudit:latest}
     environment:
       MGIAUDIT_DESKTOP_HOME: /data
       MGIAUDIT_WEB_MODE: "1"
@@ -41,7 +41,7 @@ services:
       - ALL
 
   sandbox:
-    image: mgiaudit-web:latest
+    image: ${MGIAUDIT_IMAGE:-ghcr.io/renengade/mgiaudit:latest}
     command: ["python", "-m", "mgiaudit.sandbox_runner"]
     environment:
       MGIAUDIT_SANDBOX_JOBS: /sandbox/jobs

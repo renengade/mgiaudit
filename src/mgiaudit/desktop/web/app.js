@@ -869,12 +869,13 @@ function exportedFilesFromMessage(message) {
   modelsMessage: '',
   settingsTab: 'general',
   settingsOpen: false,
+  archivedLimit: 5,
   agentError: '',
   uiLanguage: null,
 };
 
 let agentAutoSaveTimer = null;
-const SETTINGS_TAB_IDS = new Set(['general', 'models', 'plugins', 'agent', 'policy', 'audit', 'about']);
+const SETTINGS_TAB_IDS = new Set(['general', 'models', 'plugins', 'agent', 'policy', 'audit', 'archived', 'about']);
 const GENERAL_AUTOSAVE_IDS = new Set([
   'pref-approval-mode',
   'pref-language',
@@ -1017,12 +1018,6 @@ function updateShell() {
   applySidebarState();
 }
 
-const ARCHIVED_OPEN_KEY = 'mgiaudit_web_archived_open';
-
-function isArchivedOpen() {
-  return localStorage.getItem(ARCHIVED_OPEN_KEY) !== '0';
-}
-
 function activeWorkspaceRoot() {
   return String(S.settings?.workspace?.root || S.settings?.workspace_dir || '').trim();
 }
@@ -1048,16 +1043,16 @@ function sessionWorkspaceLabel(item) {
   );
 }
 
-function sessionRowHtml(item, archived) {
+function sessionRowHtml(item) {
   const active = item.id === S.currentSessionId;
   const running = !!S.activeRuns[item.id];
-  const pinned = !!item.pinned && !archived;
+  const pinned = !!item.pinned;
   const workspaceLabel = sessionWorkspaceLabel(item);
   const title = String(item.title || '新会话');
   const tooltip = workspaceLabel ? `${title} · ${item.workspace_dir || workspaceLabel}` : title;
-  return `<div class="sb-session ${active ? 'current' : ''} ${archived ? 'archived' : ''} ${pinned ? 'pinned' : ''} ${running ? 'running' : ''}" data-session-id="${esc(item.id)}">
+  return `<div class="sb-session ${active ? 'current' : ''} ${pinned ? 'pinned' : ''} ${running ? 'running' : ''}" data-session-id="${esc(item.id)}">
     <button class="sb-session-main" type="button" data-action="select-session" data-id="${esc(item.id)}" title="${esc(tooltip)}">
-      ${running ? '<span class="sb-run-dot" aria-label="运行中"></span>' : icon(archived ? 'archive' : pinned ? 'pin' : 'chat')}<span class="sb-session-text"><span class="sb-session-title">${esc(title)}</span>${workspaceLabel ? `<span class="sb-session-workspace">${esc(workspaceLabel)}</span>` : ''}</span>
+      ${running ? '<span class="sb-run-dot" aria-label="运行中"></span>' : icon(pinned ? 'pin' : 'chat')}<span class="sb-session-text"><span class="sb-session-title">${esc(title)}</span>${workspaceLabel ? `<span class="sb-session-workspace">${esc(workspaceLabel)}</span>` : ''}</span>
     </button>
     <div class="sb-session-actions">
       <button class="sb-action sb-session-more" type="button" data-action="toggle-session-menu" data-id="${esc(item.id)}" title="会话操作" aria-label="会话操作" aria-haspopup="menu">${icon('more')}</button>
@@ -1127,30 +1122,9 @@ function renderSidebarSessions() {
       if (ap !== bp) return bp - ap;
       return byUpdated(a, b);
     });
-  const archived = all
-    .filter((item) => !!item.archived_at)
-    .sort((a, b) => String(b.archived_at || b.updated_at || '').localeCompare(String(a.archived_at || a.updated_at || '')));
-
   container.innerHTML = active.length
-    ? active.map((item) => sessionRowHtml(item, false)).join('')
+    ? active.map((item) => sessionRowHtml(item)).join('')
     : '<div class="sb-empty">还没有进行中的会话</div>';
-
-  const wrap = $('#sidebar-archived-wrap');
-  const archivedContainer = $('#sidebar-archived');
-  const toggle = $('#archived-toggle');
-  const count = $('#archived-count');
-  if (!wrap || !archivedContainer) return;
-  wrap.hidden = archived.length === 0;
-  if (count) count.textContent = String(archived.length);
-  const open = archived.length > 0 && isArchivedOpen();
-  archivedContainer.hidden = !open;
-  archivedContainer.innerHTML = archived.map((item) => sessionRowHtml(item, true)).join('');
-  if (toggle) toggle.setAttribute('aria-expanded', String(open));
-}
-
-function toggleArchived() {
-  localStorage.setItem(ARCHIVED_OPEN_KEY, isArchivedOpen() ? '0' : '1');
-  renderSidebarSessions();
 }
 
 function applyTheme() {
@@ -3689,6 +3663,15 @@ function fmtMessageTime(value) {
   return `${year}${month}月${day}日 ${hh}:${mm}`;
 }
 
+function fmtArchivedTime(value) {
+  if (!value) return '';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return fmtTime(value);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
+}
+
 function messageUsageHtml(message) {
   const usage = message?.usage;
   if (!usage || !(Number(usage.total) > 0)) return '';
@@ -4146,6 +4129,111 @@ async function pinSession(id) {
   }
 }
 
+function archivedSessions() {
+  return (S.sessions || [])
+    .filter((item) => !!item.archived_at)
+    .sort((a, b) => String(b.archived_at || b.updated_at || '').localeCompare(String(a.archived_at || a.updated_at || '')));
+}
+
+function archivedHtml() {
+  const archived = archivedSessions();
+  const limit = Math.max(5, Number(S.archivedLimit) || 5);
+  const visible = archived.slice(0, limit);
+  const rows = visible
+    .map((item) => `<div class="archived-row">
+      <span class="archived-row-icon" aria-hidden="true">${icon('chat')}</span>
+      <div class="archived-row-copy">
+        <strong>${esc(item.title || '新会话')}</strong>
+        <span>${esc(fmtArchivedTime(item.archived_at || item.updated_at || item.created_at))}</span>
+      </div>
+      <div class="archived-row-actions">
+        <button class="btn btn-small" type="button" data-action="restore-archived-session" data-id="${esc(item.id)}">恢复</button>
+        <button class="btn btn-small btn-danger" type="button" data-action="delete-archived-session" data-id="${esc(item.id)}">永久删除</button>
+      </div>
+    </div>`)
+    .join('');
+  const more = archived.length > visible.length
+    ? `<div class="archived-more"><button class="btn btn-small" type="button" data-action="archived-show-more">显示更多</button></div>`
+    : '';
+  return `<section class="archived-page">
+    <div class="archived-page-head">
+      <div>
+        <h2>已归档</h2>
+        <p>查看、恢复或永久删除已归档任务</p>
+      </div>
+      ${archived.length ? '<button class="btn btn-danger archived-clear" type="button" data-action="delete-all-archived">全部删除</button>' : ''}
+    </div>
+    ${archived.length
+      ? `<div class="archived-list-card">${rows}${more}</div>`
+      : '<div class="archived-list-card archived-empty">暂无已归档会话</div>'}
+  </section>`;
+}
+
+async function restoreArchivedSession(id) {
+  try {
+    const data = await api('/api/sessions/archive', {
+      method: 'POST',
+      json: { id, archived: false },
+    });
+    S.sessions = data.sessions || [];
+    renderSidebarSessions();
+    if (S.settingsOpen && S.settingsTab === 'archived') renderSettings();
+    toast('会话已恢复。');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function deleteArchivedSession(id) {
+  const item = archivedSessions().find((entry) => entry.id === id);
+  const ok = await confirmModal(
+    '永久删除会话',
+    `将永久删除「${item?.title || '已归档会话'}」，会话、沙盒和本地还原映射将一并清理，且不可恢复。`,
+    '永久删除',
+    true,
+  );
+  if (!ok) return;
+  try {
+    const data = await api('/api/sessions/delete', { method: 'POST', json: { id } });
+    S.sessions = data.sessions || [];
+    delete S.drafts[id];
+    delete S.sessionErrors[id];
+    renderSidebarSessions();
+    if (S.settingsOpen && S.settingsTab === 'archived') renderSettings();
+    toast('已永久删除会话。');
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+async function deleteAllArchivedSessions() {
+  const archived = archivedSessions();
+  if (!archived.length) return;
+  const ok = await confirmModal(
+    '永久删除全部已归档会话',
+    `将永久删除 ${archived.length} 个已归档会话，无法恢复。`,
+    '全部删除',
+    true,
+  );
+  if (!ok) return;
+  try {
+    for (const item of archived) {
+      const data = await api('/api/sessions/delete', { method: 'POST', json: { id: item.id } });
+      S.sessions = data.sessions || S.sessions;
+      delete S.drafts[item.id];
+      delete S.sessionErrors[item.id];
+    }
+    S.archivedLimit = 5;
+    renderSidebarSessions();
+    if (S.settingsOpen && S.settingsTab === 'archived') renderSettings();
+    toast('已删除全部归档会话。');
+  } catch (err) {
+    renderSidebarSessions();
+    if (S.settingsOpen && S.settingsTab === 'archived') renderSettings();
+    toast(err.message, 'error');
+  }
+}
+
 async function archiveSession(id) {
   const current = S.sessions.find((item) => item.id === id);
   const archived = !(current && current.archived_at);
@@ -4155,7 +4243,6 @@ async function archiveSession(id) {
       json: { id, archived },
     });
     S.sessions = data.sessions || [];
-    if (archived) localStorage.setItem(ARCHIVED_OPEN_KEY, '1');
     if (S.currentSessionId === id && archived) {
       saveChatDraft();
       S.currentSessionId = null;
@@ -4164,7 +4251,7 @@ async function archiveSession(id) {
     }
     renderSidebarSessions();
     if (S.view === 'chat') renderChat();
-    toast(archived ? '会话已归档，可在「已归档」中查看或恢复。' : '会话已恢复。');
+    toast(archived ? '会话已归档，可在设置「已归档」中恢复。' : '会话已恢复。');
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -5800,6 +5887,7 @@ function renderSettings() {
     { id: 'agent', label: 'Agent 预设', icon: 'shield' },
     { id: 'policy', label: '脱敏策略', icon: 'sliders' },
     { id: 'audit', label: '审计日志', icon: 'list' },
+    { id: 'archived', label: '已归档', icon: 'archive' },
     { id: 'about', label: '关于 MGI AUDIT', icon: 'list' },
   ];
   const allowedTabs = new Set(tabs.map((item) => item.id));
@@ -6043,6 +6131,8 @@ function renderSettings() {
     content = policyHtml();
   } else if (activeTab === 'audit') {
     content = auditHtml();
+  } else if (activeTab === 'archived') {
+    content = archivedHtml();
   } else {
     content = `
       <section class="settings-card">
@@ -6456,9 +6546,6 @@ document.addEventListener('click', async (event) => {
         await loadSessions();
         if (S.view === 'chat') renderChat();
         break;
-      case 'toggle-archived':
-        toggleArchived();
-        break;
       case 'new-session':
         await newSession();
         break;
@@ -6514,6 +6601,19 @@ document.addEventListener('click', async (event) => {
       case 'session-menu-archive':
         closeSessionMenu();
         await archiveSession(target.dataset.id);
+        break;
+      case 'restore-archived-session':
+        await restoreArchivedSession(target.dataset.id);
+        break;
+      case 'delete-archived-session':
+        await deleteArchivedSession(target.dataset.id);
+        break;
+      case 'delete-all-archived':
+        await deleteAllArchivedSessions();
+        break;
+      case 'archived-show-more':
+        S.archivedLimit = Math.max(5, Number(S.archivedLimit) || 5) + 5;
+        renderSettings();
         break;
       case 'session-menu-rename':
         closeSessionMenu();

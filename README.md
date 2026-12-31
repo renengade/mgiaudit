@@ -44,7 +44,37 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 
 无需安装 Python 或 Node，Windows 只需要 **Docker Desktop**（Linux 容器模式）。最终部署在 Windows 终端（PowerShell / CMD）完成；WSL 仅用于开发与测试，不需要进入 WSL 操作部署。
 
-#### Windows PowerShell 部署流程
+#### 一键终端部署（推荐）
+
+前置：本机已安装并启动 Docker Desktop（Windows 使用 Linux 容器模式）或 Docker Engine + Compose v2。脚本无需 Git、Python 或 Node，会下载 `main` 源码到 `~/.mgiaudit`（Windows 为 `%USERPROFILE%\.mgiaudit`），首次从 `.env.example` 创建 `.env`，随后拉取已发布镜像 `ghcr.io/renengade/mgiaudit:latest` 并启动容器，等待 `/api/health` 就绪后输出访问地址；已有 `.env` 和数据卷不会被覆盖。需要本地修改源码时仍可手动执行 `docker compose up -d --build`。
+
+Windows PowerShell：
+
+```powershell
+irm https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/install.ps1 | iex
+```
+
+Linux / macOS：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/install.sh | sh
+```
+
+脚本不会自动安装 Docker；Docker 不存在或未启动时会输出安装/启动提示。可用环境变量自定义安装目录、仓库或分支/标签：
+
+```powershell
+$env:MGIAUDIT_INSTALL_DIR = 'D:\mgiaudit'
+$env:MGIAUDIT_REF = 'main'
+irm https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/install.ps1 | iex
+```
+
+```bash
+export MGIAUDIT_INSTALL_DIR="$HOME/mgiaudit"
+export MGIAUDIT_REF=main
+curl -fsSL https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/install.sh | sh
+```
+
+#### Windows PowerShell 手动部署流程
 
 1. 安装并启动 Docker Desktop（Windows 10/11 x64，启用 Linux 容器 / WSL 2 引擎即可，无需打开 WSL 终端）。确认 Docker 与 Compose 可用：
 
@@ -269,7 +299,7 @@ mgiaudit/
 ├── Dockerfile           # Web 部署镜像
 ├── docker-compose.yml   # app + sandbox + proxy 编排
 ├── wps-addon/           # WPS 表格加载项（ribbon、任务窗格与启动脚本）
-├── scripts/             # 安装脚本（install_wps_addon.py）
+├── scripts/             # 安装脚本（install.sh / install.ps1 / install_wps_addon.py）
 ├── src/mgiaudit/        # Python 包：cli / agent / masker / executor / mcp_server / harness / desktop（含 web/ SPA）...
 ├── rules.py             # 业务规则（用户编辑，LLM 只见签名）
 ├── config.yaml          # 脱敏 / 参数 / 执行配置

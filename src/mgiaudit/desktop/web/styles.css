@@ -2024,70 +2024,6 @@ input[type="checkbox"] {
   padding-right: 2px;
 }
 
-.sidebar-archived-wrap {
-  flex: 0 0 auto;
-  min-height: 0;
-  max-height: 45%;
-  display: flex;
-  flex-direction: column;
-  padding-top: 4px;
-  border-top: 1px solid var(--border-soft);
-}
-
-.sidebar-archived-toggle {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-height: 30px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.sidebar-archived-toggle:hover {
-  background: var(--surface-2);
-  color: var(--text);
-}
-
-.sidebar-archived-toggle .sidebar-label {
-  padding: 0;
-  flex: 1;
-}
-
-.sb-archived-count {
-  min-width: 18px;
-  padding: 1px 5px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 1.5;
-  text-align: center;
-}
-
-.sidebar-archived-toggle .chevron {
-  width: 14px;
-  height: 14px;
-  color: var(--faint);
-  transition: transform 140ms ease;
-}
-
-.sidebar-archived-toggle[aria-expanded="true"] .chevron {
-  transform: rotate(180deg);
-}
-
-.sidebar-archived {
-  flex: 0 1 auto;
-  max-height: 170px;
-  padding-top: 2px;
-}
-
 .sb-session {
   position: relative;
   display: flex;
@@ -2162,14 +2098,6 @@ input[type="checkbox"] {
 
 .sb-session.current .sb-session-main .icon {
   color: var(--accent);
-}
-
-.sb-session.archived {
-  opacity: 0.78;
-}
-
-.sb-session.archived .sb-session-main .icon {
-  color: var(--faint);
 }
 
 .sb-session.pinned .sb-session-main .icon {
@@ -4938,6 +4866,143 @@ button.usage-context-btn[aria-expanded="true"] .usage-context-value {
   color: var(--muted);
   font-size: 12.5px;
   text-align: center;
+}
+
+.archived-page {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.archived-page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 4px 2px 0;
+}
+
+.archived-page-head h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.archived-page-head p {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.archived-clear {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 6px 16px;
+  border-radius: 999px;
+}
+
+.archived-list-card {
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: var(--card-shadow);
+}
+
+.archived-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.archived-row:last-of-type {
+  border-bottom: 0;
+}
+
+.archived-row-icon {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.archived-row-icon .icon {
+  width: 18px;
+  height: 18px;
+  stroke-width: 1.5;
+}
+
+.archived-row-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.archived-row-copy strong {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archived-row-copy span {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.archived-row-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.archived-row-actions .btn {
+  min-height: 32px;
+  padding: 5px 15px;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.archived-row-actions .btn-danger {
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+}
+
+.archived-more {
+  padding: 12px 16px;
+}
+
+.archived-more .btn {
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.archived-empty {
+  padding: 42px 16px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+@media (max-width: 640px) {
+  .archived-row {
+    flex-wrap: wrap;
+  }
+
+  .archived-row-actions {
+    width: 100%;
+    padding-left: 42px;
+  }
 }
 
 .plugin-row {
