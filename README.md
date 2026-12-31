@@ -51,13 +51,13 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 Windows PowerShell：
 
 ```powershell
-irm https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.ps1 | iex
+irm https://cdn.jsdelivr.net/gh/renengade/mgiaudit@83e12b5/scripts/install.ps1 | iex
 ```
 
 Linux / macOS：
 
 ```bash
-curl -fsSL https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.sh | sh
+curl -fsSL https://cdn.jsdelivr.net/gh/renengade/mgiaudit@83e12b5/scripts/install.sh | sh
 ```
 
 脚本不会自动安装 Docker；Docker 不存在或未启动时会输出安装/启动提示。可用环境变量自定义安装目录、仓库或分支/标签：
@@ -65,13 +65,13 @@ curl -fsSL https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.s
 ```powershell
 $env:MGIAUDIT_INSTALL_DIR = 'D:\mgiaudit'
 $env:MGIAUDIT_REF = 'main'
-irm https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.ps1 | iex
+irm https://cdn.jsdelivr.net/gh/renengade/mgiaudit@83e12b5/scripts/install.ps1 | iex
 ```
 
 ```bash
 export MGIAUDIT_INSTALL_DIR="$HOME/mgiaudit"
 export MGIAUDIT_REF=main
-curl -fsSL https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.sh | sh
+curl -fsSL https://cdn.jsdelivr.net/gh/renengade/mgiaudit@83e12b5/scripts/install.sh | sh
 ```
 
 #### Windows PowerShell 手动部署流程
