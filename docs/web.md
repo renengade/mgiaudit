@@ -18,12 +18,12 @@ Web 版把管理界面放进浏览器，后端仍由 Python 守护进程承担�
 
 ```powershell
 # Windows PowerShell
-irm https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/install.ps1 | iex
+irm https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.ps1 | iex
 ```
 
 ```bash
 # Linux / macOS
-curl -fsSL https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/install.sh | sh
+curl -fsSL https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.sh | sh
 ```
 
 脚本默认安装到 `~/.mgiaudit-install`（Windows 为 `%USERPROFILE%\.mgiaudit-install`），保留已有 `.env`，拉取 `ghcr.io/renengade/mgiaudit:latest`、启动并等待健康检查；可用 `MGIAUDIT_INSTALL_DIR` 修改安装目录，`MGIAUDIT_REF` 指定分支或标签。镜像由 `.github/workflows/publish-image.yml` 在 `main` 分支和版本标签推送时发布到 GitHub Container Registry。

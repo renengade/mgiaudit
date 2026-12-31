@@ -76,7 +76,7 @@ services:
       disable: true
 
   proxy:
-    image: caddy:2-alpine
+    image: ${MGIAUDIT_CADDY_IMAGE:-ghcr.io/renengade/mgiaudit:caddy-2-alpine}
     ports:
       - "${MGIAUDIT_HTTP_PORT:-8080}:8080"
     volumes:

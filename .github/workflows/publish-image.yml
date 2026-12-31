@@ -24,6 +24,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Mirror Caddy image to GHCR
+        run: |
+          docker pull caddy:2-alpine
+          docker tag caddy:2-alpine ghcr.io/renengade/mgiaudit:caddy-2-alpine
+          docker push ghcr.io/renengade/mgiaudit:caddy-2-alpine
+
       - id: meta
         uses: docker/metadata-action@v5
         with:

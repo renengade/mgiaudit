@@ -1,5 +1,5 @@
 # MGI Audit one-command installer for Windows PowerShell (5.1+)
-# Usage: irm https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/install.ps1 | iex
+# Usage: irm https://cdn.jsdelivr.net/gh/renengade/mgiaudit@main/scripts/install.ps1 | iex
 
 function Fail([string]$Message) {
     Write-Host "[mgiaudit] ERROR: $Message" -ForegroundColor Red
@@ -56,6 +56,7 @@ New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 try {
     $zipPath = Join-Path $tempDir 'source.zip'
     $extractDir = Join-Path $tempDir 'extract'
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
     Write-Host "[mgiaudit] Downloading $archiveUrl ..."
     try {
         Invoke-WebRequest -Uri $archiveUrl -OutFile $zipPath -UseBasicParsing -ErrorAction Stop
@@ -63,7 +64,12 @@ try {
         Fail "Download failed: $($_.Exception.Message)"
     }
     try {
-        Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force -ErrorAction Stop
+        if (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+            & tar.exe -xf $zipPath -C $extractDir
+            if ($LASTEXITCODE -ne 0) { throw "tar.exe exited with code $LASTEXITCODE" }
+        } else {
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force -ErrorAction Stop
+        }
     } catch {
         Fail "Extract failed: $($_.Exception.Message)"
     }
