@@ -30,6 +30,8 @@ ANALYZE_LIKE = {
 }
 COMMANDS = {
     *ANALYZE_LIKE,
+    "web",
+    "update",
     "selftest",
     "test",
     "sample",
@@ -51,6 +53,8 @@ def _top_parser() -> argparse.ArgumentParser:
             "  inspect      只读表头与自动识别策略\n"
             "  mask         按配置/策略参数脱敏并另存副本\n"
             "  interactive  交互式选择策略、确认后脱敏\n"
+            "  web          启动本地 Web 工作台（浏览器访问）\n"
+            "  update       更新本地源码与依赖（git pull + uv sync + npm）\n"
             "  selftest     离线端到端自检\n"
             "  test         脱敏前后分析一致性测试（销售/成本/费用）\n"
             "  sample       生成演示工作簿\n"
@@ -62,6 +66,8 @@ def _top_parser() -> argparse.ArgumentParser:
             "  mgiaudit dry-run data/demo.xlsx\n"
             "  mgiaudit inspect data/demo.xlsx\n"
             "  mgiaudit mask data/demo.xlsx --policy policy.yaml\n"
+            "  mgiaudit web                启动本地 Web 工作台（默认自动打开浏览器）\n"
+            "  mgiaudit update             更新本地源码与依赖\n"
             "  ./mgiaudit-desktop          启动本地桌面版（浏览器访问）\n"
             "  mgiaudit vault dump --vault output/vault.enc --key .keys/master.key\n"
             "  mgiaudit selftest\n"
@@ -71,6 +77,84 @@ def _top_parser() -> argparse.ArgumentParser:
     parser.add_argument("command", nargs="?", help="子命令")
     parser.add_argument("args", nargs=argparse.REMAINDER)
     return parser
+
+
+def _web_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mgiaudit web",
+        description="启动本地 Web 工作台（后台守护进程 + 浏览器访问）",
+    )
+    parser.add_argument("--host", default=None, help="监听地址（默认 127.0.0.1）")
+    parser.add_argument(
+        "--port", type=int, default=None, help="监听端口（默认自动选择空闲端口）"
+    )
+    parser.add_argument(
+        "--config", default=None, help="配置文件路径（默认 config.yaml）"
+    )
+    parser.add_argument(
+        "--no-browser", action="store_true", help="启动后不自动打开浏览器"
+    )
+    parser.add_argument(
+        "--foreground", action="store_true", help="在前台运行服务（Ctrl+C 退出）"
+    )
+    parser.add_argument("--quit", action="store_true", help="停止后台 Web 服务")
+    return parser
+
+
+def _can_open_browser() -> bool:
+    import os
+
+    return bool(
+        os.name == "nt"
+        or sys.platform == "darwin"
+        or os.environ.get("DISPLAY")
+        or os.environ.get("WAYLAND_DISPLAY")
+        or os.environ.get("WSL_INTEROP")
+        or os.environ.get("WSL_DISTRO_NAME")
+    )
+
+
+def _web_main(argv: list[str]) -> int:
+    args = _web_parser().parse_args(argv)
+    from mgiaudit.desktop import app as desktop_app
+
+    if args.quit:
+        stopped = desktop_app.request_shutdown()
+        print(
+            "[mgiaudit] 后台 Web 服务已停止。"
+            if stopped
+            else "[mgiaudit] 后台 Web 服务未运行。"
+        )
+        return 0
+    if args.foreground:
+        app_args = ["--foreground"]
+        if args.host:
+            app_args += ["--host", str(args.host)]
+        if args.port is not None:
+            app_args += ["--port", str(args.port)]
+        if args.config:
+            app_args += ["--config", str(args.config)]
+        return int(desktop_app.main(app_args) or 0)
+    try:
+        info = desktop_app.ensure_daemon(
+            config_path=args.config,
+            host=args.host,
+            port=args.port,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[error] {exc}", file=sys.stderr)
+        return 1
+    url = str(info.get("url") or "")
+    print(f"[mgiaudit] 本地 Web 工作台：{url}", flush=True)
+    if not args.no_browser and _can_open_browser():
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001
+            pass
+    print("[mgiaudit] 停止服务：mgiaudit web --quit", flush=True)
+    return 0
 
 
 def _sample_parser() -> argparse.ArgumentParser:
@@ -106,6 +190,16 @@ def main(argv: list[str] | None = None) -> int:
             from mgiaudit.vault_tool import main as vault_main
 
             return vault_main(["--help"])
+        if len(argv) > 1 and argv[1] == "web":
+            _web_parser().print_help()
+            return 0
+        if len(argv) > 1 and argv[1] == "update":
+            print(
+                "用法：mgiaudit update\n"
+                "在本地 git 源码目录执行 git pull --ff-only、uv sync --extra dev 和 sdk-bridge npm 更新，"
+                "并自动重启正在运行的本地 Web 服务。"
+            )
+            return 0
         _top_parser().print_help()
         return 0
 
@@ -125,6 +219,21 @@ def main(argv: list[str] | None = None) -> int:
         from mgiaudit.vault_tool import main as vault_main
 
         return vault_main(rest)
+
+    if command == "web":
+        return _web_main(rest)
+
+    if command == "update":
+        if rest and rest[0] in {"-h", "--help"}:
+            print(
+                "用法：mgiaudit update\n"
+                "在本地 git 源码目录执行 git pull --ff-only、uv sync --extra dev 和 sdk-bridge npm 更新，"
+                "并自动重启正在运行的本地 Web 服务。"
+            )
+            return 0
+        from mgiaudit.update import update_repo
+
+        return update_repo()
 
     if command == "selftest":
         from mgiaudit.selftest import main as selftest_main

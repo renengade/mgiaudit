@@ -35,6 +35,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+不想用 Docker 时，可在 Linux / WSL / macOS 本地直接用 `mgiaudit web` 启动同一套 Web 工作台，用 `mgiaudit update` 更新代码与依赖（步骤见根目录 README「本地 CLI 方式」）。
+
 打开 `http://<服务器地址>:8080`，个人模式直接进入工作台，不再显示登录页。需要把服务暴露给多人或不可信网络时，再启用可选认证：
 
 ```bash

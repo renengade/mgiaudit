@@ -35,6 +35,22 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 
 `./mgiaudit-desktop` 启动本地后台守护进程并输出访问地址，在浏览器打开即可使用工作台。
 
+#### 本地 CLI 方式（不用 Docker）
+
+首次安装（Linux / WSL / macOS，需要 git、uv、Node.js ≥ 22；Linux/WSL 另需 `bubblewrap`）：
+
+```bash
+git clone https://github.com/renengade/mgiaudit.git ~/.mgiaudit
+cd ~/.mgiaudit
+uv sync --extra dev
+(cd sdk-bridge && npm ci --omit=dev)
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/mgiaudit" ~/.local/bin/mgiaudit
+mgiaudit web
+```
+
+- `mgiaudit web` 启动本地 Web 工作台并打印地址，默认尝试打开浏览器；`--no-browser` 不打开浏览器，`--foreground` 前台运行，`--port 8080` 指定端口，`mgiaudit web --quit` 停止后台服务。
+- `mgiaudit update` 在本地 git 源码目录执行 `git pull --ff-only`、`uv sync --extra dev`、`sdk-bridge npm ci --omit=dev`，完成后自动重启正在运行的本地 Web 服务；有未提交修改时会拒绝更新以免覆盖。
 - 真实 Agent 对话使用官方 `@opencode/sdk` 进程内宿主（`sdk-bridge/`，不再依赖 `opencode` CLI；需要本机 Node.js ≥ 22，首次执行 `cd sdk-bridge && npm install`；可用 `MGIAUDIT_NODE_BIN` 指定 node）。
 - Agent 的文件读写与 bash 走会话级沙盒，`sandbox_bash` 依赖 bubblewrap（`sudo apt install bubblewrap`），缺失时拒绝执行。
 - 配置目录默认 Windows `%APPDATA%\mgiaudit-desktop`（WSL 后端为 `/mnt/c/Users/<用户>/AppData/Roaming/mgiaudit-desktop`），默认工作区 `%USERPROFILE%\Documents\mgiaudit`。

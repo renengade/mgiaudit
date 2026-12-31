@@ -5521,9 +5521,20 @@ def alive_daemon() -> dict[str, Any] | None:
 
 
 def ensure_daemon(
-    *, config_path: str | None = None, timeout: float = 25.0
+    *,
+    config_path: str | None = None,
+    timeout: float = 25.0,
+    host: str | None = None,
+    port: int | None = None,
 ) -> dict[str, Any]:
     info = alive_daemon()
+    if info:
+        mismatch = (host is not None and str(info.get("host") or "") != str(host)) or (
+            port is not None and int(info.get("port") or 0) != int(port)
+        )
+        if mismatch:
+            request_shutdown()
+            info = None
     if info:
         return info
     desktop_settings.clear_daemon_state()
@@ -5533,6 +5544,10 @@ def ensure_daemon(
     env = os.environ.copy()
     env["MGIAUDIT_DESKTOP_HOME"] = str(desktop_settings.desktop_home())
     cmd = [sys.executable, "-m", "mgiaudit.desktop.app", "--serve"]
+    if host is not None:
+        cmd += ["--host", str(host)]
+    if port is not None:
+        cmd += ["--port", str(int(port))]
     if config_path:
         cmd += ["--config", str(config_path)]
     proc = subprocess.Popen(
