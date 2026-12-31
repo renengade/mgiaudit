@@ -15,7 +15,7 @@ $repo = 'https://github.com/renengade/mgiaudit'
 if ($env:MGIAUDIT_REPO) { $repo = ($env:MGIAUDIT_REPO).TrimEnd('/') }
 $ref = 'main'
 if ($env:MGIAUDIT_REF) { $ref = $env:MGIAUDIT_REF }
-$installDir = Join-Path $HOME '.mgiaudit'
+$installDir = Join-Path $HOME '.mgiaudit-install'
 if ($env:MGIAUDIT_INSTALL_DIR) { $installDir = $env:MGIAUDIT_INSTALL_DIR }
 
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {

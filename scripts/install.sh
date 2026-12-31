@@ -11,7 +11,7 @@ need tar "tar is required."
 docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 is required (docker compose)."
 docker info >/dev/null 2>&1 || fail "Docker daemon is not running or current user cannot access it."
 
-install_dir="${MGIAUDIT_INSTALL_DIR:-$HOME/.mgiaudit}"
+install_dir="${MGIAUDIT_INSTALL_DIR:-$HOME/.mgiaudit-install}"
 repo="${MGIAUDIT_REPO:-https://github.com/renengade/mgiaudit}"
 ref="${MGIAUDIT_REF:-main}"
 repo="${repo%/}"

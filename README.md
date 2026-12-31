@@ -46,7 +46,7 @@ OPENAI_API_KEY=sk-... mgiaudit analyze data/demo.xlsx --question "分析关键�
 
 #### 一键终端部署（推荐）
 
-前置：本机已安装并启动 Docker Desktop（Windows 使用 Linux 容器模式）或 Docker Engine + Compose v2。脚本无需 Git、Python 或 Node，会下载 `main` 源码到 `~/.mgiaudit`（Windows 为 `%USERPROFILE%\.mgiaudit`），首次从 `.env.example` 创建 `.env`，随后拉取已发布镜像 `ghcr.io/renengade/mgiaudit:latest` 并启动容器，等待 `/api/health` 就绪后输出访问地址；已有 `.env` 和数据卷不会被覆盖。需要本地修改源码时仍可手动执行 `docker compose up -d --build`。
+前置：本机已安装并启动 Docker Desktop（Windows 使用 Linux 容器模式）或 Docker Engine + Compose v2。脚本无需 Git、Python 或 Node，会下载 `main` 源码到 `~/.mgiaudit-install`（Windows 为 `%USERPROFILE%\.mgiaudit-install`），首次从 `.env.example` 创建 `.env`，随后拉取已发布镜像 `ghcr.io/renengade/mgiaudit:latest` 并启动容器，等待 `/api/health` 就绪后输出访问地址；已有 `.env` 和数据卷不会被覆盖。需要本地修改源码时仍可手动执行 `docker compose up -d --build`。
 
 Windows PowerShell：
 
