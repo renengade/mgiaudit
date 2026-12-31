@@ -149,6 +149,34 @@ def _allowed_kinds(dtype: str) -> list[str]:
     return list(svc.DTYPE_ALLOWED_KINDS.get(_dtype_family(dtype), svc.GUI_KIND_ORDER))
 
 
+def _masked_sample_previews(
+    masker: Any, col: dict[str, Any], allowed: list[str]
+) -> dict[str, str]:
+    value = col.get("sample")
+    if value is None:
+        return {kind: "" for kind in allowed}
+    try:
+        if pd.isna(value):
+            return {kind: "" for kind in allowed}
+    except (TypeError, ValueError):
+        pass
+    samples = {"keep": svc.sample_text(value)}
+    for kind in allowed:
+        if kind == "keep":
+            continue
+        try:
+            masked = masker.preview_value(
+                value,
+                kind,
+                str(col.get("name") or ""),
+                str(col.get("type") or "generic"),
+            )
+            samples[kind] = svc.sample_text(masked)
+        except Exception:  # noqa: BLE001 - a preview failure must not break inspection
+            samples[kind] = ""
+    return {kind: samples.get(kind, "") for kind in allowed}
+
+
 def _clean_filename_header(raw: str | None) -> str:
     text = urllib.parse.unquote(raw or "").strip()
     text = text.replace("\\", "/").rsplit("/", 1)[-1]
@@ -1336,11 +1364,19 @@ def inspect_upload(state: DesktopState, data: bytes, filename: str) -> dict[str,
             "created": time.time(),
         },
     )
+    from mgiaudit.masker import Masker
+
     sheets: list[dict[str, Any]] = []
     for info in infos:
         columns: list[dict[str, Any]] = []
+        preview_masker = Masker(
+            state.config,
+            salt="mgiaudit-sample-preview",
+            sheet_name=str(info["sheet"]),
+        )
         for col in info["columns"]:
             sample_text, sample_row = svc.column_sample(col)
+            allowed = _allowed_kinds(col.get("dtype", ""))
             columns.append(
                 {
                     "name": str(col["name"]),
@@ -1352,7 +1388,10 @@ def inspect_upload(state: DesktopState, data: bytes, filename: str) -> dict[str,
                     "kind": str(col.get("kind", "keep")),
                     "sample": sample_text,
                     "sample_row": sample_row,
-                    "allowed": _allowed_kinds(col.get("dtype", "")),
+                    "masked_samples": _masked_sample_previews(
+                        preview_masker, col, allowed
+                    ),
+                    "allowed": allowed,
                 }
             )
         sheets.append(
@@ -1684,10 +1723,14 @@ def resolve_masked_doc_file(
 
 
 def restore_doc_upload(
-    state: DesktopState, data: bytes, filename: str, run_id: str
+    state: DesktopState,
+    data: bytes,
+    filename: str,
+    run_id: str,
+    output_name: str | None = None,
 ) -> dict[str, Any]:
     """Restore tokens in an uploaded modified Word/PDF using a run vault."""
-    base = svc.validate_source_filename(filename)
+    base = _clean_filename_header(filename)
     kind = _doc_kind_from_name(base)
     if not data:
         raise svc.GuiError("修改后的文档内容为空。")
@@ -1709,7 +1752,12 @@ def restore_doc_upload(
     except Exception as exc:  # noqa: BLE001
         raise svc.GuiError(f"还原文档失败：{exc}") from exc
     content = outcome["content"]
-    output_name = svc.default_restore_name(base)
+    raw_output = str(output_name or "").strip()
+    output_name = (
+        svc.validate_output_name(raw_output, base)
+        if raw_output
+        else svc.default_restore_name(base)
+    )
     saved_name, saved_rel = _write_output(state, output_name, content)
     replaced = int(outcome.get("replaced") or 0)
     unresolved = int(outcome.get("unresolved") or 0)
@@ -5092,6 +5140,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                     raise svc.GuiError("缺少文件名。")
                 query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 run_id = str((query.get("run_id") or [""])[0])
+                output_name = str((query.get("output_name") or [""])[0])
                 self._json(
                     200,
                     self._run_job(
@@ -5101,6 +5150,7 @@ class DesktopRequestHandler(BaseHTTPRequestHandler):
                         data,
                         filename,
                         run_id,
+                        output_name,
                     ),
                 )
                 return

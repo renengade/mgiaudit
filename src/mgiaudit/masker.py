@@ -917,6 +917,17 @@ class Masker:
         """
         return s.map(lambda v: v if pd.isna(v) else self._redact_text(v, field_name))
 
+    def preview_value(
+        self, value: Any, kind: str, field_name: str, ptype: str = "generic"
+    ) -> Any:
+        """Apply ``kind`` to one cell value for local UI examples."""
+        self.tokens.clear()
+        self._known_ready = False
+        series = pd.Series([value], name=field_name)
+        policy = Policy(kind=kind, ptype=ptype or "generic")
+        masked, _ = self._apply(field_name, series, policy)
+        return masked.iloc[0]
+
     # ---- masking --------------------------------------------------------
     def build(
         self, df: pd.DataFrame

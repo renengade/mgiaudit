@@ -1368,6 +1368,7 @@ input[type="checkbox"] {
   margin: 0 0 14px;
   color: var(--muted);
   font-size: 12.5px;
+  min-height: 39px;
 }
 
 .run-list {

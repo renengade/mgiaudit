@@ -838,6 +838,7 @@ function exportedFilesFromMessage(message) {
     docRun: null,
     docCFile: null,
     docCName: '',
+    docOutput: '',
     docResult: null,
     docError: '',
   },
@@ -4621,9 +4622,11 @@ function renderMask() {
         const options = allowed
           .map((kind) => `<option value="${esc(kind)}" ${kind === state.kind ? 'selected' : ''}>${esc(kindLabel(kind))}</option>`)
           .join('');
+        const preview = col.masked_samples?.[state.kind] ?? col.sample ?? '';
         return `<tr>
           <td><strong>${esc(col.name)}</strong></td>
           <td class="sample-cell">${esc(col.sample || '')}</td>
+          <td class="sample-cell masked-sample-cell" data-mask-preview="${esc(sheetName)}" data-mask-preview-col="${esc(col.name)}">${esc(preview)}</td>
           <td class="mono muted">${esc(col.family || col.dtype || '')}</td>
           <td class="mono muted">${Number(col.non_null || 0)} / ${Number(col.unique || 0)}</td>
           <td><select data-mask-sheet="${esc(sheetName)}" data-mask-col="${esc(col.name)}">${options}</select></td>
@@ -4636,8 +4639,8 @@ function renderMask() {
         </div>
         <div style="overflow-x:auto">
           <table class="policy-table">
-            <thead><tr><th>列名</th><th>样例</th><th>类型</th><th>非空 / 唯一</th><th>脱敏策略</th></tr></thead>
-            <tbody>${columns || '<tr><td colspan="5" class="muted">没有可处理的列</td></tr>'}</tbody>
+            <thead><tr><th>列名</th><th>原始数据</th><th>脱敏数据</th><th>类型</th><th>非空 / 唯一</th><th>脱敏策略</th></tr></thead>
+            <tbody>${columns || '<tr><td colspan="6" class="muted">没有可处理的列</td></tr>'}</tbody>
           </table>
         </div>
       </div>`;
@@ -5213,8 +5216,11 @@ function renderRestore() {
         </div>
       </div>
     </div>
+    <label class="field" style="margin-top:12px"><span>输出文件名（可选）</span>
+      <input type="text" data-model="restore.docOutput" value="${esc(S.restore.docOutput || '')}" placeholder="留空则自动命名（默认：原文件名_restored，如 合同_restored.docx）">
+    </label>
     ${S.restore.docError ? `<div class="alert error">${esc(S.restore.docError)}</div>` : ''}
-    <div class="row">
+    <div class="row" style="margin-top:12px">
       <button class="btn btn-primary" type="button" data-action="doc-apply-restore" ${S.restore.docBFile && S.restore.docCFile ? '' : 'disabled'}>还原文档中的脱敏字段</button>
     </div>
     ${docResult ? `<div class="alert ok">${docResult.masked_filename ? `已按所选脱敏文件「${esc(docResult.masked_filename)}」还原：` : '已还原：'}${esc(docResult.output_name || '')} · 替换 ${Number(docResult.replaced_tokens || 0)} 处<a class="btn btn-small" href="${esc(docResult.download_url)}" style="margin-left:10px">下载</a></div>` : ''}
@@ -5247,7 +5253,7 @@ function renderRestore() {
           </div>
         </div>
         <label class="field" style="margin-top:12px"><span>输出文件名（可选）</span>
-          <input type="text" data-model="restore.processedOutput" value="${esc(S.restore.processedOutput || '')}" placeholder="留空则自动命名">
+          <input type="text" data-model="restore.processedOutput" value="${esc(S.restore.processedOutput || '')}" placeholder="留空则自动命名（默认：原文件名_restored，如 数据_restored.xlsx）">
         </label>
         <div class="row" style="margin-top:12px">
           <button class="btn btn-primary" type="button" data-action="restore-processed-apply" ${S.restore.processedFile && S.restore.processedMaskedFile ? '' : 'disabled'}>还原表格中的脱敏字段</button>
@@ -5376,11 +5382,15 @@ async function applyDocRestore() {
     toast('请选择对应的脱敏文件。', 'error');
     return;
   }
+  const outputName = $('#view input[data-model="restore.docOutput"]')?.value.trim() || '';
+  S.restore.docOutput = outputName;
   S.restore.docError = '';
   try {
     const run = S.restore.docRun || await resolveDocMaskedRun();
+    const query = new URLSearchParams({ run_id: run.run_id });
+    if (outputName) query.set('output_name', outputName);
     const result = await apiBinary(
-      `/api/doc/restore/apply?run_id=${encodeURIComponent(run.run_id)}`,
+      `/api/doc/restore/apply?${query.toString()}`,
       file,
       file.name,
     );
@@ -6340,6 +6350,7 @@ function setModelValue(path, value) {
   else if (path === 'doc.customKind') S.doc.customKind = value;
   else if (path === 'doc.redactSeals') S.doc.redactSeals = !!value;
   else if (path === 'restore.processedOutput') S.restore.processedOutput = value;
+  else if (path === 'restore.docOutput') S.restore.docOutput = value;
   else if (path === 'files.query') S.files.query = value;
 }
 
@@ -6418,6 +6429,13 @@ document.addEventListener('change', async (event) => {
     S.mask.states[sheet] = S.mask.states[sheet] || {};
     const current = S.mask.states[sheet][col] || { note: '' };
     S.mask.states[sheet][col] = { ...current, kind: target.value };
+    const inspectedCol = (S.mask.inspected?.sheets || [])
+      .find((item) => item.sheet === sheet)
+      ?.columns?.find((item) => item.name === col);
+    const previewCell = target.closest('tr')?.querySelector('[data-mask-preview]');
+    if (previewCell) {
+      previewCell.textContent = inspectedCol?.masked_samples?.[target.value] ?? inspectedCol?.sample ?? '';
+    }
     return;
   }
   if (target.dataset.maskSheetToggle !== undefined) {
@@ -6478,6 +6496,7 @@ document.addEventListener('change', async (event) => {
     } else if (role === 'doc-c' && file) {
       S.restore.docCFile = file;
       S.restore.docCName = file.name;
+      S.restore.docOutput = '';
       S.restore.docResult = null;
       S.restore.docError = '';
       renderRestore();

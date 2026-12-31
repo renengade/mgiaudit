@@ -319,7 +319,26 @@ def test_doc_inspect_mask_and_restore(desktop_server):
     assert status == 200, modified
     assert modified["replaced_tokens"] >= 2
     assert modified["unresolved_tokens"] == 0
+    assert modified["output_name"] == "合同_修改后_restored.docx"
     assert (workspace / modified["saved_path"]).is_file()
+
+    status, _h, raw = _request(
+        base,
+        "/api/doc/restore/apply?run_id="
+        + masked["run_id"]
+        + "&output_name="
+        + urllib.parse.quote("合同_自定义还原.docx"),
+        method="POST",
+        data=masked_bytes,
+        headers={
+            "Content-Type": "application/octet-stream",
+            "X-Filename": urllib.parse.quote("合同_修改后.docx"),
+        },
+    )
+    custom = json.loads(raw.decode())
+    assert status == 200, custom
+    assert custom["output_name"] == "合同_自定义还原.docx"
+    assert (workspace / custom["saved_path"]).is_file()
 
 
 def test_pdf_seal_inspect_and_mask_only(desktop_server):

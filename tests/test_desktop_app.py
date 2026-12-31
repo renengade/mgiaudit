@@ -251,9 +251,17 @@ def test_inspect_returns_sheets_columns_samples_and_states(desktop_server):
     cols = {c["name"]: c for c in first["columns"]}
     assert cols["姓名"]["sample"] == "张三"
     assert cols["姓名"]["family"] == "text"
+    assert cols["姓名"]["masked_samples"]["keep"] == "张三"
+    assert cols["姓名"]["masked_samples"]["token"].startswith("⟦T:")
+    assert cols["姓名"]["masked_samples"]["text_redact"] == "张三"
+    assert cols["备注"]["masked_samples"]["text_redact"].startswith("联系 ⟦T:")
     assert cols["金额"]["family"] == "numeric"
     assert cols["日期"]["family"] == "datetime"
     assert cols["金额"]["allowed"] == ["keep", "affine", "scale", "token"]
+    assert cols["金额"]["masked_samples"]["keep"] == "100.0"
+    assert cols["金额"]["masked_samples"]["scale"] != "100.0"
+    assert cols["金额"]["masked_samples"]["affine"] != "100.0"
+    assert cols["日期"]["masked_samples"]["date_shift"] != cols["日期"]["sample"]
     assert payload["states"]["明细"]["姓名"]["kind"] == "token"
     assert payload["states"]["明细"]["日期"]["kind"] == "date_shift"
     assert payload["states"]["明细"]["金额"]["kind"] == "keep"
