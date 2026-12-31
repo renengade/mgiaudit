@@ -100,7 +100,7 @@ curl -fsSL https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/ins
 
    ```dotenv
    MGIAUDIT_HTTP_PORT=8080      # 浏览器访问端口，被占用时改成 18080 等
-   INSTALL_OCR=false            # 需要扫描版 PDF OCR 时改为 true（镜像更大、构建更久）
+   INSTALL_OCR=true             # 默认包含扫描版 PDF OCR；改为 false 可构建更小的本地镜像
    ```
 
 4. 构建镜像并后台启动三个容器：
@@ -146,15 +146,11 @@ curl -fsSL https://raw.githubusercontent.com/renengade/mgiaudit/main/scripts/ins
    docker compose up -d --build     # 重新构建并热替换
    ```
 
-8. 启用 OCR（可选）：
+8. OCR 支持：
 
-   ```powershell
-   $env:INSTALL_OCR = "true"
-   docker compose build
-   docker compose up -d
-   ```
+   发布镜像 `ghcr.io/renengade/mgiaudit:latest` 和默认本地构建都已启用 OCR，内置 `rapidocr` + `onnxruntime`，扫描版 PDF 可直接自动识别，无需额外配置；`curl` / `irm` 安装使用发布镜像，已包含 OCR。
 
-   更推荐把 `INSTALL_OCR=true` 直接写入项目根目录 `.env`，之后每次 `docker compose up -d --build` 都会生效。OCR 镜像会安装 `rapidocr` + `onnxruntime`，构建时间和体积会增加。
+   如果只需要更小的无 OCR 本地镜像，可在 `.env` 设置 `INSTALL_OCR=false` 后执行 `docker compose up -d --build`。
 
 9. 常见问题：
 

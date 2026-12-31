@@ -61,16 +61,16 @@ MGIAUDIT_WEB_PASSWORD=<建议使用 openssl rand -base64 24 生成>
 7. **密钥与备份**：`mgiaudit-data` 卷包含主密钥、加密 vault、会话和 OpenCode SQLite；`mgiaudit-workspace` 包含业务文件。按公司要求加密备份，限制宿主机访问权限。
 8. **桌面专属接口**：Web 模式下 `/api/shutdown` 与 `/api/workspace/reveal` 已禁用；工作区默认使用 `MGIAUDIT_WEB_WORKSPACE=/workspace`，但可在「设置 → 通用设置 → 工作区目录」或 `/workspace <目录>` 中修改（容器部署时请选择已挂载卷内的路径以持久化文件）。
 
-## 可选 OCR
+## OCR 支持
 
-默认镜像不安装 OCR 依赖（`rapidocr` + `onnxruntime`），镜像更小。需要处理扫描版 PDF 时：
+发布的 `latest` 镜像和默认本地构建都启用 OCR（`INSTALL_OCR=true`），内置 `rapidocr` + `onnxruntime`，并创建 `/app/.ocr-venv/bin/python` 入口供现有 `doc_ocr` 发现；扫描版 PDF 无需额外配置即可识别。
+
+如果只需要更小的无 OCR 本地镜像，可在 `.env` 设置 `INSTALL_OCR=false` 后重新构建：
 
 ```bash
-INSTALL_OCR=true docker compose build
+docker compose build app
 docker compose up -d
 ```
-
-镜像会把 OCR 依赖装进主 Python 环境，并创建 `/app/.ocr-venv/bin/python` 入口供现有 `doc_ocr` 发现；不需要额外配置 `MGIAUDIT_OCR_PYTHON`。
 
 ## 反向代理与 WPS
 
@@ -103,5 +103,5 @@ docker compose logs -f app sandbox
 | `MGIAUDIT_WEB_AUTH_DISABLED` | `1` 关闭应用登录（仅在上游 SSO/隔离网络保护时使用） |
 | `MGIAUDIT_HTTP_PORT` | Caddy 暴露到宿主机的端口，默认 `8080` |
 | `MGIAUDIT_SANDBOX_MEM` / `MGIAUDIT_SANDBOX_CPUS` | sandbox 容器资源限制 |
-| `INSTALL_OCR` | 构建参数，`true` 安装 OCR 依赖 |
+| `INSTALL_OCR` | 构建参数，默认 `true` 安装 OCR 依赖；发布镜像固定为 `true` |
 | `MGIAUDIT_WEB_SECRET` | 可选固定 Cookie 签名密钥；未设置时保存在 `/data/web_secret` |
